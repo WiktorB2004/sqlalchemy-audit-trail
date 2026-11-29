@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-11-29
+
 ### Changed
 
 - **Breaking:** `examples/roles.sql` narrows the scrub-only role from `UPDATE` on the whole audit tables to `UPDATE` of the columns a scrub erases (`object_label` and `data` of `audit_activity`; `actor_label`, `remote_addr`, `user_agent` and `meta` of `audit_transaction`). A column grant does not narrow a table grant, so on an existing install run `REVOKE UPDATE ON audit.audit_transaction, audit.audit_activity FROM audit_scrubber` before the new column grants
