@@ -39,6 +39,7 @@ from audit_trail.integrity._block import (
     activity_leaf_row,
     activity_stream,
     block_hash,
+    checkpoint_body,
     fork_body,
     genesis_body,
     parse_body,
@@ -443,6 +444,7 @@ def entries(
     retired: Iterable[StoredBlock] = (),
     scrubs: Iterable[dict[str, Any]] | None = None,
     checkpoints: Iterable[Checkpoint] = (),
+    recorded: Iterable[tuple[int, Checkpoint]] = (),
     hosts: Mapping[str, bytes] | None = None,
     key_ids: Iterable[str] = (),
     history: Mapping[str, Any] | None = None,
@@ -470,7 +472,8 @@ def entries(
             and r["xid"] in stamps
         ]
     signed = {b.key_id for b in (*blocks, *retired) if b.key_id is not None}
-    for given in checkpoints:
+    recorded = list(recorded)
+    for given in (*checkpoints, *(c for _seq, c in recorded)):
         signed.update(s.key_id for s in given.signatures)
     found: dict[str, bytes] = {
         "header.json": canonical(
@@ -493,7 +496,16 @@ def entries(
         "rows.jsonl": lines(rows),
         "scrubs.jsonl": lines(sorted(scrubs, key=lambda r: (r["xid"], r["id"]))),
         "checkpoints.jsonl": lines(
-            {"source": "given", "block": None, "note": c.to_note()} for c in checkpoints
+            [
+                *(
+                    {"source": "given", "block": None, "note": c.to_note()}
+                    for c in checkpoints
+                ),
+                *(
+                    {"source": "chain", "block": seq, "note": c.to_note()}
+                    for seq, c in recorded
+                ),
+            ]
         ),
         "keys.json": canonical(
             {"key_ids": sorted({*signed, *key_ids}), "history": history}
@@ -968,6 +980,18 @@ def vectors() -> list[Vector]:
     )
 
     # -- checkpoints, the manifest and host files --
+
+    noted_head = base()
+    head_note = checkpoint(noted_head, 3)
+    noted_head.append("checkpoint", checkpoint_body(CHAIN, 4, 120, head_note.to_note()))
+    add(
+        "recorded-checkpoint-before-scope",
+        "A bundle of block 4, a checkpoint block that records a checkpoint of "
+        "block 3, the block before the scope, signed by a trusted key; the note "
+        "is also in checkpoints.jsonl and anchors the bundle at block 3.",
+        bundle(entries(noted_head, first=4, recorded=[(4, head_note)])),
+        [N.UNANCHORED_TAIL],
+    )
 
     add(
         file_name(N.UNANCHORED_TAIL),
