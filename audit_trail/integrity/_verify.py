@@ -641,7 +641,8 @@ def is_erased(table: str, group: str, row: Mapping[str, Any]) -> bool:
     return bool(value == ERASED_VALUE)
 
 
-def _stamp(value: object) -> int | None:
+def stamp_xid(value: object) -> int | None:
+    """The scrub ``xid`` a ``seal_erased`` stamp names, or ``None`` if invalid."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -727,7 +728,7 @@ def _check_group(
             )
         return GroupCheck(group, None, False)
     if group in stamps:
-        if _stamp(stamps[group]) is None or not is_erased(table, group, row):
+        if stamp_xid(stamps[group]) is None or not is_erased(table, group, row):
             return GroupCheck(
                 group, FailureKind.ERASURE_UNEXPLAINED, False, "not in erased form"
             )
@@ -1514,7 +1515,7 @@ class Verifier:
         tree = state.trees.get(key)
         if tree is None:
             tree = state.trees[key] = MerkleTree()
-        tree.add(_leaf(table, row))
+        tree.add(row_leaf(table, row))
         if row.get("seal_commitments") is None:
             self._fail(
                 FailureKind.COMMITMENT_MISSING,
@@ -1561,7 +1562,7 @@ class Verifier:
         if not isinstance(stamps, Mapping):
             return
         for group, value in stamps.items():
-            xid = _stamp(value)
+            xid = stamp_xid(value)
             if xid is None:
                 continue
             if pre_genesis and xid < enforce_from:
@@ -2101,7 +2102,9 @@ def _record_counts(payload: object) -> dict[tuple[str, str], int] | None:
     return None
 
 
-def _leaf(table: str, row: Mapping[str, Any]) -> bytes:
+def row_leaf(table: str, row: Mapping[str, Any]) -> bytes:
+    """The leaf hash of a stored row of ``table``; 32 zero bytes when it
+    cannot be encoded, which matches no sealed leaf."""
     try:
         if table == TRANSACTION:
             return leaf_hash(transaction_leaf_row(row))

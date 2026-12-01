@@ -74,6 +74,24 @@ def add_xid_index(table: Table) -> Index:
     return Index(xid_index_name(table.name), table.c[XID], table.c.id)
 
 
+def erased_index_name(table_name: str) -> str:
+    """Name of the partial index of a table's rows a scrub stamped."""
+    return f"{table_name}_erased_idx"
+
+
+def add_erased_index(table: Table) -> Index:
+    """Declare the partial index on ``id`` of the rows with ``seal_erased``.
+
+    ``erasure_journal`` reads only those rows; without it, it would read
+    every partition whole.
+    """
+    return Index(
+        erased_index_name(table.name),
+        table.c.id,
+        postgresql_where=table.c[ERASED].is_not(None),
+    )
+
+
 def has_integrity(table: Table) -> bool:
     """Tell whether a table was built with the integrity columns."""
     return COMMITMENTS in table.c

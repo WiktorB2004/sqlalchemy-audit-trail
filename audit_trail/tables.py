@@ -231,6 +231,8 @@ def build_tables(
     if integrity:
         integrity_schema.add_xid_index(transaction)
         integrity_schema.add_xid_index(activity)
+        integrity_schema.add_erased_index(transaction)
+        integrity_schema.add_erased_index(activity)
         seal_block = integrity_schema.block_table(metadata, seal_block_table)
     return AuditTables(
         metadata=metadata,

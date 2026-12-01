@@ -12,7 +12,9 @@ break. ``export_checkpoint`` gives a signed statement of the head of the
 chain to keep where the database cannot reach it; ``prepare_checkpoint``
 and ``record_checkpoint`` do the same in two steps, so that signing holds
 no lock or transaction. A ``KeyHistory`` says from which block on each key
-may no longer sign.
+may no longer sign. ``erasure_journal`` lists the scrubs since a point, for
+a checkpoint to commit to, and ``reapply_erasures`` erases those rows again
+after a restore brought them back.
 
 This makes the log tamper-evident, not tamper-proof: a change is detected,
 not prevented, and what verification can detect depends on where the
@@ -49,6 +51,17 @@ if TYPE_CHECKING:
     from audit_trail.integrity._canonical import CanonicalEncodingError
     from audit_trail.integrity._checkpoint import Checkpoint
     from audit_trail.integrity._history import KeyHistory, KeyWindow
+    from audit_trail.integrity._journal import (
+        ErasedRow,
+        Erasure,
+        ErasureJournal,
+        JournalRefusedError,
+        ReappliedErasures,
+        aerasure_journal,
+        areapply_erasures,
+        erasure_journal,
+        reapply_erasures,
+    )
     from audit_trail.integrity._note import NoteError
     from audit_trail.integrity._seal import (
         Genesis,
@@ -84,14 +97,19 @@ _LAZY = {
     "CanonicalEncodingError": "_canonical",
     "Checkpoint": "_checkpoint",
     "CheckpointRefusedError": "_anchor",
+    "ErasedRow": "_journal",
+    "Erasure": "_journal",
+    "ErasureJournal": "_journal",
     "FailureKind": "_verify",
     "Finding": "_verify",
     "Fork": "_anchor",
     "Genesis": "_seal",
     "KeyHistory": "_history",
+    "JournalRefusedError": "_journal",
     "KeyWindow": "_history",
     "NoteError": "_note",
     "NoteKind": "_verify",
+    "ReappliedErasures": "_journal",
     "RecordedCheckpoint": "_anchor",
     "ReplicationError": "_anchor",
     "SealHealth": "_seal",
@@ -104,13 +122,17 @@ _LAZY = {
     "aacknowledge": "_verify_db",
     "acknowledge": "_verify_db",
     "adeclare_fork": "_anchor",
+    "aerasure_journal": "_journal",
     "aexport_checkpoint": "_anchor",
     "aprepare_checkpoint": "_anchor",
+    "areapply_erasures": "_journal",
     "arecord_checkpoint": "_anchor",
     "averify": "_verify_db",
     "declare_fork": "_anchor",
+    "erasure_journal": "_journal",
     "export_checkpoint": "_anchor",
     "prepare_checkpoint": "_anchor",
+    "reapply_erasures": "_journal",
     "record_checkpoint": "_anchor",
     "verify": "_verify_db",
 }
@@ -136,15 +158,20 @@ __all__ = [
     "CanonicalEncodingError",
     "Checkpoint",
     "CheckpointRefusedError",
+    "ErasedRow",
+    "Erasure",
+    "ErasureJournal",
     "FailureKind",
     "Finding",
     "Fork",
     "Genesis",
     "Integrity",
+    "JournalRefusedError",
     "KeyHistory",
     "KeyWindow",
     "NoteError",
     "NoteKind",
+    "ReappliedErasures",
     "RecordedCheckpoint",
     "ReplicationError",
     "SealHealth",
@@ -157,13 +184,17 @@ __all__ = [
     "aacknowledge",
     "acknowledge",
     "adeclare_fork",
+    "aerasure_journal",
     "aexport_checkpoint",
     "aprepare_checkpoint",
+    "areapply_erasures",
     "arecord_checkpoint",
     "averify",
     "declare_fork",
+    "erasure_journal",
     "export_checkpoint",
     "prepare_checkpoint",
+    "reapply_erasures",
     "record_checkpoint",
     "verify",
 ]

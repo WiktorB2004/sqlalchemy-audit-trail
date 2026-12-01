@@ -54,7 +54,7 @@ Then start the chain once the application runs with `Integrity()`, as in step 3 
 The upgrade takes three steps, in this order:
 
 1. **Columns.** `migrations.add_integrity()` adds `xid` and the `seal_*` columns to both tables, and creates the block table. Existing rows keep `xid` `NULL`: they are out of scope.
-2. **Indexes.** `migrations.add_integrity_indexes()` builds the `(xid, id)` indexes online, one partition at a time with `CREATE INDEX CONCURRENTLY`, so it needs an `AUTOCOMMIT` connection.
+2. **Indexes.** `migrations.add_integrity_indexes()` builds the `(xid, id)` indexes and a partial index of the scrubbed rows (`(id) WHERE seal_erased IS NOT NULL`, for the [erasure journal](#erasures-across-restores)) online, one partition at a time with `CREATE INDEX CONCURRENTLY`, so it needs an `AUTOCOMMIT` connection. An install upgraded with an earlier version gets the partial index by running it again; the indexes it has already are left alone.
 3. **Genesis.** `migrations.write_genesis()` starts the chain. Run it only after **every** writer runs with `Integrity()`: rows written after it must carry commitments, and rows of an old writer fail as `COMMITMENT_MISSING`. Rows written between steps 1 and 3 are out of scope too (`PRE_GENESIS`), which gives a rolling deploy a defined order.
 
 ```python
@@ -223,7 +223,7 @@ The text is a [C2SP signed note](https://c2sp.org/signed-note): a two-line state
 
 **Extension lines.** An application can add its own lines to a checkpoint, signed with the rest: `export_checkpoint(conn, tables, signer=SIGNER, extensions=["example/assurance: high", "example/previous: <hash>"])`. They follow the statement, one per line, and `Checkpoint.from_note(text).extensions` gives them back; a changed, added or removed line breaks every signature. `verify()` does not read them, and they are not stored in the block, so keep them with the checkpoint. A line must be non-empty, at most 1024 bytes of UTF-8, without control characters, line breaks or invisible format characters (bidi overrides such as U+202E, zero-width characters), so that it reads as what it says, and must not start with `sqlalchemy-audit-trail/`, which is reserved for the package; `export_checkpoint` refuses such a line before it writes anything. Prefix your lines with a name of your own, as above. The C2SP tlog-checkpoint format calls extension lines NOT RECOMMENDED, because log monitors cannot audit them; this checkpoint is not a tlog-checkpoint, and nothing but your application reads these lines.
 
-The statement is a fixed block of lines, versioned by its first line (`sqlalchemy-audit-trail/checkpoint/v1`, two lines), and the extension lines come after it. A new field of the package gets a new statement version, never a new line in an old one, and readers accept every earlier version, so checkpoints written by 0.4.0 still read and verify. Checkpoints with extension lines need 0.5.0 or later to read: 0.4.0 refuses a third line.
+The statement is a fixed block of lines, versioned by its first line (`sqlalchemy-audit-trail/checkpoint/v1`, two lines; `sqlalchemy-audit-trail/checkpoint/v2`, three lines, when it commits to an [erasure journal](#erasures-across-restores)), and the extension lines come after it. A new field of the package gets a new statement version, never a new line in an old one, and readers accept every earlier version, so checkpoints written by 0.4.0 still read and verify. Checkpoints with extension lines need 0.5.0 or later to read: 0.4.0 refuses a third line.
 
 Storing it is up to you; the database must not be able to change it afterwards:
 
@@ -367,6 +367,48 @@ Restore the audit tables and the block table owned by `audit_maintenance`, as th
 **`pg_upgrade` to PostgreSQL 18**: `initdb` of 18 turns data checksums on by default, and `pg_upgrade` needs both clusters to match. For an old cluster without checksums, create the new one with `initdb --no-data-checksums`, or enable them on the old one first with `pg_checksums --enable`. The transaction ids are kept, so the chain needs nothing.
 
 Point-in-time recovery is detected only against a checkpoint: without tier 2, a restore to an earlier state looks like a consistent, shorter chain.
+
+### Erasures across restores
+
+A restore undoes every scrub run after its backup: the erased values and their salts are back, and the scrub's `audit.scrubbed` entry and stamps are gone with it, so the restored database cannot tell that it ever ran. `verify()` finds nothing wrong, because there is nothing left to compare. To erase them again, keep an **erasure journal** with your checkpoints:
+
+```python
+from audit_trail.integrity import erasure_journal, export_checkpoint
+
+with sealer_engine.connect() as conn:
+    journal = erasure_journal(conn, sealer.tables, since=OLDEST_BACKUP_TAKEN_AT)
+    checkpoint = export_checkpoint(conn, sealer.tables, signer=SIGNER, journal=journal)
+store_off_the_box(checkpoint.to_note(), journal.to_json())
+```
+
+`erasure_journal(since=...)` lists the scrubs recorded since a point, one per scrub transaction, built from the `audit.scrubbed` entries and the rows they stamped. For each row it holds the table, `id` and `xid`, the parts erased, the hash of the row's sealed fields and the seal block that held it, and it states the hash of each such block and of the genesis block. It holds no erased value and no salt. Choose `since` at or before the oldest backup you keep, such as the time of the checkpoint taken with it; `since=None` lists every scrub. It reads every row a scrub ever stamped, through the partial index `add_integrity_indexes()` builds, so run it with the checkpoints, not on every request. `to_json()` is its canonical form and `ErasureJournal.from_json()` reads it back.
+
+Given `journal=`, `export_checkpoint()` and `prepare_checkpoint()` write a version 2 statement: the version 1 line, then `{"erasure_journal":"<base64>"}`, the SHA-256 commitment of the journal's canonical form. They first check that every block the journal states is in the chain, with that hash, at or before the checkpoint's block, and refuse it otherwise. A checkpoint without a journal is the version 1 statement, byte for byte as before. A version 2 checkpoint needs this version or later to read.
+
+After a restore, and after `declare_fork()` when the restore calls for one, re-apply the journal **before the database is used again**:
+
+```python
+from audit_trail.integrity import reapply_erasures
+
+with maintenance_engine.connect() as conn:
+    result = reapply_erasures(
+        conn, tables, journal_text, checkpoint=checkpoint_note, verifier=KEYS
+    )
+for row in result.outside:
+    logging.warning("not re-applied: %s %s", row.table, row.id)
+```
+
+It trusts the journal only through the checkpoint, and refuses with `JournalRefusedError`, changing nothing, unless:
+
+- the checkpoint is signed, every signature of a key the verifier knows verifies, and at least one does; with `key_history=`, each such key is inside its window at the checkpoint's block;
+- the checkpoint commits to exactly this journal, and both are of this chain;
+- the restored chain still holds, with the same hash, at least one block the checkpoint or the journal states (the journal always states the genesis block, so a restore of the same chain passes this). The newest such block is `shared_to`: a block's hash covers every block before it, so the chain is proven the same up to there. A stated block below it with another hash is refused.
+
+Only rows sealed in a block at or before `shared_to`, whose sealed fields still give the hash the journal holds, are erased again. The rest are left alone and listed: `outside` (not sealed when the journal was built, or sealed after `shared_to`: nothing in the chain proves the row is the one that was erased), `missing` (gone, such as a dropped partition) and `mismatched` (changed since; `verify()` reports it). Seal before you take a backup, so that the rows it holds are sealed.
+
+`include_unproven=True` erases the `outside` rows too, after checking each one as far as the journal allows: the row is still there with the journal's table, `id` and `xid`; its sealed fields, `seal_commitments` among them, still give the journal's leaf hash; and every part the journal names still holds the value its commitment was made to, with its salt (or is erased and stamped already). The journal holds no value, so that is all it can check: the row matches what the scrub erased, but no block attests that it was in the chain the checkpoint was taken of. A row that fails a check is listed in `mismatched` and left alone. The rows erased this way are listed in `unproven`, and their `audit.scrubbed` entries carry `"unproven": true` in `reapplies`.
+
+The rows are erased as the original scrubs erased them, with their salts deleted and their parts stamped, in one transaction, and recorded by `audit.scrubbed` entries with the reason `audit.restore_reapply`, the severity of the original entry, and `reapplies`, the original scrub's transaction id and reasons. Parts already stamped are left alone, so a second run changes nothing (`already_erased` counts them). `verify()` then accounts for the new entries like any scrub. Its role needs what a scrub needs. `aerasure_journal()` and `areapply_erasures()` are the async forms.
 
 ### A logical replication cutover
 

@@ -587,7 +587,7 @@ _XID_INDEXES = text(
     JOIN pg_namespace n ON n.oid = t.relnamespace
     LEFT JOIN pg_index x
         ON x.indrelid = t.oid
-       AND pg_get_indexdef(x.indexrelid) LIKE '%(xid, id)'
+       AND pg_get_indexdef(x.indexrelid) LIKE :pattern
     LEFT JOIN pg_class ic ON ic.oid = x.indexrelid
     LEFT JOIN pg_inherits ti ON ti.inhrelid = t.oid
     LEFT JOIN pg_class pt ON pt.oid = ti.inhparent
@@ -601,16 +601,28 @@ _XID_INDEXES = text(
 )
 
 
-def xid_indexes(engine: Engine, schema: str) -> list[IndexRow]:
-    """Every audit table and partition with its ``(xid, id)`` index, if any."""
+XID_INDEX = "%(xid, id)"
+ERASED_INDEX = "%(id) WHERE (seal_erased IS NOT NULL)"
+
+
+def xid_indexes(
+    engine: Engine, schema: str, pattern: str = XID_INDEX
+) -> list[IndexRow]:
+    """Every audit table and partition with its index whose definition ends
+    as ``pattern`` (the ``(xid, id)`` one by default), if any."""
     with engine.connect() as conn:
-        rows = conn.execute(_XID_INDEXES, {"schema": schema}).all()
+        rows = conn.execute(_XID_INDEXES, {"schema": schema, "pattern": pattern}).all()
     return [IndexRow(*row) for row in rows]
 
 
 def check_index_tree(engine: Engine, schema: str) -> None:
-    """Every table has a valid index, attached to its parent's index."""
-    rows = xid_indexes(engine, schema)
+    """Every table has both valid indexes, attached to its parent's index."""
+    for pattern in (XID_INDEX, ERASED_INDEX):
+        check_one_index_tree(engine, schema, pattern)
+
+
+def check_one_index_tree(engine: Engine, schema: str, pattern: str) -> None:
+    rows = xid_indexes(engine, schema, pattern)
     assert {row.table for row in rows if row.parent_table is None} == {
         "audit_transaction",
         "audit_activity",
@@ -642,6 +654,9 @@ def test_add_integrity_upgrades_an_existing_install(
         assert "pg_current_xact_id()" in str(xid["default"])
     # The ALTER step, which holds ACCESS EXCLUSIVE, builds no index.
     assert all(row.index_name is None for row in xid_indexes(engine, schema))
+    assert all(
+        row.index_name is None for row in xid_indexes(engine, schema, ERASED_INDEX)
+    )
 
     with autocommit(engine) as auto:
         before = auto.execute(text("SHOW lock_timeout")).scalar()
@@ -649,7 +664,8 @@ def test_add_integrity_upgrades_an_existing_install(
         assert migrations.add_integrity_indexes(auto, tables) == []  # idempotent
         assert auto.execute(text("SHOW lock_timeout")).scalar() == before
     leaves = [r for r in xid_indexes(engine, schema) if r.kind == "r"]
-    assert len(built) == len(leaves) > 2
+    # The (xid, id) index and the partial index of erased rows.
+    assert len(built) == 2 * len(leaves) > 4
     check_index_tree(engine, schema)
 
     new = AuditTrail(engine, schema=schema, **OPTIONS)
@@ -664,6 +680,27 @@ def test_add_integrity_upgrades_an_existing_install(
     assert old_row["seal_commitments"] is None
     assert new_row["xid"] is not None
     check_activity(new_row)
+
+
+def test_add_integrity_indexes_adds_the_erased_index_to_an_upgraded_install(
+    engine: Engine, schema: str, old_install: Env
+) -> None:
+    # An install upgraded before the partial index existed has only the
+    # (xid, id) indexes; running the helper again adds the partial ones.
+    tables = old_install.trail.tables
+    with engine.begin() as conn:
+        migrations.add_integrity(conn, tables)
+    with autocommit(engine) as auto:
+        migrations.add_integrity_indexes(auto, tables)
+        for table in ("audit_transaction", "audit_activity"):
+            auto.execute(text(f'DROP INDEX "{schema}"."{table}_erased_idx"'))
+        assert all(
+            row.index_name is None for row in xid_indexes(engine, schema, ERASED_INDEX)
+        )
+        built = migrations.add_integrity_indexes(auto, tables)
+    assert built
+    assert all(name.endswith("_erased_idx") for name in built)
+    check_index_tree(engine, schema)
 
 
 @pytest.fixture
