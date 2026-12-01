@@ -213,7 +213,7 @@ def test_a_checkpoint_carries_extension_lines(env: Env) -> None:
     assert failed(report) == {FailureKind.BAD_SIGNATURE}
 
 
-@pytest.mark.parametrize("line", ["", "a\nb", "audit-trail/x", "x" * 1025])
+@pytest.mark.parametrize("line", ["", "a\nb", "sqlalchemy-audit-trail/x", "x" * 1025])
 def test_an_invalid_extension_line_is_refused_before_writing(
     env: Env, line: str
 ) -> None:

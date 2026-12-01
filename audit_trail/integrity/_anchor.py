@@ -158,7 +158,7 @@ def export_checkpoint(
             and signed with it; ``Checkpoint.extensions`` gives them back.
             Each is non-empty, at most 1024 bytes of
             UTF-8, without control characters, and does not start with
-            ``audit-trail/`` or ``sqlalchemy-audit-trail/``. They are not
+            ``sqlalchemy-audit-trail/``. They are not
             stored in the block: keep them with the checkpoint.
 
     Returns:

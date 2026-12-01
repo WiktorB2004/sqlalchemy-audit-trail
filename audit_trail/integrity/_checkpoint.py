@@ -22,8 +22,7 @@ first line and its own number of lines; readers accept every version up to
 theirs, so a checkpoint keeps reading after an upgrade. The lines after the
 statement belong to the application (``check_extension``): signed with the
 rest of the text, never read by ``verify``. Lines starting with
-``audit-trail/`` or ``sqlalchemy-audit-trail/`` are reserved for the
-package.
+``sqlalchemy-audit-trail/`` are reserved for the package.
 
 It travels as a C2SP signed note (``_note``), so existing note tooling can
 check the signatures. It is not a C2SP tlog-checkpoint: the head is a hash
@@ -65,8 +64,8 @@ from audit_trail.integrity._sign import SignatureVerifier, Signer
 HEADER = context("checkpoint").decode()
 """First line of a version 1 statement, the current one."""
 
-RESERVED_PREFIXES = ("audit-trail/", "sqlalchemy-audit-trail/")
-"""Extension lines may not start with these: they are the package's."""
+RESERVED_PREFIX = "sqlalchemy-audit-trail/"
+"""Extension lines may not start with this: such lines are the package's."""
 
 MAX_EXTENSION_LENGTH = 1024
 """Most UTF-8 bytes in one extension line."""
@@ -180,8 +179,7 @@ def check_extension(line: str) -> None:
 
     An extension line is non-empty text of at most ``MAX_EXTENSION_LENGTH``
     UTF-8 bytes, with no control character (C0, DEL or C1) and no line or
-    paragraph separator, and does not start with one of
-    ``RESERVED_PREFIXES``.
+    paragraph separator, and does not start with ``RESERVED_PREFIX``.
 
     Raises:
         ValueError: The line is not one.
@@ -196,10 +194,10 @@ def check_extension(line: str) -> None:
         raise ValueError(
             f"an extension line is at most {MAX_EXTENSION_LENGTH} bytes of UTF-8"
         )
-    if line.startswith(RESERVED_PREFIXES):
+    if line.startswith(RESERVED_PREFIX):
         raise ValueError(
-            f"extension line {line!r} starts with a prefix reserved for the "
-            "package: " + ", ".join(RESERVED_PREFIXES)
+            f"extension line {line!r} starts with {RESERVED_PREFIX}, which is "
+            "reserved for the package"
         )
 
 

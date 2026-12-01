@@ -121,7 +121,7 @@ BAD_LINES = [
     "a\u2029b",
     "x" * (MAX_EXTENSION_LENGTH + 1),
     "\u00e9" * (MAX_EXTENSION_LENGTH // 2 + 1),
-    "audit-trail/journal: x",
+    "sqlalchemy-audit-trail/journal: x",
     "sqlalchemy-audit-trail/checkpoint/v1",
 ]
 BAD_IDS = [
@@ -148,8 +148,13 @@ def test_an_invalid_extension_line_is_refused(line: str) -> None:
 
 @pytest.mark.parametrize(
     "line",
-    ["x" * MAX_EXTENSION_LENGTH, "example/note: caf\u00e9 \u2014 ok", " padded "],
-    ids=["longest", "unicode", "spaces"],
+    [
+        "x" * MAX_EXTENSION_LENGTH,
+        "example/note: caf\u00e9 \u2014 ok",
+        " padded ",
+        "audit-trail/note: an app may use this prefix",
+    ],
+    ids=["longest", "unicode", "spaces", "audit-trail prefix"],
 )
 def test_a_valid_extension_line_is_kept(line: str) -> None:
     check_extension(line)
