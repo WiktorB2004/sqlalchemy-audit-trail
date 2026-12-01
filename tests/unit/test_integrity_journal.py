@@ -27,13 +27,14 @@ GOLDEN = NOTES["checkpoint"]
 CHAIN = "6f1c2a4e-5b3d-4c7e-9a8b-0d1e2f3a4b5c"
 LEAF = bytes(range(32))
 BLOCK = bytes(range(32, 64))
+GENESIS = bytes(range(64, 96))
 
 
 def journal() -> ErasureJournal:
     return ErasureJournal(
         CHAIN,
         datetime(2026, 11, 1, tzinfo=UTC),
-        ((4, BLOCK),),
+        ((1, GENESIS), (4, BLOCK)),
         (
             Erasure(
                 812,
@@ -63,7 +64,8 @@ def base() -> Checkpoint:
 def test_the_canonical_form() -> None:
     text = journal().to_json()
     assert text == (
-        '{"blocks":[[4,"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="]],'
+        '{"blocks":[[1,"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="],'
+        '[4,"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="]],'
         '"chain":"6f1c2a4e-5b3d-4c7e-9a8b-0d1e2f3a4b5c",'
         '"erasures":[{"erased_at":"2026-11-30T12:00:00.000000Z",'
         '"reasons":["legal_request"],"rows":['
@@ -108,10 +110,10 @@ def test_a_journal_that_is_not_canonical_is_refused() -> None:
 
 
 def test_rows_must_name_the_stated_blocks() -> None:
-    with pytest.raises(ValueError, match="blocks are exactly"):
-        replace(journal(), blocks=())
-    with pytest.raises(ValueError, match="blocks are exactly"):
-        replace(journal(), blocks=((4, BLOCK), (5, BLOCK)))
+    with pytest.raises(ValueError, match="blocks are the genesis block"):
+        replace(journal(), blocks=((4, BLOCK),))
+    with pytest.raises(ValueError, match="blocks are the genesis block"):
+        replace(journal(), blocks=((1, GENESIS), (4, BLOCK), (5, BLOCK)))
 
 
 @pytest.mark.parametrize(

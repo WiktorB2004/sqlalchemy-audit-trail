@@ -9,6 +9,7 @@ restored chain is declared a fork before the erasures are re-applied.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -47,7 +48,7 @@ from audit_trail.integrity import (
 )
 from audit_trail.integrity._checkpoint import HEADER, HEADER_V2
 from audit_trail.integrity._ed25519 import Ed25519Signer, Ed25519Verifier
-from audit_trail.integrity._journal import ErasureJournal
+from audit_trail.integrity._journal import ErasureJournal, stamped_rows
 from audit_trail.integrity._options import Integrity
 from audit_trail.integrity._seal import block_table
 from audit_trail.integrity._verify import NoteKind, VerificationReport
@@ -286,17 +287,99 @@ def test_a_journal_without_a_restore_changes_nothing(env: Env, models: Models) -
     assert result.already_erased == journal.rows
 
 
+def restore_unsealed_scrub(
+    env: Env, models: Models
+) -> tuple[ErasureJournal, Checkpoint]:
+    """A scrub of rows not sealed yet when the journal was built, undone.
+
+    The backup holds document 2 unsealed; the restore brings it back
+    unerased, and the fork's closing seal seals it in the new incarnation.
+    """
+    last_good = export(env)
+    write_doc(env, models, 2)
+    sequences = backup(env)
+    env.trail.scrub("Doc", object_id_for(models.Doc, 2), reason="retention")
+    journal = journal_of(env)
+    assert journal.rows
+    assert all(row.seq is None for e in journal.erasures for row in e.rows)
+    checkpoint = export(env, journal=journal)
+    restore(env, sequences)
+    with env.engine.connect() as conn:
+        declare_fork(
+            conn, env.trail.tables, last_good, reason="restored", signer=SEALER
+        )
+    return journal, checkpoint
+
+
+def labels_of(env: Env, models: Models, doc_id: int) -> list[Any]:
+    object_id = object_id_for(models.Doc, doc_id)
+    return [r["object_label"] for r in doc_rows(env) if r["object_id"] == object_id]
+
+
 def test_rows_not_sealed_in_the_shared_prefix_are_left_alone(
     env: Env, models: Models
 ) -> None:
-    write_doc(env, models, 2)
-    env.trail.scrub("Doc", object_id_for(models.Doc, 2))
-    journal = journal_of(env)
-    assert all(row.seq is None for e in journal.erasures for row in e.rows)
-    checkpoint = export(env, journal=journal)
+    journal, checkpoint = restore_unsealed_scrub(env, models)
     result = reapply(env, journal, checkpoint)
     assert len(result.outside) == journal.rows
-    assert result.activity_rows == 0
+    assert result.unproven == ()
+    assert (result.activity_rows, result.transaction_rows) == (0, 0)
+    assert all(label is not None for label in labels_of(env, models, 2))
+
+
+def test_include_unproven_erases_rows_outside_the_prefix(
+    env: Env, models: Models
+) -> None:
+    journal, checkpoint = restore_unsealed_scrub(env, models)
+    result = reapply(env, journal, checkpoint, include_unproven=True)
+    assert len(result.unproven) == journal.rows
+    assert (result.outside, result.missing, result.mismatched) == ((), (), ())
+    assert result.activity_rows == journal.rows
+    assert set(labels_of(env, models, 2)) == {None}
+    assert all(label is not None for label in labels_of(env, models, 1))
+    reapplied = [
+        r["data"]["payload"]
+        for r in env.activities()
+        if r["verb"] == "audit.scrubbed"
+        and r["data"]["payload"].get("reason") == "audit.restore_reapply"
+    ]
+    assert [p["reapplies"]["unproven"] for p in reapplied] == [True]
+    assert reapplied[0]["reapplies"]["reasons"] == ["retention"]
+    seal(env)
+    report = run(env, checkpoints=[checkpoint.to_note()], verifier=KEYS)
+    assert report.failures == []
+    again = reapply(env, journal, checkpoint, include_unproven=True)
+    assert again.unproven == ()
+    assert again.already_erased == journal.rows
+
+
+def test_include_unproven_leaves_a_row_whose_values_changed(
+    env: Env, models: Models
+) -> None:
+    journal, checkpoint = restore_unsealed_scrub(env, models)
+    activity = env.trail.tables.activity
+    noted = next(
+        r
+        for r in doc_rows(env)
+        if r["verb"] == JournalEvent.NOTED.value
+        and r["object_id"] == object_id_for(models.Doc, 2)
+    )
+    with env.engine.begin() as conn:
+        conn.execute(
+            activity.update()
+            .where(activity.c.id == noted["id"])
+            .values(
+                data=activity.c.data.op("||")(
+                    text("""'{"payload": {"note": "y"}}'::jsonb""")
+                )
+            )
+        )
+    result = reapply(env, journal, checkpoint, include_unproven=True)
+    assert [row.id for row in result.mismatched] == [noted["id"]]
+    assert len(result.unproven) == journal.rows - 1
+    assert {r["object_label"] for r in doc_rows(env) if r["id"] == noted["id"]} != {
+        None
+    }
 
 
 def test_since_limits_the_journal(env: Env, models: Models) -> None:
@@ -305,7 +388,7 @@ def test_since_limits_the_journal(env: Env, models: Models) -> None:
     assert journal_of(env).erasures
     later = journal_of(env, since=datetime.now(UTC) + timedelta(days=1))
     assert later.erasures == ()
-    assert later.blocks == ()
+    assert [seq for seq, _ in later.blocks] == [1]
     with pytest.raises(ValueError, match="timezone-aware"):
         journal_of(env, since=datetime(2026, 1, 1))
 
@@ -350,7 +433,7 @@ def test_a_mismatched_journal_is_refused(
     with pytest.raises(JournalRefusedError, match="no erasure journal"):
         reapply(env, journal, without)
     kept = journal.erasures[:1]
-    named = {row.seq for erasure in kept for row in erasure.rows}
+    named = {1} | {row.seq for erasure in kept for row in erasure.rows}
     other = replace(
         journal,
         erasures=kept,
@@ -378,8 +461,10 @@ def test_a_chain_that_shares_no_stated_block_is_refused(
     journal, checkpoint = scrubbed
     block = block_table(env.trail.tables)
     with env.engine.begin() as conn:
-        conn.execute(block.update().values(block_hash=bytes(32)).where(block.c.seq > 1))
-    with pytest.raises(JournalRefusedError):
+        conn.execute(
+            block.update().values(block_hash=bytes(32)).where(block.c.seq >= 1)
+        )
+    with pytest.raises(JournalRefusedError, match="nothing is proven shared"):
         reapply(env, journal, checkpoint)
 
 
@@ -471,3 +556,38 @@ async def test_the_async_forms(
             conn, tables, journal, checkpoint=checkpoint, verifier=KEYS
         )
     assert result.already_erased == journal.rows
+
+
+# -- the index -------------------------------------------------------------------
+
+
+def test_the_journal_scan_uses_the_erased_index(env: Env, models: Models) -> None:
+    scrub_doc(env, models)
+    schema = env.trail.tables.activity.schema
+    for table in (env.trail.tables.activity, env.trail.tables.transaction):
+        statement = stamped_rows(table).compile(
+            env.engine, compile_kwargs={"literal_binds": True}
+        )
+        with env.engine.begin() as conn:
+            # The tables are tiny; without this a sequential scan is cheaper.
+            conn.execute(text("SET LOCAL enable_seqscan = off"))
+            plan = "\n".join(conn.execute(text(f"EXPLAIN {statement}")).scalars().all())
+            # A partition's index of the partial index is named by PostgreSQL.
+            used = set(re.findall(r"Index Scan (?:on|using) (\S+)", plan))
+            definitions = (
+                conn.execute(
+                    text(
+                        "SELECT indexdef FROM pg_indexes "
+                        "WHERE schemaname = :schema AND indexname = ANY(:names)"
+                    ),
+                    {"schema": schema, "names": sorted(used)},
+                )
+                .scalars()
+                .all()
+            )
+        assert "Seq Scan" not in plan, plan
+        assert used, plan
+        assert len(definitions) == len(used)
+        assert all(
+            d.endswith("WHERE (seal_erased IS NOT NULL)") for d in definitions
+        ), definitions

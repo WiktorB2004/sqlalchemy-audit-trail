@@ -45,6 +45,7 @@ import logging
 import random
 import time
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
 from sqlalchemy import Connection, MetaData, text
@@ -420,10 +421,15 @@ def add_integrity_indexes(
     lock_timeout: str = "2s",
     attempts: int = 5,
 ) -> list[str]:
-    """Build the ``(xid, id)`` indexes of the integrity columns online.
+    """Build the indexes of the integrity columns online.
 
+    Two per audit table: the ``(xid, id)`` index the sealer and ``verify``
+    read by, and a partial index on ``id`` of the rows a scrub stamped
+    (``WHERE seal_erased IS NOT NULL``), which ``erasure_journal`` reads.
     The second step after ``add_integrity``; a fresh install made with
-    integrity on already has the indexes, and this does nothing there. The
+    integrity on already has the indexes, and this does nothing there. An
+    install upgraded before the partial index existed gets it by running
+    this again. The
     index of a partitioned table cannot be built ``CONCURRENTLY``, so it is
     built the way PostgreSQL documents for partitioned tables, from the top:
 
@@ -475,6 +481,14 @@ def add_integrity_indexes(
             "INDEX CONCURRENTLY cannot run inside a transaction block"
         )
     builder = _IndexBuilder(connection, lock_timeout, attempts)
+    specs = (
+        _IndexSpec(_XID_KEY, "", integrity_schema.xid_index_name),
+        _IndexSpec(
+            "id",
+            f" WHERE {integrity_schema.ERASED} IS NOT NULL",
+            integrity_schema.erased_index_name,
+        ),
+    )
     previous = _pg.set_config(connection, "lock_timeout", lock_timeout, local=False)
     try:
         for table in (tables.transaction, tables.activity):
@@ -487,7 +501,8 @@ def add_integrity_indexes(
                     f"table {qualified_name(table.schema, table.name)} does "
                     "not exist; create the audit tables first"
                 )
-            builder.partitioned(oid, integrity_schema.xid_index_name(table.name))
+            for spec in specs:
+                builder.partitioned(oid, spec.name_of(table.name), spec)
     finally:
         if not connection.invalidated:
             _pg.set_config(connection, "lock_timeout", previous, local=False)
@@ -569,6 +584,15 @@ _ATTACHED = text(
 )
 
 
+@dataclass(frozen=True)
+class _IndexSpec:
+    """One index ``add_integrity_indexes`` builds: key, predicate, naming."""
+
+    key: str
+    where: str
+    name_of: Callable[[str], str]
+
+
 class _IndexBuilder:
     """The recursive steps of ``add_integrity_indexes``."""
 
@@ -578,13 +602,13 @@ class _IndexBuilder:
         self.attempts = attempts
         self.built: list[str] = []
 
-    def partitioned(self, table: int, index: str) -> int:
+    def partitioned(self, table: int, index: str, spec: _IndexSpec) -> int:
         """Create the ``ON ONLY`` index of a partitioned table, fill it in."""
         schema, name = self._names(table)
         quoted = qualified_name(schema, name)
         self._short(
             f"CREATE INDEX IF NOT EXISTS {_PREPARER.quote(index)} ON ONLY "
-            f"{quoted} ({_XID_KEY})"
+            f"{quoted} ({spec.key}){spec.where}"
         )
         index_oid = self._index(table, index)
         if index_oid is None:
@@ -596,11 +620,11 @@ class _IndexBuilder:
             attached: str | None = self.connection.execute(
                 _ATTACHED, {"parent": index_oid, "table": child}
             ).scalar_one_or_none()
-            child_index = attached or integrity_schema.xid_index_name(child_name)
+            child_index = attached or spec.name_of(child_name)
             if kind == "p":
-                self.partitioned(child, child_index)
+                self.partitioned(child, child_index, spec)
             elif attached is None:
-                self._leaf(child, child_schema, child_name, child_index)
+                self._leaf(child, child_schema, child_name, child_index, spec)
             if attached is None:
                 self._short(
                     f"ALTER INDEX {qualified_name(schema, index)} ATTACH "
@@ -608,7 +632,9 @@ class _IndexBuilder:
                 )
         return index_oid
 
-    def _leaf(self, table: int, schema: str, name: str, index: str) -> None:
+    def _leaf(
+        self, table: int, schema: str, name: str, index: str, spec: _IndexSpec
+    ) -> None:
         existing = self.connection.execute(
             _INDEX, {"table": table, "name": index}
         ).one_or_none()
@@ -626,7 +652,7 @@ class _IndexBuilder:
             _pg.execute_ddl(
                 self.connection,
                 f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {_PREPARER.quote(index)} "
-                f"ON {qualified_name(schema, name)} ({_XID_KEY})",
+                f"ON {qualified_name(schema, name)} ({spec.key}){spec.where}",
             )
         finally:
             if not self.connection.invalidated:

@@ -10,7 +10,8 @@ it (``Checkpoint.journal``, a version 2 statement), and after a restore
 Each entry is one scrub, by its transaction id, and names every row it
 erased: its table, ``id`` and ``xid``, the groups erased, the leaf hash of
 its sealed fields (which a scrub never changes) and the seal block that
-held it, if any. The journal also states the hash of each block it names.
+held it, if any. The journal also states the hash of each block it names,
+and of the genesis block, which every restore of the chain shares.
 It holds no erased value and no salt.
 
 Its canonical form is the ``canonical`` JSON of::
@@ -47,7 +48,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Connection, Table, select, text
+from sqlalchemy import Connection, Select, Table, select, text
 
 from audit_trail import _pg
 from audit_trail.context import AuditContext
@@ -80,12 +81,15 @@ from audit_trail.integrity._verify import (
     Verifier,
     _leaf,
     _stamp,
+    check_groups,
 )
 from audit_trail.tables import AuditTables
 
 if TYPE_CHECKING:
     # Sync-only hosts lack greenlet; only the async variants need asyncio.
     from sqlalchemy.ext.asyncio import AsyncConnection
+
+    from audit_trail.serialization import JSONValue
 
 JOURNAL_VERSION = 1
 """Value of ``v`` in a journal."""
@@ -203,7 +207,8 @@ class ErasureJournal:
     Attributes:
         chain: The chain id.
         since: Only scrubs recorded at or after this; ``None`` for all.
-        blocks: ``(seq, block_hash)`` of every block a row names, sorted:
+        blocks: ``(seq, block_hash)`` of the genesis block and of every
+            block a row names, sorted:
             what the chain held when the journal was built.
         erasures: The scrubs, by ``xid``.
 
@@ -236,9 +241,13 @@ class ErasureJournal:
         xids = [e.xid for e in self.erasures]
         if len(set(xids)) != len(xids):
             raise ValueError("an xid has one erasure")
-        named = {r.seq for e in self.erasures for r in e.rows if r.seq is not None}
+        named = {1} | {
+            r.seq for e in self.erasures for r in e.rows if r.seq is not None
+        }
         if named != stated:
-            raise ValueError("blocks are exactly the blocks the rows name")
+            raise ValueError(
+                "blocks are the genesis block and the blocks the rows name"
+            )
 
     @property
     def rows(self) -> int:
@@ -446,13 +455,11 @@ def _build(
         if isinstance(reason, str):
             entry["reasons"].add(reason)
 
-    used: set[int] = set()
+    used: set[int] = {1}
     for name, table in ((ACTIVITY, tables.activity), (TRANSACTION, tables.transaction)):
-        statement = select(table).where(
-            table.c[_schema.ERASED].is_not(None), table.c[_schema.XID].is_not(None)
-        )
         result = connection.execute(
-            statement, execution_options={"yield_per": _schema.DEFAULT_CHUNK_ROWS}
+            stamped_rows(table),
+            execution_options={"yield_per": _schema.DEFAULT_CHUNK_ROWS},
         )
         for row in result.mappings():
             stamps = row[_schema.ERASED]
@@ -494,6 +501,17 @@ def _build(
     )
     return ErasureJournal(
         chain, since, tuple((seq, hashes[seq]) for seq in sorted(used)), erasures
+    )
+
+
+def stamped_rows(table: Table) -> Select[Any]:
+    """The rows of a table a scrub stamped, as the journal reads them.
+
+    The predicate is the one of the partial index ``add_integrity_indexes``
+    builds (``seal_erased IS NOT NULL``), so the scan reads only those rows.
+    """
+    return select(table).where(
+        table.c[_schema.ERASED].is_not(None), table.c[_schema.XID].is_not(None)
     )
 
 
@@ -575,13 +593,18 @@ class ReappliedErasures:
             a scrub and a ``scrub_actor`` counts once for each.
         transaction_rows: ``audit_transaction`` rows changed.
         already_erased: Rows whose groups were stamped already, left alone.
-        outside: Rows not sealed within the shared prefix, left alone:
-            nothing proves the row here is the one the scrub erased. Erase
-            them with ``scrub`` or ``scrub_actor`` if they are.
+        outside: Rows not sealed within the shared prefix, left alone
+            without ``include_unproven``: nothing in the chain proves the
+            row here is the one the scrub erased.
         missing: Rows the database no longer has, such as rows of a dropped
             partition.
-        mismatched: Rows within the shared prefix whose sealed fields no
-            longer match the journal, left alone; ``verify`` reports them.
+        mismatched: Rows that are no longer the row the journal names, left
+            alone: another ``xid`` or leaf hash, or, for an unproven row, a
+            value that no longer matches its commitment. Within the shared
+            prefix ``verify`` reports them too.
+        unproven: Rows outside the shared prefix that ``include_unproven``
+            erased again, after checking them; also counted in
+            ``activity_rows`` and ``transaction_rows``.
     """
 
     shared_to: int
@@ -591,6 +614,7 @@ class ReappliedErasures:
     outside: tuple[ErasedRow, ...] = ()
     missing: tuple[ErasedRow, ...] = ()
     mismatched: tuple[ErasedRow, ...] = ()
+    unproven: tuple[ErasedRow, ...] = ()
 
 
 def reapply_erasures(
@@ -602,6 +626,7 @@ def reapply_erasures(
     verifier: SignatureVerifier,
     key_history: KeyHistory | None = None,
     context: AuditContext | None = None,
+    include_unproven: bool = False,
 ) -> ReappliedErasures:
     """Erase again, after a restore, the rows a trusted journal names.
 
@@ -620,8 +645,9 @@ def reapply_erasures(
     (``shared_to``); a stated block at or below that with another hash is
     refused. A row is erased again only when the journal names a seal block
     for it within that prefix and its sealed fields still give the leaf
-    hash the journal holds. Groups already stamped are left alone, so a
-    second run changes nothing.
+    hash the journal holds; with ``include_unproven``, also the rows
+    outside it that pass the checks described there. Groups already stamped
+    are left alone, so a second run changes nothing.
 
     In one ``READ COMMITTED`` transaction of its own, each scrub's rows are
     erased as ``scrub`` and ``scrub_actor`` erase them (salts deleted,
@@ -641,6 +667,18 @@ def reapply_erasures(
         key_history: When each key was valid, by block ``seq``.
         context: Who re-applies, for the entries; else the active
             ``context()``, else anonymous.
+        include_unproven: Also erase again the rows outside the shared
+            prefix (``outside``): not sealed when the journal was built, or
+            sealed after ``shared_to``. Only a row that is still there with
+            the journal's table, ``id`` and ``xid``, whose leaf hash (which
+            covers its ``seal_commitments``) still matches, and whose every
+            part the journal names still holds the value its commitment was
+            made to, with its salt (or is erased and stamped already). The
+            journal holds no value, so this is the most it can check: such
+            a row matches what the scrub erased, but no seal block attests
+            it was in the chain the checkpoint was taken of. Their entries
+            carry ``"unproven": true`` in ``reapplies``, and the result
+            lists them in ``unproven``.
 
     Returns:
         What was erased, and the rows left alone.
@@ -672,54 +710,52 @@ def reapply_erasures(
             raise JournalRefusedError("the checkpoint is of another chain")
         shared_to = _shared_prefix(connection, block, journal, checkpoint)
         outside: list[ErasedRow] = []
+        unproven: list[ErasedRow] = []
         missing: list[ErasedRow] = []
         mismatched: list[ErasedRow] = []
         already = activity_rows = transaction_rows = 0
         for erasure in journal.erasures:
-            inside = []
-            for row in erasure.rows:
-                if row.seq is None or row.seq > shared_to:
-                    outside.append(row)
-                else:
-                    inside.append(row)
-            current = _current_rows(connection, tables, inside)
-            scrub_ids: set[int] = set()
-            actor_ids: set[int] = set()
-            transaction_ids: set[int] = set()
-            for row in inside:
-                found = current.get((row.table, row.id))
-                if found is None:
-                    missing.append(row)
+            inside = [r for r in erasure.rows if _proven(r, shared_to)]
+            beyond = [r for r in erasure.rows if not _proven(r, shared_to)]
+            if not include_unproven:
+                outside.extend(beyond)
+                beyond = []
+            current = _current_rows(connection, tables, [*inside, *beyond])
+            for rows, unproven_rows in ((inside, False), (beyond, True)):
+                targets = _Targets()
+                for row in rows:
+                    found = current.get((row.table, row.id))
+                    if found is None:
+                        missing.append(row)
+                    elif not _same_row(row, found, check_values=unproven_rows):
+                        mismatched.append(row)
+                    elif all(g in (found[_schema.ERASED] or {}) for g in row.groups):
+                        already += 1
+                    else:
+                        targets.add(row)
+                        if unproven_rows:
+                            unproven.append(row)
+                if not targets:
                     continue
-                if int(found[_schema.XID]) != row.xid or not hmac.compare_digest(
-                    _leaf(row.table, found), row.leaf
-                ):
-                    mismatched.append(row)
-                    continue
-                stamps = found[_schema.ERASED] or {}
-                if all(group in stamps for group in row.groups):
-                    already += 1
-                    continue
-                if row.table == TRANSACTION:
-                    transaction_ids.add(row.id)
-                    continue
-                if set(SCRUB_GROUPS) <= set(row.groups):
-                    scrub_ids.add(row.id)
-                if "actor" in row.groups:
-                    actor_ids.add(row.id)
-            if not (scrub_ids or actor_ids or transaction_ids):
-                continue
-            result = privacy.reapply(
-                connection,
-                tables,
-                scrub_ids=scrub_ids,
-                actor_ids=actor_ids,
-                transaction_ids=transaction_ids,
-                reapplies={"xid": erasure.xid, "reasons": list(erasure.reasons)},
-                record=privacy.ScrubbedRecord(erasure.severity, record_context, None),
-            )
-            activity_rows += result.activity_rows
-            transaction_rows += result.transaction_rows
+                reapplies: dict[str, JSONValue] = {
+                    "xid": erasure.xid,
+                    "reasons": list(erasure.reasons),
+                }
+                if unproven_rows:
+                    reapplies["unproven"] = True
+                result = privacy.reapply(
+                    connection,
+                    tables,
+                    scrub_ids=targets.scrub,
+                    actor_ids=targets.actor,
+                    transaction_ids=targets.transaction,
+                    reapplies=reapplies,
+                    record=privacy.ScrubbedRecord(
+                        erasure.severity, record_context, None
+                    ),
+                )
+                activity_rows += result.activity_rows
+                transaction_rows += result.transaction_rows
     return ReappliedErasures(
         shared_to,
         activity_rows,
@@ -728,7 +764,58 @@ def reapply_erasures(
         tuple(outside),
         tuple(missing),
         tuple(mismatched),
+        tuple(unproven),
     )
+
+
+def _proven(row: ErasedRow, shared_to: int) -> bool:
+    """Whether a row was sealed within the proven-shared prefix."""
+    return row.seq is not None and row.seq <= shared_to
+
+
+def _same_row(row: ErasedRow, found: Mapping[str, Any], *, check_values: bool) -> bool:
+    """Whether the stored row is the one the journal names.
+
+    Its ``xid`` and leaf hash match the journal's; the leaf covers its
+    sealed fields, ``seal_commitments`` among them. With ``check_values``,
+    each group the journal names must also still hold the value that
+    commitment was made to (with its salt), or be in erased form with a
+    stamp: what ``verify`` checks for a sealed row.
+    """
+    if int(found[_schema.XID]) != row.xid or not hmac.compare_digest(
+        _leaf(row.table, found), row.leaf
+    ):
+        return False
+    if not check_values:
+        return True
+    if found.get(_schema.COMMITMENTS) is None:
+        return False
+    return not any(
+        check.failure is not None
+        for check in check_groups(row.table, found)
+        if check.group in row.groups or not check.group
+    )
+
+
+@dataclass
+class _Targets:
+    """The rows of one scrub to erase again, by the part erased."""
+
+    scrub: set[int] = field(default_factory=set)
+    actor: set[int] = field(default_factory=set)
+    transaction: set[int] = field(default_factory=set)
+
+    def add(self, row: ErasedRow) -> None:
+        if row.table == TRANSACTION:
+            self.transaction.add(row.id)
+            return
+        if set(SCRUB_GROUPS) <= set(row.groups):
+            self.scrub.add(row.id)
+        if "actor" in row.groups:
+            self.actor.add(row.id)
+
+    def __bool__(self) -> bool:
+        return bool(self.scrub or self.actor or self.transaction)
 
 
 async def areapply_erasures(
@@ -740,6 +827,7 @@ async def areapply_erasures(
     verifier: SignatureVerifier,
     key_history: KeyHistory | None = None,
     context: AuditContext | None = None,
+    include_unproven: bool = False,
 ) -> ReappliedErasures:
     """Async ``reapply_erasures``, on an ``AsyncConnection``; the same arguments.
 
@@ -756,6 +844,7 @@ async def areapply_erasures(
             verifier=verifier,
             key_history=key_history,
             context=context,
+            include_unproven=include_unproven,
         )
     )
 
