@@ -164,8 +164,9 @@ SkipReason = Literal[
     "detach_pending",
     "changed_after_retire",
     "not_retired",
+    "kept_for_keep",
 ]
-"""Why ``drop_expired`` kept an expired partition, with integrity."""
+"""Why ``drop_expired`` kept an expired partition."""
 
 
 @dataclass(frozen=True)
@@ -185,7 +186,10 @@ class SkippedPartition:
             ``changed_after_retire``: after its retire block, rows reached it
             that the block does not cover; it is left detached.
             ``not_retired``: it is detached, but no valid retire block
-            covers it; it is left in place.
+            covers it; it is left in place. ``kept_for_keep``: a severity
+            partition shared by ``KEEP`` severities and severities whose
+            retention has passed; it is kept for the ``KEEP`` ones, with or
+            without integrity.
         detail: A sentence for people.
     """
 
@@ -198,7 +202,9 @@ class DroppedPartitions(list[str]):
     """What ``drop_expired`` returns: the names dropped, in order.
 
     A ``list`` of names, as before. ``skipped`` lists the expired partitions
-    kept instead of dropped, which happens only with integrity on.
+    kept instead of dropped: with integrity on, those that could not be
+    retired, and, with or without it, those kept only for a ``KEEP``
+    severity sharing them (``kept_for_keep``).
     """
 
     def __init__(
@@ -294,6 +300,28 @@ def _retention_limits(
     return limits
 
 
+def _keep_values(retention: Mapping[_Severity, timedelta | None]) -> frozenset[int]:
+    """The severities that are ``KEEP`` in any layer of the map."""
+    return frozenset(s for s, value in _items(retention) if isinstance(value, _Keep))
+
+
+def _held(
+    limits: dict[int, timedelta | None], keep: frozenset[int], values: set[int]
+) -> timedelta | None:
+    """The retention a shared partition would have without its ``KEEP`` values.
+
+    ``None`` unless it holds both ``KEEP`` severities and others that all have
+    a finite retention.
+    """
+    others = values - keep
+    if not (values & keep) or not others:
+        return None
+    finite = [limits.get(value) for value in others]
+    if any(limit is None for limit in finite):
+        return None
+    return max(limit for limit in finite if limit is not None)
+
+
 class _RetentionTarget(NamedTuple):
     """A partitioned table whose monthly partitions expire together."""
 
@@ -305,6 +333,9 @@ class _RetentionTarget(NamedTuple):
     values: frozenset[int] | None = None
     """The severities of a severity partition; ``None`` for the transaction
     table."""
+    held: timedelta | None = None
+    """For a partition kept only because it holds ``KEEP`` severities, the
+    retention its other severities would give it; else ``None``."""
 
 
 class _Coverage(NamedTuple):
@@ -575,7 +606,7 @@ def drop_expired(
 
     Returns:
         Schema-qualified names of the partitions dropped, in order: a
-        ``list``, with the partitions kept under integrity in ``skipped``.
+        ``list``, with the expired partitions kept in ``skipped``.
 
     Raises:
         ValueError: If the connection is not in ``AUTOCOMMIT`` mode, a
@@ -603,6 +634,7 @@ def drop_expired(
             "... CONCURRENTLY cannot run inside a transaction block"
         )
     limits = _retention_limits(retention, transaction_retention)
+    keep = _keep_values(retention)
     if any(r is not None and r < timedelta(0) for r in limits.values()) or (
         transaction_retention is not None and transaction_retention < timedelta(0)
     ):
@@ -613,6 +645,7 @@ def drop_expired(
             connection,
             tables,
             limits,
+            keep,
             transaction_retention,
             now,
             lock_timeout,
@@ -836,7 +869,7 @@ class PartitionManager:
 
         Returns:
             Schema-qualified names of the partitions dropped, with the
-            partitions kept under integrity in ``skipped``.
+            expired partitions kept in ``skipped``.
 
         Raises:
             TypeError: If the manager was built with an ``AsyncEngine``.
@@ -877,7 +910,7 @@ class PartitionManager:
 
         Returns:
             Schema-qualified names of the partitions dropped, with the
-            partitions kept under integrity in ``skipped``.
+            expired partitions kept in ``skipped``.
 
         Raises:
             TypeError: If the manager was built with a sync ``Engine``.
@@ -1332,6 +1365,7 @@ def _drop(
     conn: Connection,
     tables: AuditTables,
     limits: dict[int, timedelta | None],
+    keep: frozenset[int],
     transaction_retention: timedelta | None,
     now: datetime | None,
     lock_timeout: str | None,
@@ -1378,6 +1412,7 @@ def _drop(
                         child.oid,
                         _longest(limits, values),
                         frozenset(values),
+                        _held(limits, keep, values),
                     )
                 )
         for value in sorted(partitioned - limits.keys()):
@@ -1426,6 +1461,8 @@ def _drop(
                 for target in targets:
                     dropped += _drop_months(session, target, now, retirer)
                 dropped.skipped = retirer.skipped
+        for target in targets:
+            dropped.skipped += _kept_for_keep(conn, target, keep, now)
     except BaseException:
         # A broken connection is discarded by the pool, which releases the
         # session's lock and setting; touching it would hide the real error.
@@ -1456,6 +1493,37 @@ def _release(
         ).scalar_one()
         held = held and pid == session.pid
     return held
+
+
+def _kept_for_keep(
+    conn: Connection, target: _RetentionTarget, keep: frozenset[int], now: datetime
+) -> list[SkippedPartition]:
+    """The partitions of ``target`` kept only for its ``KEEP`` severities."""
+    if target.held is None or target.values is None:
+        return []
+    kept = []
+    held = target._replace(limit=target.held)
+    kept_values = ", ".join(str(v) for v in sorted(target.values & keep))
+    others = ", ".join(str(v) for v in sorted(target.values - keep))
+    for child in _children(conn, target.oid):
+        if child.pending or not _is_expired(child, held, now):
+            continue
+        logger.warning(
+            "partition %s is past the retention of severity %s but is kept: "
+            "it also holds severity %s, which is KEEP",
+            child.display,
+            others,
+            kept_values,
+        )
+        kept.append(
+            SkippedPartition(
+                child.display,
+                "kept_for_keep",
+                f"past the retention of severity {others}, but it also holds "
+                f"severity {kept_values}, which is KEEP",
+            )
+        )
+    return kept
 
 
 def _is_expired(child: _Child, target: _RetentionTarget, now: datetime) -> bool:

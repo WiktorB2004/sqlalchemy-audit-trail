@@ -102,7 +102,7 @@ dropped = maintenance.maintenance.drop_expired(
 )
 ```
 
-- `drop_expired()` never drops a partition of a `KEEP` severity. A severity partition holding several values is kept whole when one of them is `KEEP`.
+- `drop_expired()` never drops a partition of a `KEEP` severity. A severity partition holding several values is kept whole when one of them is `KEEP`. Once the retention of its other values has passed, such a partition is logged with a warning that names it and the severities, and listed in the result's `skipped` with the reason `kept_for_keep`, with or without integrity. A shared partition kept because of a `None` value is not reported, as before.
 - A `KEEP` severity that also gets a finite retention is refused: `drop_expired()` raises `ValueError` naming the severity, before it drops anything or, with integrity, writes any block. Every layer of a `collections.ChainMap` is read, so a map of overrides layered on a policy map cannot give a `KEEP` severity a retention, in whichever order the layers come. `None` next to `KEEP` is fine.
 - `KEEP` guards one call. A mapping built without the `KEEP` key, rather than layered on the map that holds it, is not checked against it: keep the `KEEP` keys in one place that every retention job uses.
 - `KEEP` is a `timedelta` (the longest one, recognised by its type), so a mapping annotated `dict[Level, timedelta | None]` takes it as it is. `timedelta.max` itself is an ordinary finite retention.

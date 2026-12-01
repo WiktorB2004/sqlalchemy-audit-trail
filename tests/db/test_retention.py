@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from audit_trail.maintenance import (
     KEEP,
+    DroppedPartitions,
     PartitionLockTimeoutError,
     PartitionManager,
     drop_expired,
@@ -68,6 +69,19 @@ def drop(
     retention: Mapping[S, timedelta | None],
     **kwargs: Any,
 ) -> list[str]:
+    kwargs.setdefault("now", NOW)
+    with engine.connect() as conn:
+        auto = conn.execution_options(isolation_level="AUTOCOMMIT")
+        return drop_expired(auto, tables, retention, **kwargs)
+
+
+def drop_expired_with(
+    engine: Engine,
+    tables: AuditTables,
+    retention: Mapping[int, timedelta | None],
+    **kwargs: Any,
+) -> DroppedPartitions:
+    """``drop``, returning the result with its ``skipped`` list."""
     kwargs.setdefault("now", NOW)
     with engine.connect() as conn:
         auto = conn.execution_options(isolation_level="AUTOCOMMIT")
@@ -409,10 +423,26 @@ def test_keep_keeps_a_partition_shared_with_a_finite_severity(
             now=datetime(2026, 6, 5, tzinfo=UTC),
         )
 
-    dropped = drop(engine, tables, {10: timedelta(0), 20: KEEP})
+    dropped = drop_expired_with(engine, tables, {10: timedelta(0), 20: KEEP})
 
     assert not [name for name in dropped if ".low_" in name]
     assert f"{schema}.audit_transaction_p2026_06" in dropped
+    # Kept only for severity 20: reported, and logged by name.
+    kept = [f"{schema}.low_p2026_{m:02d}" for m in (6, 7, 8)]
+    assert [(k.partition, k.reason) for k in dropped.skipped] == [
+        (name, "kept_for_keep") for name in kept
+    ]
+    assert "severity 10" in dropped.skipped[0].detail
+    found = warnings(caplog)
+    assert len(found) == 3
+    assert all(name in w for name, w in zip(kept, found, strict=True))
+    assert all("severity 20, which is KEEP" in w for w in found)
+
+    # None keeps the shared partition as before, without a report.
+    caplog.clear()
+    again = drop_expired_with(engine, tables, {10: timedelta(0), 20: None})
+    assert not [name for name in again if ".low_" in name]
+    assert again.skipped == []
     assert warnings(caplog) == []
 
 

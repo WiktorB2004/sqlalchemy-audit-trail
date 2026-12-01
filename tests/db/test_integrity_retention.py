@@ -314,6 +314,40 @@ def test_keep_severity_survives_the_minimum_retention(
     assert severities == [Sev.NOTICE]
 
 
+def test_a_partition_shared_with_keep_is_kept_and_reported(
+    engine: Engine, schema: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    tables = build_tables(schema=schema, integrity=True)
+    activity = migrations.qualified_name(schema, "audit_activity")
+    with engine.begin() as conn:
+        create_audit_tables(conn, tables, [])
+        conn.exec_driver_sql(
+            f"CREATE TABLE {schema}.shared PARTITION OF {activity} "
+            "FOR VALUES IN (10, 20) PARTITION BY RANGE (created_at)"
+        )
+        ensure_partitions(
+            conn, tables, [10, 20], months_ahead=3, now=datetime(2026, 6, 5, tzinfo=UTC)
+        )
+        migrations.write_genesis(conn, tables)
+    write(engine, tables)
+
+    dropped = drop(engine, tables, {Sev.INFO: timedelta(0), Sev.NOTICE: KEEP})
+
+    kept = [f"shared_p2026_{m:02d}" for m in (6, 7, 8)]
+    assert [(k.partition, k.reason) for k in dropped.skipped] == [
+        (f"{schema}.{name}", "kept_for_keep") for name in kept
+    ]
+    assert not [name for name in dropped if ".shared_" in name]
+    # No retire block for the kept partitions; the transaction ones retire.
+    retired = retire_blocks(engine, tables)
+    assert not [name for name in retired if name.startswith("shared_")]
+    assert "audit_transaction_p2026_06" in retired
+    assert all(exists(engine, schema, name) for name in kept)
+    logged = [r.getMessage() for r in caplog.records if "is KEEP" in r.getMessage()]
+    assert len(logged) == 3
+    assert run(engine, tables).failures == []
+
+
 def test_keep_with_a_finite_retention_elsewhere_writes_no_block(
     engine: Engine, tables: AuditTables, schema: str
 ) -> None:
