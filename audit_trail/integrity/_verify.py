@@ -1280,7 +1280,7 @@ class Verifier:
                 if head is None:
                     malformed("the recorded checkpoint names no block before it")
                     return
-                if head.seq in self._block_hashes:
+                if self._known_hash(head.seq) is not None:
                     # The head of a recorded checkpoint is a checkpoint too.
                     self._anchors[head.seq] = head.block_hash
                 else:
@@ -1311,10 +1311,21 @@ class Verifier:
             return None
         if head.chain != self._chain_id or head.seq >= block.seq:
             return None
-        stored = self._block_hashes.get(head.seq)
+        stored = self._known_hash(head.seq)
         if stored is None:
             return head if self._before_range(head.seq) else None
         return head if hmac.compare_digest(stored, head.block_hash) else None
+
+    def _known_hash(self, seq: int) -> bytes | None:
+        """The hash of block ``seq`` when it was read, ``after`` included.
+
+        The block before a range is checked against its own body, so its
+        hash is known like that of a block in the range.
+        """
+        stored = self._block_hashes.get(seq)
+        if stored is None and self._after is not None and seq == self._after.seq:
+            return self._after.block_hash
+        return stored
 
     def _check_since(self) -> None:
         """Check an earlier report's head against the chain; go partial.

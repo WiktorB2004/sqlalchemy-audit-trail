@@ -33,7 +33,11 @@ from audit_trail.integrity import (
     verify,
     verify_bundle,
 )
-from audit_trail.integrity._anchor import declare_fork
+from audit_trail.integrity._anchor import (
+    declare_fork,
+    prepare_checkpoint,
+    record_checkpoint,
+)
 from audit_trail.integrity._block import (
     ack_body,
     block_hash,
@@ -627,3 +631,25 @@ def test_signatures_and_forks(engine: Engine, schema: str, tmp_path: Path) -> No
         assert_same(db, offline)
     finally:
         built.trail.dispose()
+
+
+def test_a_recorded_checkpoint_of_the_block_before_the_scope(
+    env: Env, tmp_path: Path
+) -> None:
+    # Block 3 records a checkpoint of block 2; a scope starting at block 3
+    # holds block 2 only as the block before it, whose hash is checked.
+    with env.engine.connect() as conn:
+        statement = prepare_checkpoint(conn, env.trail.tables, verify={})
+        recorded = record_checkpoint(
+            conn, env.trail.tables, statement.signed([SIGNER]), verifier=KEYS
+        )
+    assert (statement.seq, recorded.seq) == (2, 3)
+    write_more(env, 2)  # block 4
+    note = statement.signed([SIGNER]).to_note()
+    for first in (1, 2, 3, 4):
+        db, offline = both(
+            env, tmp_path, BlockRange(first, head(env)), checkpoints=[note]
+        )
+        assert db.failures == offline.failures == []
+        assert NoteKind.OUT_OF_SCOPE not in offline.kinds() or first == 4
+        assert (offline.anchor == "ANCHORED") is (first <= 3)

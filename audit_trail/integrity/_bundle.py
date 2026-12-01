@@ -8,8 +8,10 @@ Layout (bundle version 1)
 -------------------------
 
 A bundle is a zip file. Every entry below is always present, in this
-order, so a reader can check it front to back in one pass, holding one
-block's segment trees at a time. Each ``.jsonl`` entry holds one JSON object
+order. ``rows.jsonl`` is ordered so that a reader holds one block's segment
+trees at a time; a reader needs random access to the zip, as
+``verify_bundle`` reads ``manifest.note``, ``header.json`` and
+``checkpoints.jsonl`` before ``blocks.jsonl``. Each ``.jsonl`` entry holds one JSON object
 per line, each line the ``canonical`` encoding of its object followed by
 ``\\n``; ``.json`` entries hold one canonical object. Hashes, signatures,
 salts and block bodies are standard base64; timestamps are RFC 3339 UTC
@@ -35,8 +37,9 @@ text with six fraction digits and ``Z``.
     stored body bytes, base64), ``prev_hash``, ``block_hash``,
     ``sealed_at``, and ``signature``, ``key_id`` and ``alg`` (``null``
     when unsigned). The first line's ``block_hash`` is the link a reader
-    checks the next ``prev_hash`` against; its own body and link are not
-    checked by anything in the bundle.
+    checks the next ``prev_hash`` against. Its hash is checked against
+    its body, and its body and signature are checked; only its own
+    ``prev_hash``, a link to a block the bundle does not hold, is not.
 
 ``retired.jsonl``
     Retire blocks after ``last`` that retire a partition named by a
