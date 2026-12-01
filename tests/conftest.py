@@ -72,25 +72,31 @@ def session_settings(engine: Engine) -> list[str]:
 
     A session-level ``SET`` (``lock_timeout``, say) outlives the test that
     ran it: the pool hands the connection to a later test, which then fails
-    on a lock wait it would otherwise ride out.
+    on a lock wait it would otherwise ride out. The connections are reset
+    after the check, so only the test that leaked a setting fails.
     """
     pool = engine.pool
-    idle = pool.checkedin() if isinstance(pool, QueuePool) else 0
-    connections = [engine.connect() for _ in range(idle)]
+    assert isinstance(pool, QueuePool)
+    connections = [engine.connect() for _ in range(pool.checkedin())]
+    leaked: list[str] = []
     try:
-        return [
-            f"{name} = {value}"
-            for conn in connections
-            for name, value in conn.execute(
-                text(
-                    "SELECT name, setting FROM pg_settings "
-                    "WHERE source = 'session' AND setting <> reset_val"
+        for conn in connections:
+            leaked += [
+                f"{name} = {value}"
+                for name, value in conn.execute(
+                    text(
+                        "SELECT name, setting FROM pg_settings "
+                        "WHERE source = 'session' AND setting <> reset_val"
+                    )
                 )
-            )
-        ]
+            ]
+            # RESET is transactional: commit it, or closing rolls it back.
+            conn.execute(text("RESET ALL"))
+            conn.commit()
     finally:
         for conn in connections:
             conn.close()
+    return leaked
 
 
 @pytest.fixture
