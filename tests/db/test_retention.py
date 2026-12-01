@@ -504,19 +504,29 @@ def test_session_lock_timeout_and_advisory_lock_are_released(
             with engine.connect() as conn:
                 auto = conn.execution_options(isolation_level="AUTOCOMMIT")
                 auto.execute(text("SET lock_timeout = '42s'"))
-                with pytest.raises(PartitionLockTimeoutError):
-                    drop_expired(auto, tables, retention, now=NOW, lock_timeout="200ms")
-                assert auto.execute(text("SHOW lock_timeout")).scalar_one() == "42s"
-                assert advisory_locks(auto) == 0
+                try:
+                    with pytest.raises(PartitionLockTimeoutError):
+                        drop_expired(
+                            auto, tables, retention, now=NOW, lock_timeout="200ms"
+                        )
+                    timeout = auto.execute(text("SHOW lock_timeout")).scalar_one()
+                    assert timeout == "42s"
+                    assert advisory_locks(auto) == 0
+                finally:
+                    # The connection goes back to the shared pool.
+                    auto.execute(text("RESET lock_timeout"))
         finally:
             blocker.rollback()
 
     with engine.connect() as conn:
         auto = conn.execution_options(isolation_level="AUTOCOMMIT")
         auto.execute(text("SET lock_timeout = '42s'"))
-        assert drop_expired(auto, tables, retention, now=NOW, lock_timeout="1s")
-        assert auto.execute(text("SHOW lock_timeout")).scalar_one() == "42s"
-        assert advisory_locks(auto) == 0
+        try:
+            assert drop_expired(auto, tables, retention, now=NOW, lock_timeout="1s")
+            assert auto.execute(text("SHOW lock_timeout")).scalar_one() == "42s"
+            assert advisory_locks(auto) == 0
+        finally:
+            auto.execute(text("RESET lock_timeout"))
 
 
 def test_concurrent_runs_are_mutually_exclusive(

@@ -756,13 +756,17 @@ def test_add_integrity_indexes_rebuilds_a_failed_partition_build(
         blocker.execution_options(isolation_level="REPEATABLE READ")
         blocker.execute(text("SELECT 1"))
         auto.execute(text("SET lock_timeout = '50ms'"))
-        with pytest.raises(DBAPIError):
-            auto.execute(
-                text(
-                    f'CREATE INDEX CONCURRENTLY "{leaf}_xid_idx" '
-                    f'ON "{schema}"."{leaf}" (xid, id)'
+        try:
+            with pytest.raises(DBAPIError):
+                auto.execute(
+                    text(
+                        f'CREATE INDEX CONCURRENTLY "{leaf}_xid_idx" '
+                        f'ON "{schema}"."{leaf}" (xid, id)'
+                    )
                 )
-            )
+        finally:
+            # A session setting: it would stay on the pooled connection.
+            auto.execute(text("RESET lock_timeout"))
         blocker.rollback()
         (row,) = [r for r in xid_indexes(engine, schema) if r.table == leaf]
         assert row.valid is False
