@@ -73,6 +73,7 @@ from audit_trail.integrity._history import KeyHistory
 from audit_trail.integrity._note import NoteError
 from audit_trail.integrity._seal import block_table, sealed_horizon
 from audit_trail.integrity._sign import SignatureVerifier
+from audit_trail.integrity._types import read_exactly
 from audit_trail.integrity._verify import (
     ACTIVITY,
     SCRUBBED_VERB,
@@ -516,8 +517,9 @@ def stamped_rows(table: Table) -> Select[Any]:
 
     The predicate is the one of the partial index ``add_integrity_indexes``
     builds (``seal_erased IS NOT NULL``), so the scan reads only those rows.
+    JSON columns are read exactly, as the sealer reads them.
     """
-    return select(table).where(
+    return select(*map(read_exactly, table.c)).where(
         table.c[_schema.ERASED].is_not(None), table.c[_schema.XID].is_not(None)
     )
 
@@ -931,7 +933,7 @@ def _current_rows(
         ids = sorted({row.id for row in rows if row.table == name})
         for chunk in _chunks(ids):
             for stored in connection.execute(
-                select(table).where(table.c.id.in_(chunk))
+                select(*map(read_exactly, table.c)).where(table.c.id.in_(chunk))
             ).mappings():
                 found[(name, int(stored["id"]))] = dict(stored)
     return found
