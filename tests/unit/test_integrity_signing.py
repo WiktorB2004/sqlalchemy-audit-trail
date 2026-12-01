@@ -441,7 +441,9 @@ def test_the_core_does_not_import_cryptography() -> None:
         import importlib, pkgutil, sys
         import audit_trail, audit_trail.integrity
         for module in pkgutil.iter_modules(audit_trail.integrity.__path__):
-            if module.name not in ("_ed25519", "ed25519"):
+            if module.name not in {
+                "_ecdsa", "_ed25519", "_keys", "ecdsa", "ed25519", "keys"
+            }:
                 importlib.import_module(f"audit_trail.integrity.{module.name}")
         import audit_trail.maintenance, audit_trail.migrations
         assert sys.modules["cryptography"] is None
@@ -452,8 +454,11 @@ def test_the_core_does_not_import_cryptography() -> None:
     assert result.stdout.strip() == "ok"
 
 
-def test_the_reference_names_the_extra_when_cryptography_is_missing() -> None:
-    result = run_without_cryptography("import audit_trail.integrity._ed25519\n")
+@pytest.mark.parametrize("module", ["ed25519", "ecdsa", "keys"])
+def test_the_reference_names_the_extra_when_cryptography_is_missing(
+    module: str,
+) -> None:
+    result = run_without_cryptography(f"import audit_trail.integrity.{module}\n")
     assert result.returncode != 0
     assert "ImportError" in result.stderr
     assert "sqlalchemy-audit-trail[integrity]" in result.stderr

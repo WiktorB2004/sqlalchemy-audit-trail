@@ -33,7 +33,7 @@ from audit_trail import AuditTrail, Integrity
 audit = AuditTrail(engine, events=[BillingEvent], integrity=Integrity())
 ```
 
-Install the extra if you use the reference Ed25519 signer: `pip install "sqlalchemy-audit-trail[integrity]"`. Nothing else needs it.
+Install the extra if you use the reference Ed25519 or ECDSA P-256 signers: `pip install "sqlalchemy-audit-trail[integrity]"`. Nothing else needs it.
 
 ### A new install
 
@@ -229,6 +229,22 @@ With `synchronous_commit = on`, the export's own `COMMIT` already waits for the 
 In every case, export again once the standbys are back: the next call appends a new `checkpoint` block.
 
 **Keys.** `Ed25519Signer.generate("audit.example.com/sealer-2027")` makes a key; keep its `skey` secret and give its `vkey` to the verifiers. Use a new name for each new key, and keep old verifier keys in `Ed25519Verifier` for as long as blocks and checkpoints signed by them are checked. For tier 3, implement the `Signer` protocol (`key_id`, `algorithm`, `sign(message)`) against your KMS or HSM.
+
+**ECDSA P-256.** Many KMSs and HSMs offer P-256 but not Ed25519, so `audit_trail.integrity.ecdsa` has `EcdsaP256Signer` and `EcdsaP256Verifier`: C2SP signature type 0x02, as the [transparency-dev note tooling](https://github.com/transparency-dev/formats/tree/main/note) implements it, so its verifiers check the notes. A verifier key is `<name>+<key hash>+base64(0x02 || DER SubjectPublicKeyInfo)`, and unlike Ed25519 the key hash is the first 4 bytes of `SHA-256` of the DER public key alone, without the name. A signature is the DER `ECDSA-Sig-Value` of `SHA-256(message)`, which is what a KMS returns for an `ECDSA_SHA_256` key, so a `Signer` for one sends the message to sign with `algorithm = "ecdsa-p256-sha256"`. There is no secret key text for ECDSA in the note tooling: make a signer from a `cryptography` key, `EcdsaP256Signer.from_pem(name, pem)` or `EcdsaP256Signer.generate(name)`. ECDSA signatures are randomized, so two signatures of one checkpoint differ; both verify.
+
+```python
+from audit_trail.integrity.ecdsa import EcdsaP256Signer
+from audit_trail.integrity.keys import KeyVerifier
+
+p256 = EcdsaP256Signer.from_pem("audit.example.com/kms-2027", PEM)
+checkpoint = export_checkpoint(conn, sealer.tables, signer=SIGNER).signed([p256])
+report = verifier.maintenance.verify(
+    checkpoints=[checkpoint.to_note()],
+    verifier=KeyVerifier([SIGNER.vkey, p256.vkey]),
+)
+```
+
+`KeyVerifier` takes verifier keys of both types, so a chain whose key moved from Ed25519 to P-256, or a checkpoint cosigned by both, is checked in one `verify()`. It refuses two different keys with one key id, also across types.
 
 ## Restores and forks
 
