@@ -2,18 +2,18 @@
 
 This page specifies bundle version 1: the file that `export_bundle()` writes and `verify_bundle()` checks (see [exporting a bundle](../guides/integrity.md#exporting-a-bundle) and [verifying a bundle offline](../guides/integrity.md#verifying-a-bundle-offline)). It covers every entry and field of the file, the manifest and what anchors it, the verification algorithm step by step, and every finding a bundle verifier reports. With it and the [test vectors](#test-vectors), a bundle verifier can be written in another language.
 
-The canonical JSON encoding, commitments, leaf hashes, segment roots, block hashes, the members of each block body and the retire digest are specified in the canonical encoding spec, `docs/spec/canonical.md`. This page relies on it and does not repeat it.
+The canonical JSON encoding, commitments, leaf hashes, segment roots, block hashes, the members of each block body and the retire digest are specified in the [canonical encoding spec](canonical.md). This page relies on it and does not repeat it.
 
 ## Conventions
 
 The key words MUST, MUST NOT, SHOULD and MAY are to be read as in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) and [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174) when, and only when, they appear in capitals.
 
 - `SHA-256(x)` is the 32-byte SHA-256 digest of the bytes `x`, `||` is byte concatenation, and `0x00` is a single byte. A quoted string such as `"sqlalchemy-audit-trail/leaf/v1"` stands for its ASCII bytes.
-- `canonical(v)` is the canonical encoding of the JSON value `v`.
+- `canonical(v)` is the canonical encoding of the JSON value `v`, as the [canonical encoding spec](canonical.md#canonical-json-encoding) defines it, within its [limits](canonical.md#limits).
 - **base64** is standard base64 ([RFC 4648, section 4](https://www.rfc-editor.org/rfc/rfc4648#section-4)) with `=` padding. A reader decodes it strictly: a character outside the alphabet, or wrong padding, is an error.
 - A **timestamp** is UTC text with six fraction digits and `Z`, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. A writer MUST write this form and a reader MUST accept it. A timestamp in another form is outside version 1, and a reader MAY refuse the bundle as malformed. The reference reader is more lenient: it accepts any date and time that Python's `datetime.fromisoformat` reads and that ends in `Z`.
 - **JSON** is [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259) JSON. A writer MUST NOT write `NaN`, `Infinity` or `-Infinity`, nor an object with two equal keys. A bundle that holds one is outside version 1, and a reader MAY refuse it as malformed. The reference reader accepts the non-finite numbers and keeps the last of two equal keys.
-- **Numbers.** The canonical encoding spec requires a reader to parse numbers as exact decimals. The reference bundle reader does not do so yet: it parses an integer exactly, but a number with a fraction or an exponent as an IEEE 754 binary64 double. Rows written by this package give the same commitments either way, since every number they hold round-trips through a double. A group text from another writer that holds a decimal a double cannot represent exactly may fail with `COMMITMENT_MISMATCH` in the reference reader, where an exact reader finds it valid. A verifier SHOULD parse numbers exactly; no vector holds such a number.
+- **Numbers.** A reader MUST parse every number of the bundle exactly, as the [canonical encoding spec](canonical.md#limits) requires of a reader of stored JSON: an integer of up to 4300 digits whatever its runtime settings, and a number with a fraction or an exponent as an exact decimal, never as an IEEE 754 binary64 double. A reader that rounds a number, or refuses a long integer, can report `COMMITMENT_MISMATCH` for a valid row, or refuse a valid bundle as malformed. The reference reader parses numbers exactly.
 - An **integer** is a JSON number without a fraction or exponent. `true` and `false` are not integers.
 - A **stream** is `transaction`, or `activity.<severity>` with the severity as a decimal integer without leading zeros, such as `activity.20`. A **partition** is the name of a partition of an audit table, without a schema.
 - **Failing** means adding a finding of a failure kind to the report, and **noting** means adding a finding of a note kind. Neither stops the verification. Every finding is collected.
@@ -188,9 +188,19 @@ sqlalchemy-audit-trail/checkpoint/v1
 
 The second line is the canonical encoding of an object with exactly the members `v` (`1`), `chain` (text), `seq` (an integer of at least 1), `block_hash` (base64 of 32 bytes), `xid_to` (integer), `sealed_at` (a timestamp) and `incarnation` (an integer of at least 1). A reader MUST refuse a statement whose second line is not exactly that canonical encoding. The checkpoint names block `seq` of chain `chain` with its hash, the sealed horizon `xid_to`, and the incarnation the chain was in when it was taken.
 
+Statement version 2 is three lines, written for a checkpoint that commits to an [erasure journal](../guides/integrity.md#erasures-across-restores):
+
+```text
+sqlalchemy-audit-trail/checkpoint/v2
+{"block_hash":"<base64>","chain":"<chain id>","incarnation":1,"sealed_at":"<timestamp>","seq":3,"v":1,"xid_to":120}
+{"erasure_journal":"<base64>"}
+```
+
+The second line is the version 1 line, with `v` still `1`. The third line is the canonical encoding of an object with exactly the member `erasure_journal`: base64 of 32 bytes, the SHA-256 commitment of the journal's canonical form. A reader MUST refuse a statement whose third line is not exactly that canonical encoding. A checkpoint without a journal is a version 1 statement. A bundle verifier reads a version 2 checkpoint as the version 1 checkpoint of its first two lines: the journal is not in the bundle, and the verifier does not check the commitment. `reapply_erasures()` checks it against the journal it is given.
+
 An extension line belongs to the application: it is signed with the statement and never interpreted. It is non-empty text of at most 1024 bytes of UTF-8, with no control character, format character (Unicode `Cf`, such as a bidi override), surrogate, line separator or paragraph separator, and does not start with `sqlalchemy-audit-trail/`, which is reserved for the package.
 
-A reader accepts every statement version up to its own; a checkpoint whose first line is a statement version the reader does not know is malformed.
+A reader accepts every statement version up to its own; a reader of bundle version 1 MUST accept statement versions 1 and 2. A checkpoint whose first line is a statement version the reader does not know is malformed.
 
 ## Malformed bundles
 
@@ -574,5 +584,6 @@ A verifier passes a vector when it gives the same status, anchor and `verified_t
 | `acknowledged` | `ACKNOWLEDGED`: an ack block waiving a `ROW_COUNT_MISMATCH` |
 | `unanchored-tail` | `UNANCHORED_TAIL` |
 | `recorded-checkpoint-before-scope` | `ANCHORED`, `UNANCHORED_TAIL`: a scope that starts at a checkpoint block recording a checkpoint, signed by a trusted key, of the block before the scope; the note is also in `checkpoints.jsonl` with `source` `"chain"` |
+| `recorded-checkpoint-v2` | `ANCHORED`, `UNANCHORED_TAIL`: a checkpoint block recording a version 2 checkpoint of the block before it, signed by a trusted key, that commits to an erasure journal the bundle does not hold; the note is also in `checkpoints.jsonl` with `source` `"chain"` |
 | `unanchored` | `UNANCHORED`: a host file under an unsigned manifest |
 | `manifest-mismatch` | `MANIFEST_MISMATCH`: a host file changed after a signed manifest |

@@ -972,6 +972,24 @@ def vectors() -> list[Vector]:
         [N.UNANCHORED_TAIL],
     )
 
+    journaled = base()
+    journal_note = dataclasses.replace(
+        checkpoint(journaled, 3, None),
+        journal=hashlib.sha256(b"an erasure journal").digest(),
+    ).signed([ARCHIVE])
+    journaled.append(
+        "checkpoint", checkpoint_body(CHAIN, 4, 120, journal_note.to_note()), SEALER
+    )
+    add(
+        "recorded-checkpoint-v2",
+        "Block 4, a checkpoint block, records a version 2 checkpoint of block 3, "
+        "signed by a trusted key, that commits to an erasure journal the bundle "
+        "does not hold; the note is also in checkpoints.jsonl and anchors the "
+        "bundle at block 3.",
+        bundle(entries(journaled, recorded=[(4, journal_note)])),
+        [N.UNANCHORED_TAIL],
+    )
+
     add(
         file_name(N.UNANCHORED_TAIL),
         "A trusted checkpoint names block 2; block 3 comes after it.",

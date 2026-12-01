@@ -17,7 +17,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import io
-import json
 import os
 import zipfile
 import zlib
@@ -44,6 +43,7 @@ from audit_trail.integrity._bundle_format import (
     SCRUBS,
     STREAM_TYPE,
 )
+from audit_trail.integrity._canonical import loads_exact
 from audit_trail.integrity._checkpoint import Checkpoint
 from audit_trail.integrity._codec import decode_strict, is_int, parse_rfc3339
 from audit_trail.integrity._commit import (
@@ -296,9 +296,10 @@ class _Line:
 
 def _object(data: bytes | str, where: object, part: str = "") -> dict[str, Any]:
     try:
-        value = json.loads(data)
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        # RecursionError: nested deeper than the parser goes.
+        value = loads_exact(data)
+    except ValueError:
+        # Also UnicodeDecodeError, and CanonicalEncodingError: nested deeper
+        # than the parser goes.
         raise BundleError(f"{where}{part}: not JSON") from None
     if not isinstance(value, dict):
         raise BundleError(f"{where}{part}: not a JSON object")
@@ -737,8 +738,8 @@ def _severity(stream: str, where: object) -> int:
 
 def _value(text: str, where: object, group: str) -> object:
     try:
-        return json.loads(text)
-    except (ValueError, RecursionError):
+        return loads_exact(text)
+    except ValueError:
         raise BundleError(f"{where}: group {group} is not JSON") from None
 
 
