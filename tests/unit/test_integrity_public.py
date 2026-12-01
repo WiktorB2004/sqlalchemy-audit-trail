@@ -17,6 +17,7 @@ from audit_trail import AuditTrail, integrity
 from audit_trail.integrity import (
     _anchor,
     _bundle,
+    _bundle_verify,
     _canonical,
     _checkpoint,
     _history,
@@ -35,6 +36,7 @@ PUBLIC = {
     "SCOPE_KEYS": _verify,
     "Anchor": _verify,
     "BlockRange": _bundle,
+    "BundleError": _bundle_verify,
     "BundleResult": _bundle,
     "CanonicalEncodingError": _canonical,
     "Checkpoint": _checkpoint,
@@ -81,6 +83,7 @@ PUBLIC = {
     "reapply_erasures": _journal,
     "record_checkpoint": _anchor,
     "verify": _verify_db,
+    "verify_bundle": _bundle_verify,
 }
 
 ROOT = Path(__file__).parents[2] / "audit_trail"

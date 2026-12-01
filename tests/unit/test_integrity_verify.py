@@ -279,6 +279,7 @@ def test_the_kinds_are_the_closed_sets() -> None:
         "XID_REWIND",
         "KEY_NOT_VALID",
         "KEY_COMPROMISED",
+        "MANIFEST_MISMATCH",
     ]
     assert [kind.value for kind in NoteKind] == [
         "ERASED",
@@ -290,6 +291,8 @@ def test_the_kinds_are_the_closed_sets() -> None:
         "FORKED",
         "FORKED_UNSIGNED",
         "ACKNOWLEDGED",
+        "OUT_OF_SCOPE",
+        "UNANCHORED",
     ]
 
 
