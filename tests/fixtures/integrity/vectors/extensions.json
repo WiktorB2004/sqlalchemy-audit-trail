@@ -1,0 +1,10 @@
+{
+  "comment": "Checkpoint extension lines: the version 1 statement, then the application's lines, signed with it. A change to one is a format change.",
+  "key_id": "audit.example/sealer-2026+22822d98",
+  "extensions": [
+    "example/assurance: high",
+    "example/previous: Cbby0TJQ3opmp0Z3tYfKZISnBb9XvqKv13LsF/XZbVA="
+  ],
+  "text": "sqlalchemy-audit-trail/checkpoint/v1\n{\"block_hash\":\"Cbby0TJQ3opmp0Z3tYfKZISnBb9XvqKv13LsF/XZbVA=\",\"chain\":\"3f2b8c1e-6a4d-4e2f-9c1b-7d5e3a2f1b0c\",\"incarnation\":2,\"sealed_at\":\"2026-11-27T10:30:00.123456Z\",\"seq\":3,\"v\":1,\"xid_to\":4294968100}\nexample/assurance: high\nexample/previous: Cbby0TJQ3opmp0Z3tYfKZISnBb9XvqKv13LsF/XZbVA=\n",
+  "signed_note": "sqlalchemy-audit-trail/checkpoint/v1\n{\"block_hash\":\"Cbby0TJQ3opmp0Z3tYfKZISnBb9XvqKv13LsF/XZbVA=\",\"chain\":\"3f2b8c1e-6a4d-4e2f-9c1b-7d5e3a2f1b0c\",\"incarnation\":2,\"sealed_at\":\"2026-11-27T10:30:00.123456Z\",\"seq\":3,\"v\":1,\"xid_to\":4294968100}\nexample/assurance: high\nexample/previous: Cbby0TJQ3opmp0Z3tYfKZISnBb9XvqKv13LsF/XZbVA=\n\n— audit.example/sealer-2026 IoItmKj71SZnICw0VYi0sWgGKb6HqjYyaLFlMpPB0Pw33p7xC9yhydu19LXOQK4zsLh3l0uuUh+8zloh+y2r7d3lhAw=\n"
+}

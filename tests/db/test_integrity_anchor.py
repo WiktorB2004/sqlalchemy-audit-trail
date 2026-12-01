@@ -199,6 +199,30 @@ def test_a_checkpoint_round_trips_through_its_note(env: Env) -> None:
     assert (report.status, report.anchor) == (Status.VALID, Anchor.ANCHORED)
 
 
+def test_a_checkpoint_carries_extension_lines(env: Env) -> None:
+    lines = ["example/assurance: high", "example/previous: abc"]
+    note = checkpoint(env, extensions=lines)
+    parsed = Checkpoint.from_note(note)
+    assert parsed.extensions == tuple(lines)
+    assert note.split("\n")[2:4] == lines
+    assert parsed.verify(BOTH) == [OLD.key_id]
+    report = run(env, checkpoints=[note], verifier=BOTH)
+    assert (report.status, report.anchor) == (Status.VALID, Anchor.ANCHORED)
+    tampered = note.replace("high", "low")
+    report = run(env, checkpoints=[tampered], verifier=BOTH)
+    assert failed(report) == {FailureKind.BAD_SIGNATURE}
+
+
+@pytest.mark.parametrize("line", ["", "a\nb", "sqlalchemy-audit-trail/x", "x" * 1025])
+def test_an_invalid_extension_line_is_refused_before_writing(
+    env: Env, line: str
+) -> None:
+    before = len(blocks(env))
+    with pytest.raises(ValueError, match="extension line"):
+        checkpoint(env, extensions=[line])
+    assert len(blocks(env)) == before
+
+
 def test_without_checkpoints_the_chain_is_unanchored(env: Env) -> None:
     checkpoint(env)
     assert run(env).anchor is Anchor.UNANCHORED

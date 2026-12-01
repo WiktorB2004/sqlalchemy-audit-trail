@@ -9,6 +9,9 @@ from typing import TypeGuard
 
 from audit_trail.integrity._canonical import CanonicalEncodingError
 
+NAMESPACE = "sqlalchemy-audit-trail/"
+"""The prefix of every domain separation string and package line."""
+
 
 def context(name: str) -> bytes:
     """The domain separation string ``sqlalchemy-audit-trail/<name>/v1``.
@@ -16,7 +19,7 @@ def context(name: str) -> bytes:
     A change to a format gets a new name or version, never an edit of the
     bytes an existing one gives.
     """
-    return f"sqlalchemy-audit-trail/{name}/v1".encode()
+    return f"{NAMESPACE}{name}/v1".encode()
 
 
 def b64(raw: bytes) -> str:
