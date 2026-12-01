@@ -112,7 +112,7 @@ def _options(
         raise ValueError("require_signatures needs a verifier")
     streams = None
     if retention is not None:
-        limits = _retention_limits(retention, transaction_retention)
+        limits, _keep = _retention_limits(retention, transaction_retention)
         streams = stream_retention(limits, transaction_retention)
     read = tuple(
         Checkpoint.from_note(c) if isinstance(c, str) else c for c in checkpoints

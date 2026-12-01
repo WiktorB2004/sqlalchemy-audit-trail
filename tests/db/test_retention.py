@@ -68,20 +68,7 @@ def drop(
     tables: AuditTables,
     retention: Mapping[S, timedelta | None],
     **kwargs: Any,
-) -> list[str]:
-    kwargs.setdefault("now", NOW)
-    with engine.connect() as conn:
-        auto = conn.execution_options(isolation_level="AUTOCOMMIT")
-        return drop_expired(auto, tables, retention, **kwargs)
-
-
-def drop_expired_with(
-    engine: Engine,
-    tables: AuditTables,
-    retention: Mapping[int, timedelta | None],
-    **kwargs: Any,
 ) -> DroppedPartitions:
-    """``drop``, returning the result with its ``skipped`` list."""
     kwargs.setdefault("now", NOW)
     with engine.connect() as conn:
         auto = conn.execution_options(isolation_level="AUTOCOMMIT")
@@ -370,19 +357,21 @@ def test_keep_severity_survives_the_minimum_retention(
     assert warnings(caplog) == []
 
 
+@pytest.mark.parametrize("forever", [None, KEEP], ids=["none", "keep"])
 def test_none_and_keep_keep_the_same_partitions(
-    engine: Engine, tables: AuditTables, schema: str
+    engine: Engine, tables: AuditTables, schema: str, forever: timedelta | None
 ) -> None:
-    with_none = {Sev.INFO: 30 * DAY, Sev.NOTICE: None, Sev.CRITICAL: None}
-    with_keep = {Sev.INFO: 30 * DAY, Sev.NOTICE: KEEP, Sev.CRITICAL: KEEP}
+    # Each map runs against fresh tables, so both lists come from a full set.
+    retention = {Sev.INFO: 30 * DAY, Sev.NOTICE: forever, Sev.CRITICAL: forever}
 
-    assert drop(engine, tables, with_keep) == [
+    assert drop(engine, tables, retention) == [
         f"{schema}.audit_transaction_p2026_06",
         f"{schema}.audit_transaction_p2026_07",
         f"{schema}.audit_activity_10_p2026_06",
         f"{schema}.audit_activity_10_p2026_07",
     ]
-    assert drop(engine, tables, with_none) == []
+    assert all_months("audit_activity_20") <= months(engine, schema)
+    assert all_months("audit_activity_40") <= months(engine, schema)
 
 
 def test_keep_with_a_finite_retention_elsewhere_drops_nothing(
@@ -423,7 +412,7 @@ def test_keep_keeps_a_partition_shared_with_a_finite_severity(
             now=datetime(2026, 6, 5, tzinfo=UTC),
         )
 
-    dropped = drop_expired_with(engine, tables, {10: timedelta(0), 20: KEEP})
+    dropped = drop(engine, tables, {10: timedelta(0), 20: KEEP})
 
     assert not [name for name in dropped if ".low_" in name]
     assert f"{schema}.audit_transaction_p2026_06" in dropped
@@ -440,7 +429,7 @@ def test_keep_keeps_a_partition_shared_with_a_finite_severity(
 
     # None keeps the shared partition as before, without a report.
     caplog.clear()
-    again = drop_expired_with(engine, tables, {10: timedelta(0), 20: None})
+    again = drop(engine, tables, {10: timedelta(0), 20: None})
     assert not [name for name in again if ".low_" in name]
     assert again.skipped == []
     assert warnings(caplog) == []

@@ -252,11 +252,11 @@ def _items(
 def _retention_limits(
     retention: Mapping[_Severity, timedelta | None],
     transaction_retention: timedelta | None = None,
-) -> dict[int, timedelta | None]:
-    """Retention by plain int severity, with ``KEEP`` read as ``None``.
+) -> tuple[dict[int, timedelta | None], frozenset[int]]:
+    """Retention by plain int severity, and the ``KEEP`` severities.
 
-    Every layer of a ``ChainMap`` is read, and a severity is ``KEEP`` when
-    any layer says so.
+    ``KEEP`` is read as ``None`` in the retention. Every layer of a
+    ``ChainMap`` is read, and a severity is ``KEEP`` when any layer says so.
 
     Raises:
         ValueError: If a severity is ``KEEP`` and also has a finite
@@ -293,19 +293,12 @@ def _retention_limits(
     limits: dict[int, timedelta | None] = {}
     for severity, value in retention.items():
         number = int(severity)
-        finite_value = value if isinstance(value, timedelta) else None
-        limits[number] = None if number in keep else finite_value
-    for severity in keep:
-        limits[severity] = None
-    return limits
+        kept = number in keep or not isinstance(value, timedelta)
+        limits[number] = None if kept else value
+    return limits, frozenset(keep)
 
 
-def _keep_values(retention: Mapping[_Severity, timedelta | None]) -> frozenset[int]:
-    """The severities that are ``KEEP`` in any layer of the map."""
-    return frozenset(s for s, value in _items(retention) if isinstance(value, _Keep))
-
-
-def _held(
+def _limit_without_keep(
     limits: dict[int, timedelta | None], keep: frozenset[int], values: set[int]
 ) -> timedelta | None:
     """The retention a shared partition would have without its ``KEEP`` values.
@@ -333,7 +326,7 @@ class _RetentionTarget(NamedTuple):
     values: frozenset[int] | None = None
     """The severities of a severity partition; ``None`` for the transaction
     table."""
-    held: timedelta | None = None
+    limit_without_keep: timedelta | None = None
     """For a partition kept only because it holds ``KEEP`` severities, the
     retention its other severities would give it; else ``None``."""
 
@@ -633,8 +626,7 @@ def drop_expired(
             "drop_expired needs an AUTOCOMMIT connection: DETACH PARTITION "
             "... CONCURRENTLY cannot run inside a transaction block"
         )
-    limits = _retention_limits(retention, transaction_retention)
-    keep = _keep_values(retention)
+    limits, keep = _retention_limits(retention, transaction_retention)
     if any(r is not None and r < timedelta(0) for r in limits.values()) or (
         transaction_retention is not None and transaction_retention < timedelta(0)
     ):
@@ -1245,10 +1237,14 @@ class PartitionManager:
 def _int_keys(
     retention: Mapping[_Severity, timedelta | None] | None,
 ) -> dict[int, timedelta | None] | None:
-    """A retention mapping keyed by plain ints, as ``verify`` takes it."""
+    """A retention mapping keyed by plain ints, as ``verify`` takes it.
+
+    ``KEEP`` is resolved to ``None``, and ``KEEP`` mixed with a finite
+    retention for the same severity raises ``ValueError``.
+    """
     if retention is None:
         return None
-    return _retention_limits(retention)
+    return _retention_limits(retention)[0]
 
 
 def _ensure(
@@ -1412,7 +1408,7 @@ def _drop(
                         child.oid,
                         _longest(limits, values),
                         frozenset(values),
-                        _held(limits, keep, values),
+                        _limit_without_keep(limits, keep, values),
                     )
                 )
         for value in sorted(partitioned - limits.keys()):
@@ -1499,14 +1495,14 @@ def _kept_for_keep(
     conn: Connection, target: _RetentionTarget, keep: frozenset[int], now: datetime
 ) -> list[SkippedPartition]:
     """The partitions of ``target`` kept only for its ``KEEP`` severities."""
-    if target.held is None or target.values is None:
+    if target.limit_without_keep is None or target.values is None:
         return []
     kept = []
-    held = target._replace(limit=target.held)
+    without_keep = target._replace(limit=target.limit_without_keep)
     kept_values = ", ".join(str(v) for v in sorted(target.values & keep))
     others = ", ".join(str(v) for v in sorted(target.values - keep))
     for child in _children(conn, target.oid):
-        if child.pending or not _is_expired(child, held, now):
+        if child.pending or not _is_expired(child, without_keep, now):
             continue
         logger.warning(
             "partition %s is past the retention of severity %s but is kept: "
