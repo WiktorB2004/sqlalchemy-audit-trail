@@ -58,7 +58,13 @@ from audit_trail.integrity._verify import (
     pin_key,
     stream_retention,
 )
-from audit_trail.maintenance import _children, _oid, _orphans, _qualified
+from audit_trail.maintenance import (
+    _children,
+    _oid,
+    _orphans,
+    _qualified,
+    _retention_limits,
+)
 from audit_trail.tables import AuditTables
 
 if TYPE_CHECKING:
@@ -106,7 +112,8 @@ def _options(
         raise ValueError("require_signatures needs a verifier")
     streams = None
     if retention is not None:
-        streams = stream_retention(retention, transaction_retention)
+        limits, _keep = _retention_limits(retention, transaction_retention)
+        streams = stream_retention(limits, transaction_retention)
     read = tuple(
         Checkpoint.from_note(c) if isinstance(c, str) else c for c in checkpoints
     )

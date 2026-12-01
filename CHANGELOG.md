@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `audit_trail.maintenance.KEEP`, a retention value for severities that `drop_expired()` must never drop. A `KEEP` severity that also gets a finite retention, in the same mapping or another layer of a `collections.ChainMap`, makes `drop_expired()` raise `ValueError` naming the severity before anything is dropped. A severity partition shared by a `KEEP` severity and others whose retention has passed is kept, logged with a warning and listed in `skipped` with the reason `kept_for_keep`, with or without integrity. `verify(retention=...)` reads it as kept forever. Transaction partitions are shared, so they still expire with `transaction_retention`; entries keep their context in `data["context"]`, and with integrity on, retire blocks explain the dropped transaction stream. `None` behaves as before
+
 ## 0.4.0 - 2026-11-29
 
 ### Changed
