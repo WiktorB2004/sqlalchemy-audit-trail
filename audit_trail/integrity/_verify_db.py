@@ -27,7 +27,6 @@ from sqlalchemy import (
     func,
     select,
     text,
-    tuple_,
 )
 from sqlalchemy.exc import DBAPIError
 
@@ -36,6 +35,7 @@ from audit_trail.integrity import _schema
 from audit_trail.integrity._block import ack_body, parse_body
 from audit_trail.integrity._checkpoint import Checkpoint
 from audit_trail.integrity._history import KeyHistory
+from audit_trail.integrity._read import keyset_rows, read_blocks
 from audit_trail.integrity._seal import (
     block_table,
     insert_block,
@@ -44,14 +44,13 @@ from audit_trail.integrity._seal import (
     window_clause,
 )
 from audit_trail.integrity._sign import SignatureVerifier, Signer
-from audit_trail.integrity._types import Xid8, read_exactly
+from audit_trail.integrity._types import Xid8
 from audit_trail.integrity._verify import (
     ACTIVITY,
     TRANSACTION,
     Ack,
     FailureKind,
     Partition,
-    StoredBlock,
     VerificationReport,
     Verifier,
     check_scope,
@@ -373,7 +372,7 @@ def _run(
     # or below an xmin taken after it.
     with _pg.read_only(conn):
         leaves, detached = _catalog(conn, tables)
-    blocks = _blocks(conn, block)
+    blocks = read_blocks(conn, block)
     first = next(blocks, None)
     if first is None:
         raise ValueError(
@@ -435,44 +434,6 @@ def _run(
     return verifier.report()
 
 
-def _blocks(conn: Connection, block: Table) -> Iterator[StoredBlock]:
-    """Every block in ``seq`` order, in chunks of short transactions."""
-    after = 0
-    while True:
-        with _pg.read_only(conn):
-            rows = conn.execute(
-                select(
-                    block.c.seq,
-                    block.c.kind,
-                    block.c.body,
-                    block.c.prev_hash,
-                    block.c.block_hash,
-                    block.c.sealed_at,
-                    block.c.signature,
-                    block.c.key_id,
-                    block.c.alg,
-                )
-                .where(block.c.seq > after)
-                .order_by(block.c.seq)
-                .limit(_schema.BLOCK_CHUNK_ROWS)
-            ).all()
-        for row in rows:
-            yield StoredBlock(
-                int(row.seq),
-                str(row.kind),
-                bytes(row.body),
-                bytes(row.prev_hash),
-                bytes(row.block_hash),
-                row.sealed_at,
-                None if row.signature is None else bytes(row.signature),
-                row.key_id,
-                row.alg,
-            )
-        if len(rows) < _schema.BLOCK_CHUNK_ROWS:
-            return
-        after = int(rows[-1].seq)
-
-
 def _catalog(conn: Connection, tables: AuditTables) -> tuple[list[_Leaf], list[str]]:
     """The partitions holding rows, and the names of detached ones.
 
@@ -520,8 +481,7 @@ def _rows(
     A run after an earlier report reads only the rows it needs
     (``Verifier.rows_from``).
     """
-    xid, row_id = table.c[_schema.XID], table.c.id
-    last: tuple[int, int] | None = None
+    xid = table.c[_schema.XID]
     wanted: list[Any] = [xid.is_not(None)]
     rows_from = verifier.rows_from
     if rows_from is not None:
@@ -530,25 +490,11 @@ def _rows(
         window = window_clause(table, floors, above=True)
         if window is not None:
             wanted.append(window)
-    while True:
-        statement = select(*map(read_exactly, table.c)).where(*wanted)
-        if last is not None:
-            statement = statement.where(
-                tuple_(xid, row_id)
-                > tuple_(
-                    bindparam("last_xid", last[0], type_=Xid8()),
-                    bindparam("last_id", last[1]),
-                )
-            )
-        statement = statement.order_by(xid, row_id).limit(chunk_rows)
-        with _pg.read_only(conn):
-            rows = [dict(row) for row in conn.execute(statement).mappings()]
-            xmax = conn.execute(_XMAX).scalar_one()
-        verifier.observe_xmax(int(xmax))
-        yield from rows
-        if len(rows) < chunk_rows:
-            return
-        last = (int(rows[-1][_schema.XID]), int(rows[-1]["id"]))
+
+    def observe(chunk_conn: Connection) -> None:
+        verifier.observe_xmax(int(chunk_conn.execute(_XMAX).scalar_one()))
+
+    return keyset_rows(conn, table, wanted, chunk_rows, after_chunk=observe)
 
 
 def acknowledge(

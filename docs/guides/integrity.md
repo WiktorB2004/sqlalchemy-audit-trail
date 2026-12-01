@@ -308,6 +308,55 @@ The note in the chain lets `declare_fork()` take its head as the last good check
 
 Every call has an async form for an `AsyncConnection`: `aexport_checkpoint()`, `aprepare_checkpoint()`, `arecord_checkpoint()` and `adeclare_fork()`, next to `averify()`. `aexport_checkpoint()` runs its signer on the event loop, so use the two-phase calls for a signer that waits.
 
+## Exporting a bundle
+
+`export_bundle()` writes a range of the chain, and every row it seals, to one zip file that can be checked without the database: for an auditor, a court, or an archive that outlives the cluster.
+
+```python
+from datetime import UTC, datetime
+from pathlib import Path
+
+from audit_trail.integrity import TimeRange, export_bundle
+
+result = export_bundle(
+    engine,
+    tables,
+    "audit-2026-q1.zip",
+    TimeRange(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 4, 1, tzinfo=UTC)),
+    checkpoints=[note],
+    key_history=history,
+    host_files={"case/request.pdf": Path("request.pdf")},
+    signer=ARCHIVE_SIGNER,
+)
+print(result.first, result.last, result.rows)
+```
+
+- The scope is a `BlockRange(first, last)` of block `seq`s, or a `TimeRange(start, end)`, which takes the blocks written in it (by `sealed_at`). Rows are sealed shortly after they are written, so a time range may start with a few rows from just before `start` and leave the last ones before `end` to the next block.
+- `include="transaction"`, `"activity"` or `"both"` (the default) picks the tables.
+- It reads like `verify()`: one connection, short `READ ONLY` transactions, `chunk_rows` rows at a time, no lock. Rows are written as they are read, so memory does not grow with the range, and a bundle may hold millions of rows. `destination` is a path or a binary file object, which need not be seekable.
+- It does not verify. Run `verify()` first, or let the reader find what is wrong.
+- `aexport_bundle()` takes an `AsyncEngine`.
+
+The zip holds JSON Lines files, in this order:
+
+| Entry | What it holds |
+|---|---|
+| `header.json` | `bundle_version` (1), `stream_type` (`"audit"`), the chain id, the scope and the tables included |
+| `blocks.jsonl` | the blocks in scope, of every kind, and the one before them, as stored |
+| `retired.jsonl` | later retire blocks of partitions the scope names, which explain rows that are gone |
+| `rows.jsonl` | every row the seal blocks in scope seal, block by block, in `(xid, id)` order |
+| `scrubs.jsonl` | the `audit.scrubbed` records the erasure stamps of those rows point to |
+| `checkpoints.jsonl` | the checkpoints given, and those recorded in the chain that name a block of the bundle |
+| `keys.json` | the key ids that signed something in the bundle, and the key history, if given |
+| `host/...` | the files given as `host_files` |
+| `manifest.note` | the SHA-256 and size of every entry above, as a C2SP signed note |
+
+Each row carries its sealed fields as the exact canonical text its Merkle leaf hashes, and each erasable part that holds a value as the canonical text its commitment hashes, so a verifier in another language hashes bytes and never encodes values itself. An erased part is covered by its commitment, inside the sealed fields, and its stamp. Keys appear by id only: a reader trusts the keys it has from elsewhere, never ones a bundle brings.
+
+`signer=` signs the manifest. Your own files under `host/` are covered by the manifest, but only as far as the manifest itself is anchored: by that signature, with a key the reader trusts, or by the manifest's hash kept or committed somewhere else.
+
+A bundle holds the audit rows as they are stored, with their personal data and the salts of every part not yet scrubbed (see [privacy](privacy.md#bundles)).
+
 ## Restores and forks
 
 A restore can make the database disagree with a checkpoint, or reuse transaction ids that the chain has already sealed. What happens depends on how the database came back:

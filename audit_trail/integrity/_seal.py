@@ -811,7 +811,7 @@ def leaf_rows(
         (tables.transaction, TRANSACTION_LEAF_COLUMNS),
         (tables.activity, ACTIVITY_LEAF_COLUMNS),
     ):
-        names = _leaf_partitions(connection, table)
+        names = leaf_partitions(connection, table)
         xid = table.c[_schema.XID]
         statement = (
             select(
@@ -849,7 +849,7 @@ _LEAF_PARTITIONS = text(
 )
 
 
-def _leaf_partitions(connection: Connection, table: Table) -> dict[int, str]:
+def leaf_partitions(connection: Connection, table: Table) -> dict[int, str]:
     """Names of the partitions that hold the rows of a partitioned table."""
     rows = connection.execute(
         _LEAF_PARTITIONS, {"parent": _pg.regclass(connection, table)}

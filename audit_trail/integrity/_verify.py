@@ -337,6 +337,8 @@ class StoredBlock:
         signature: The stored ``signature``; ``None`` unsigned.
         key_id: The stored ``key_id``.
         alg: The stored ``alg``.
+        retired_partition: The stored ``retired_partition`` of a retire
+            block; not hashed, and not read by the verifier.
     """
 
     seq: int
@@ -348,6 +350,7 @@ class StoredBlock:
     signature: bytes | None = None
     key_id: str | None = None
     alg: str | None = None
+    retired_partition: str | None = None
 
 
 @dataclass(frozen=True)

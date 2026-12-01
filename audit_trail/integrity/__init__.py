@@ -14,7 +14,8 @@ and ``record_checkpoint`` do the same in two steps, so that signing holds
 no lock or transaction. A ``KeyHistory`` says from which block on each key
 may no longer sign. ``erasure_journal`` lists the scrubs since a point, for
 a checkpoint to commit to, and ``reapply_erasures`` erases those rows again
-after a restore brought them back.
+after a restore brought them back. ``export_bundle`` writes a range of the
+chain and the rows it seals to one file, to check without the database.
 
 This makes the log tamper-evident, not tamper-proof: a change is detected,
 not prevented, and what verification can detect depends on where the
@@ -47,6 +48,13 @@ if TYPE_CHECKING:
         export_checkpoint,
         prepare_checkpoint,
         record_checkpoint,
+    )
+    from audit_trail.integrity._bundle import (
+        BlockRange,
+        BundleResult,
+        TimeRange,
+        aexport_bundle,
+        export_bundle,
     )
     from audit_trail.integrity._canonical import CanonicalEncodingError
     from audit_trail.integrity._checkpoint import Checkpoint
@@ -94,6 +102,8 @@ _LAZY = {
     "ACKNOWLEDGEABLE": "_verify",
     "SCOPE_KEYS": "_verify",
     "Anchor": "_verify",
+    "BlockRange": "_bundle",
+    "BundleResult": "_bundle",
     "CanonicalEncodingError": "_canonical",
     "Checkpoint": "_checkpoint",
     "CheckpointRefusedError": "_anchor",
@@ -118,11 +128,13 @@ _LAZY = {
     "SignatureVerifier": "_sign",
     "Signer": "_sign",
     "Status": "_verify",
+    "TimeRange": "_bundle",
     "VerificationReport": "_verify",
     "aacknowledge": "_verify_db",
     "acknowledge": "_verify_db",
     "adeclare_fork": "_anchor",
     "aerasure_journal": "_journal",
+    "aexport_bundle": "_bundle",
     "aexport_checkpoint": "_anchor",
     "aprepare_checkpoint": "_anchor",
     "areapply_erasures": "_journal",
@@ -130,6 +142,7 @@ _LAZY = {
     "averify": "_verify_db",
     "declare_fork": "_anchor",
     "erasure_journal": "_journal",
+    "export_bundle": "_bundle",
     "export_checkpoint": "_anchor",
     "prepare_checkpoint": "_anchor",
     "reapply_erasures": "_journal",
@@ -155,6 +168,8 @@ __all__ = [
     "ACKNOWLEDGEABLE",
     "SCOPE_KEYS",
     "Anchor",
+    "BlockRange",
+    "BundleResult",
     "CanonicalEncodingError",
     "Checkpoint",
     "CheckpointRefusedError",
@@ -180,11 +195,13 @@ __all__ = [
     "SignatureVerifier",
     "Signer",
     "Status",
+    "TimeRange",
     "VerificationReport",
     "aacknowledge",
     "acknowledge",
     "adeclare_fork",
     "aerasure_journal",
+    "aexport_bundle",
     "aexport_checkpoint",
     "aprepare_checkpoint",
     "areapply_erasures",
@@ -192,6 +209,7 @@ __all__ = [
     "averify",
     "declare_fork",
     "erasure_journal",
+    "export_bundle",
     "export_checkpoint",
     "prepare_checkpoint",
     "reapply_erasures",
