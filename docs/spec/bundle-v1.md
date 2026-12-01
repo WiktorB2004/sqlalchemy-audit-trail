@@ -73,7 +73,7 @@ Every block from `previous` (or from `first` when `previous` is `null`) to `last
 | `sealed_at` | A timestamp: when the block was written. Not hashed |
 | `signature` | base64 of the block signature, or `null` |
 | `key_id` | Text: the key id of the signer, or `null` |
-| `alg` | Text: `"ed25519"` or `"ecdsa-p256"`, or `null` |
+| `alg` | Text: `"ed25519"` or `"ecdsa-p256-sha256"`, or `null` |
 
 `signature`, `key_id` and `alg` are all `null` for an unsigned block. The body, its hash and the members of each kind are those of the canonical encoding spec.
 
@@ -186,7 +186,7 @@ sqlalchemy-audit-trail/checkpoint/v1
 
 The second line is the canonical encoding of an object with exactly the members `v` (`1`), `chain` (text), `seq` (an integer of at least 1), `block_hash` (base64 of 32 bytes), `xid_to` (integer), `sealed_at` (a timestamp) and `incarnation` (an integer of at least 1). A reader MUST refuse a statement whose second line is not exactly that canonical encoding. The checkpoint names block `seq` of chain `chain` with its hash, the sealed horizon `xid_to`, and the incarnation the chain was in when it was taken.
 
-An extension line belongs to the application: it is signed with the statement and never interpreted. It is non-empty text of at most 1024 bytes of UTF-8, with no control character, surrogate, line separator or paragraph separator, and does not start with `audit-trail/` or `sqlalchemy-audit-trail/`, which are reserved for the package.
+An extension line belongs to the application: it is signed with the statement and never interpreted. It is non-empty text of at most 1024 bytes of UTF-8, with no control character, format character (Unicode `Cf`, such as a bidi override), surrogate, line separator or paragraph separator, and does not start with `sqlalchemy-audit-trail/`, which is reserved for the package.
 
 Statement version 2 is defined by the erasure-journal change. A reader accepts every statement version up to its own; a checkpoint whose first line is a statement version the reader does not know is malformed.
 
