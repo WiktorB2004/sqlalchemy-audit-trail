@@ -385,6 +385,42 @@ def test_a_fork_from_the_head_of_a_recorded_checkpoint(env: Env) -> None:
     assert (report.head.seq, report.head.incarnation) == (fork.seq, 2)
 
 
+def test_a_head_from_before_a_fork_is_refused(env: Env) -> None:
+    before = run(env)
+    statement = prepare(env, verified=before)
+    note = statement.signed([PERSON]).to_note()
+    record(env, note)
+    with env.engine.connect() as conn:
+        fork = declare_fork(conn, env.trail.tables, note, reason="test", signer=SEALER)
+    refused = f"block {statement.seq}, is from before the fork at block {fork.seq}"
+    with pytest.raises(CheckpointRefusedError, match=refused):
+        prepare(env, verified=before)
+    with pytest.raises(ValueError, match=refused):
+        record(env, statement.signed([SEALER]))
+    # The note recorded before the fork is still found, not written again.
+    assert record(env, note).created is False
+    # A run from the old report starts over, and its head is after the fork.
+    again = run(env, since=before)
+    assert again.failures == []
+    assert again.head is not None
+    assert (again.head.seq, again.head.incarnation) == (fork.seq, 2)
+
+
+def test_a_head_from_after_a_fork_is_recorded(env: Env) -> None:
+    note = prepare(env, verify={}).signed([PERSON]).to_note()
+    record(env, note)
+    with env.engine.connect() as conn:
+        fork = declare_fork(conn, env.trail.tables, note, reason="test", signer=SEALER)
+    write(env, 2)
+    seal(env)
+    after = run(env)
+    statement = prepare(env, verified=after)
+    assert statement.incarnation == 2
+    assert statement.seq > fork.seq
+    recorded = record(env, statement.signed([PERSON]))
+    assert recorded.created
+
+
 # -- async ----------------------------------------------------------------------
 
 
@@ -405,3 +441,28 @@ async def test_the_async_forms(env: Env, async_engine: AsyncEngine) -> None:
     assert report.head.seq == fork.seq
     later = await averify(async_engine, tables, since=report)
     assert later.status is not Status.FAILED
+
+
+async def test_the_async_forms_refuse_a_head_from_before_a_fork(
+    env: Env, async_engine: AsyncEngine
+) -> None:
+    tables = env.trail.tables
+    before = await averify(async_engine, tables)
+    async with async_engine.connect() as conn:
+        statement = await aprepare_checkpoint(conn, tables, verified=before)
+        exported = await aexport_checkpoint(conn, tables, signer=SEALER)
+        fork = await adeclare_fork(conn, tables, exported, reason="test", signer=SEALER)
+        refused = f"is from before the fork at block {fork.seq}"
+        with pytest.raises(CheckpointRefusedError, match=refused):
+            await aprepare_checkpoint(conn, tables, verified=before)
+        with pytest.raises(ValueError, match=refused):
+            await arecord_checkpoint(
+                conn, tables, statement.signed([PERSON]), verifier=KEYS
+            )
+        after = await averify(async_engine, tables)
+        fresh = await aprepare_checkpoint(conn, tables, verified=after)
+        recorded = await arecord_checkpoint(
+            conn, tables, fresh.signed([PERSON]), verifier=KEYS
+        )
+        assert recorded.created
+        assert recorded.checkpoint.incarnation == 2

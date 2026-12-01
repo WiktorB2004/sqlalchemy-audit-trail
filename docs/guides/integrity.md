@@ -118,9 +118,11 @@ Each call takes a new horizon, so while writers outpace the sealer every call is
 
 A missed run only leaves rows unsealed for longer. Two sealers at once are safe: the second returns with `skipped="busy"`. On a hot standby it returns with `skipped="standby"`, and on a logical replication subscriber of the block table with `skipped="subscriber"`: there the publisher seals, and a block of the subscriber's own would stop the subscription on a duplicate key.
 
-**`synchronous_commit` for the sealer.** With `synchronous_commit = on` (the default) and a synchronous standby that is required but down, the `COMMIT` of every block waits until the standby is back: `replication_timeout` does not bound it and `statement_timeout` does not cancel it. Give the sealer's sessions `synchronous_commit = local`, as above, and use `export_checkpoint(require_replicated=True)` (see [replication](#checkpoints)) to learn that a block reached the standbys.
+**`synchronous_commit` for the sealer.** With `synchronous_commit = on` (the default) and a synchronous standby that is required but down, the `COMMIT` of every block waits until the standby is back: `replication_timeout` does not bound it and `statement_timeout` does not cancel it. Give the sealer's sessions `synchronous_commit = local`, as above, and use `export_checkpoint(require_replicated=True)` (see [replication](#checkpoints)) to learn that a block reached the standbys. The same holds for `export_checkpoint()`, `record_checkpoint()` and `declare_fork()`, which commit their blocks the same way: one that waits holds the sealer's advisory lock, so every `seal()` meanwhile returns `skipped="busy"`. Run them on the sealer's engine, or another with `local`.
 
-Only finished transactions are sealed. A transaction that has written and is still open holds the seal back, and so does a **prepared transaction**, until it is committed or rolled back. `health()` reports this in `report.seal`:
+**`idle_in_transaction_session_timeout` for the sealer role.** A `seal()` call holds the sealer's lock and a `REPEATABLE READ` snapshot while it hashes the rows on the client. A client that hangs there blocks `record_checkpoint()`, `export_checkpoint()` and `declare_fork()` and holds back vacuum. Set a timeout on the role, longer than a call takes (some seconds per 50,000 rows, see [sizing](#sizing)), so that the server ends such a session: `ALTER ROLE audit_sealer SET idle_in_transaction_session_timeout = '5min'`.
+
+Only finished transactions are sealed. A transaction that has written and is still open holds the seal back, and so does a **prepared transaction**, until it is committed or rolled back. The horizon is the cluster's, not the database's: any open transaction that has a transaction id holds it back, also one in another database of the same cluster. `health()` reports this in `report.seal`:
 
 - `seal_lag`: how old the oldest unsealed entry is. Its age counts from the entry's own time (`issued_at`, `created_at`), not from its commit, so a transaction that ran longer than `max_seal_lag` (5 minutes by default) is flagged once it commits, until the next seal;
 - `unsealed_rows`, `sealed_to` and `last_sealed_at`;
@@ -250,6 +252,19 @@ In every case, export again once the standbys are back: the next call appends a 
 
 **ECDSA P-256.** Many KMSs and HSMs offer P-256 but not Ed25519, so `audit_trail.integrity.ecdsa` has `EcdsaP256Signer` and `EcdsaP256Verifier`: C2SP signature type 0x02, as the [transparency-dev note tooling](https://github.com/transparency-dev/formats/tree/main/note) implements it, so its verifiers check the notes. A verifier key is `<name>+<key hash>+base64(0x02 || DER SubjectPublicKeyInfo)`, and unlike Ed25519 the key hash is the first 4 bytes of `SHA-256` of the DER public key alone, without the name. A signature is the DER `ECDSA-Sig-Value` of `SHA-256(message)`, which is what a KMS returns for an `ECDSA_SHA_256` key, so a `Signer` for one sends the message to sign with `algorithm = "ecdsa-p256-sha256"`. There is no secret key text for ECDSA in the note tooling: make a signer from a `cryptography` key, `EcdsaP256Signer.from_pem(name, pem)` or `EcdsaP256Signer.generate(name)`. ECDSA signatures are randomized, so two signatures of one checkpoint differ; both verify.
 
+Only P-256 is accepted: a verifier key of P-384 or P-521 is refused. AWS KMS and `openssl dgst -sign` return DER already. Signers that return the raw `r || s` form (64 bytes), such as Azure Key Vault and PKCS#11 `CKM_ECDSA`, need converting in your `Signer`:
+
+```python
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
+
+def sign(self, message: bytes) -> bytes:
+    raw = hsm_sign(message)  # 64 bytes, r || s
+    return encode_dss_signature(
+        int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big")
+    )
+```
+
 ```python
 from audit_trail.integrity.ecdsa import EcdsaP256Signer
 from audit_trail.integrity.keys import KeyVerifier
@@ -282,6 +297,10 @@ report = verifier.maintenance.verify(verifier=KEYS, key_history=history)
 
 A block signature counts at the block's `seq`, a checkpoint signature at the `seq` the checkpoint names. A signature that verifies but falls outside its key's window is a failure: `KEY_NOT_VALID` before `valid_from`, from `retired_at` on, or for a key the history does not name, and `KEY_COMPROMISED` from `compromised_from` on. Such a signature counts as none: a fork it signed explains no checkpoint, and a checkpoint it signed anchors nothing. Signatures before `compromised_from` still count. `record_checkpoint(key_history=...)` applies the same windows before it stores a note. The `SignatureVerifier` protocol is unchanged.
 
+One signature outside its window is enough: `record_checkpoint()` refuses the whole note, and `verify(checkpoints=...)` does not anchor on it, even when another signature of the note is valid. During a rotation, drop the old key from the verifier you record and check new checkpoints with first: a signature of a key the verifier does not know is ignored, so a note still cosigned by the old key is then anchored by the new one.
+
+`retired_at` and `valid_from` are block positions, and blocks are appended by every sealer and recorder. To switch keys at an exact `seq` while they run, pause the sealers and `record_checkpoint()` callers, read the last block, set the windows from it, swap the signer, and start them again.
+
 A window limits which blocks a key may attest, not when it signed: nothing in a checkpoint says when it was signed, so whoever holds a retired or stolen key can still sign a statement naming an earlier block inside its window, and it verifies. When a key is compromised, drop it from the verifier you use for newly received checkpoints (and for `record_checkpoint`), and keep it only in the verifier that checks the checkpoints you already stored.
 
 ### Signing outside the transaction
@@ -300,9 +319,12 @@ with engine.connect() as conn:
 store_off_the_box(signed.to_note())
 ```
 
-- `prepare_checkpoint()` verifies (with `verify=`, the keyword arguments of `verify()`) or takes a stored report (`verified=report`), refuses with `CheckpointRefusedError` when it has failures, and returns the unsigned statement of the verified head. With a stored report it also checks that the report's head is still a block of the chain, with its hash, and prepares for that head, not a newer one: a long nightly run can be signed in the morning, or brought up to date first with `verify(since=report)`. It writes nothing, takes no lock, and leaves the connection without a transaction.
+- `prepare_checkpoint()` verifies (with `verify=`, the keyword arguments of `verify()`) or takes a stored report (`verified=report`), refuses with `CheckpointRefusedError` when it has failures, and returns the unsigned statement of the verified head. With a stored report it also checks that the report's head is still a block of the chain, with its hash, and that no fork came after it, and prepares for that head, not a newer one: a long nightly run can be signed in the morning, or brought up to date first with `verify(since=report)`. It writes nothing, takes no lock, and leaves the connection without a transaction.
 - Sign the statement with any `Signer`, or with any C2SP note tool over `statement.text`. Blocks sealed meanwhile are not covered; the next checkpoint covers them.
 - `record_checkpoint()` checks the signatures (with the key history, if given) and that the statement is the head as the chain holds it, then appends a `checkpoint` block holding the note. The same note, byte for byte, recorded again returns the block that holds it and writes nothing, so a retry after a lost connection is safe. The same head with other signatures, such as an added cosignature, is another note. `signer=` signs that block, for a chain verified with `require_signatures`.
+- A head from before a [fork](#restores-and-forks) belongs to an earlier incarnation: after `declare_fork()`, both calls refuse a statement prepared before it (`CheckpointRefusedError` from `prepare_checkpoint()`, `ValueError` from `record_checkpoint()`), naming the fork block. Prepare a new one.
+
+**Retrying a record.** Keep the signed note text and retry `record_checkpoint()` with it; do not sign again. ECDSA signatures are randomized and each has a second valid form (high S), so a note signed or encoded again is a different note, and is stored as a second `checkpoint` block. That is harmless, `verify()` stays valid, but it is noise. Ed25519 signatures are deterministic: two signers holding the same key produce the same note for the same head.
 
 The note in the chain lets `declare_fork()` take its head as the last good checkpoint. It is not an anchor: keep the note off the database, as with `export_checkpoint()`.
 
@@ -397,6 +419,7 @@ python -m audit_trail.integrity verify-bundle audit-2026-q1.zip \
 - `--keys` names a file of verifier keys, one per line, as `Ed25519Signer.vkey` and `EcdsaP256Signer.vkey` give them (`<name>+<key hash>+<base64>`); blank lines and lines starting with `#` are skipped.
 - `--checkpoint` names a file holding one checkpoint note; give it once per checkpoint.
 - `--key-history` names a JSON file `{key_id: {"valid_from": n, "retired_at": n or null, "compromised_from": n or null}}`, the form of `history` in a bundle's `keys.json`.
+- `--retention SEV=DAYS`, once per severity, and `--transaction-retention DAYS` give the retention `drop_expired()` runs with, as `verify_bundle(retention=..., transaction_retention=...)`, so that a partition retired inside it fails with `RETIRED_EARLY`. `SEV` is the integer severity; `DAYS` is a number of days (fractions allowed) or, for `--retention`, `KEEP`, kept forever as `maintenance.KEEP`. A severity not given is not checked, and the transaction table expires with the shortest retention given, as in `drop_expired()`. `--transaction-retention` alone checks only the transaction table.
 - `--manifest-sha256`, `--system-severity` and `--require-signatures` are `verify_bundle()`'s arguments; `--require-anchor` fails a bundle that no trusted checkpoint anchors; `--json` prints the report as JSON.
 
 It exits with 0 when the bundle verified (`VALID` or `VALID_WITH_NOTES`), 1 when it did not (`FAILED`, or not anchored with `--require-anchor`), and 2 when it could not be checked: the bundle, a key file or a checkpoint file is malformed or unreadable, or the arguments are wrong.
@@ -529,7 +552,7 @@ Behind PgBouncer, choose the pool mode by job:
 
 | Job | Transaction pooling | Session pooling or a direct connection |
 |---|---|---|
-| Audit writes, `seal()`, `verify()` / `averify()`, `export_checkpoint()`, `acknowledge()`, `ensure_partitions()` | yes | yes |
+| Audit writes, `seal()`, `verify()` / `averify()`, `export_checkpoint()`, `prepare_checkpoint()`, `record_checkpoint()`, `declare_fork()` and their async forms, `acknowledge()`, `ensure_partitions()` | yes | yes |
 | `drop_expired()` | **no** | yes |
 
 `drop_expired()` holds a session-level advisory lock and `lock_timeout` across its statements, in `AUTOCOMMIT`, because `DETACH PARTITION ... CONCURRENTLY` cannot run in a transaction. Behind transaction pooling it refuses: it checks that its statements stay on one server connection before it sets anything, before each retire block and before each DDL statement, and otherwise raises `PartitionError` before writing a retire block or detaching anything. Give the retention job a direct connection or a session-pooled one; see [connection poolers](operations.md#connection-poolers). In session mode a pooled connection is held for as long as the client keeps it, so keep the client pool small, or use `NullPool`, when the bouncer's `default_pool_size` is small.

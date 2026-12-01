@@ -144,9 +144,11 @@ def verify_bundle(
         checkpoints: Trusted checkpoints, as ``Checkpoint`` objects or note
             texts. The report is ``ANCHORED`` when one names a block of the
             bundle, with its hash.
-        retention: Retention by severity, as for ``verify``: a retire block
-            inside it is ``RETIRED_EARLY``.
-        transaction_retention: Retention of the transaction table.
+        retention: Retention by severity, as for ``verify`` (``None`` or
+            ``maintenance.KEEP`` for forever): a retire block inside it is
+            ``RETIRED_EARLY``. A severity it does not name is not checked.
+        transaction_retention: Retention of the transaction table, as for
+            ``verify``; used only with ``retention``.
         system_severity: Severity of the ``audit.scrubbed`` records, as for
             ``verify``.
         require_signatures: Every block and every checkpoint must be signed
@@ -164,7 +166,8 @@ def verify_bundle(
     Raises:
         BundleError: The bundle cannot be read as one.
         ValueError: A checkpoint text is not a checkpoint (a ``NoteError``),
-            or ``manifest_sha256`` is not 64 hex digits.
+            ``manifest_sha256`` is not 64 hex digits, or
+            ``transaction_retention`` is ``KEEP``.
     """
     given = [Checkpoint.from_note(c) if isinstance(c, str) else c for c in checkpoints]
     wanted_manifest = None
@@ -177,7 +180,18 @@ def verify_bundle(
             raise ValueError("manifest_sha256 is a SHA-256 digest as 64 hex digits")
     streams = None
     if retention is not None:
-        streams = stream_retention(retention, transaction_retention)
+        if transaction_retention == timedelta.max:
+            raise ValueError(
+                "transaction_retention cannot be KEEP; use None to keep the "
+                "transaction table while no severity has a finite retention"
+            )
+        # ``maintenance.KEEP`` is the longest timedelta; it keeps a severity
+        # forever, as ``None`` does, as ``verify`` reads it.
+        limits = {
+            severity: None if limit == timedelta.max else limit
+            for severity, limit in retention.items()
+        }
+        streams = stream_retention(limits, transaction_retention)
     options = _Options(
         verifier,
         key_history,

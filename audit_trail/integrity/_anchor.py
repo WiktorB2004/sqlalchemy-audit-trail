@@ -303,6 +303,24 @@ def head_at(connection: Connection, block: Table, seq: int) -> Checkpoint | None
     )
 
 
+def fork_after(connection: Connection, block: Table, seq: int) -> int | None:
+    """The first fork block after block ``seq``; ``None`` when there is none.
+
+    A head before a fork belongs to an earlier incarnation: a checkpoint of
+    it, recorded or prepared now, would name a chain the database has left.
+    """
+    return connection.execute(
+        select(func.min(block.c.seq)).where(block.c.kind == "fork", block.c.seq > seq)
+    ).scalar_one_or_none()
+
+
+def _before_fork(seq: int, fork: int) -> str:
+    return (
+        f"the head, block {seq}, is from before the fork at block {fork}; "
+        "prepare a checkpoint of a head after it"
+    )
+
+
 def _append_checkpoint(
     connection: Connection, block: Table, signer: Signer | None, note: str | None = None
 ) -> tuple[int, bytes]:
@@ -362,9 +380,10 @@ def prepare_checkpoint(
       none), and prepare for the last block it checked;
     - ``verified``: the report of an earlier ``verify``, for example a long
       nightly run the host stored. It must have no failures, and its head
-      must still be a block of this chain, with its hash; the statement is
-      for that head, not a newer one. ``verify(since=report)`` brings a
-      report up to the current head quickly.
+      must still be a block of this chain, with its hash, and no fork may
+      have come after it; the statement is for that head, not a newer
+      one. ``verify(since=report)`` brings a report up to the current
+      head quickly.
 
     Args:
         connection: A connection that can read the audit tables and the
@@ -387,8 +406,9 @@ def prepare_checkpoint(
 
     Raises:
         CheckpointRefusedError: The verification, or the report, has
-            failures (``report`` holds it), or the report's head is not a
-            block of this chain as it is now.
+            failures (``report`` holds it), the report's head is not a
+            block of this chain as it is now, or it is from before a fork
+            (an earlier incarnation).
         ValueError: Both or neither of ``verify`` and ``verified``, an
             unknown ``verify`` argument, an invalid extension line, a
             journal that does not match the chain, a connection in a
@@ -419,6 +439,8 @@ def prepare_checkpoint(
                 "chain as it is now",
                 report,
             )
+        if (fork := fork_after(connection, block, head.seq)) is not None:
+            raise CheckpointRefusedError(_before_fork(head.seq, fork), report)
         if journal is not None:
             check_journal(connection, block, journal, current)
             current = replace(current, journal=journal.commitment)
@@ -485,8 +507,8 @@ def record_checkpoint(
     ``seq`` the checkpoint names. Then, under the sealer's advisory lock in
     a ``READ COMMITTED`` transaction of its own, it checks that the
     statement is the head as the chain holds it (chain, ``seq``, hash,
-    sealed horizon, time and incarnation), appends a ``checkpoint`` block
-    whose body holds the note, and commits.
+    sealed horizon, time and incarnation) and that no fork came after it,
+    appends a ``checkpoint`` block whose body holds the note, and commits.
 
     The same note, byte for byte, recorded again returns the block that
     holds it, and writes nothing: retry freely after a lost connection. The
@@ -516,7 +538,8 @@ def record_checkpoint(
             signature does not verify (``BAD_SIGNATURE``), or none is of a
             key the verifier knows (``UNKNOWN_KEY``).
         ValueError: The note is unsigned, a key is outside its window, the
-            head is not a block of this chain as it is, the connection is in
+            head is not a block of this chain as it is or is from before a
+            fork (an earlier incarnation), the connection is in
             a transaction or in ``AUTOCOMMIT`` mode, the server is in
             recovery, or the tables were built without integrity.
         OperationalError: The connection was lost, also during the
@@ -547,6 +570,8 @@ def record_checkpoint(
         for seq, recorded in recorded_notes(connection, block, checkpoint.seq):
             if recorded == stored:
                 return RecordedCheckpoint(seq, checkpoint, False)
+        if (fork := fork_after(connection, block, checkpoint.seq)) is not None:
+            raise ValueError(_before_fork(checkpoint.seq, fork))
         seq, _digest = _append_checkpoint(connection, block, signer, stored)
     return RecordedCheckpoint(seq, checkpoint, True)
 
