@@ -535,7 +535,7 @@ A change to the canonical encoding or to a hash preimage gets a new domain tag, 
 
 ## Reference command line
 
-The command line `python -m audit_trail.integrity verify-bundle FILE --keys KEYFILE` runs the reference verifier, with `--checkpoint`, `--key-history`, `--manifest-sha256`, `--system-severity`, `--require-signatures`, `--require-anchor` and `--json`. It exits with 0 for `VALID` and `VALID_WITH_NOTES`, 1 for `FAILED` (or not anchored with `--require-anchor`), and 2 for a malformed bundle or input. `--json` prints the report as a JSON object with `status`, `anchor`, `verified_to`, `failures` and `notes`, each finding with its fields that are not `null`. This section is informative.
+The command line `python -m audit_trail.integrity verify-bundle FILE --keys KEYFILE` runs the reference verifier, with `--checkpoint`, `--key-history`, `--retention SEV=DAYS` (repeatable; `DAYS` may be `KEEP`, forever), `--transaction-retention DAYS`, `--manifest-sha256`, `--system-severity`, `--require-signatures`, `--require-anchor` and `--json`. It exits with 0 for `VALID` and `VALID_WITH_NOTES`, 1 for `FAILED` (or not anchored with `--require-anchor`), and 2 for a malformed bundle or input. `--json` prints the report as a JSON object with `status`, `anchor`, `verified_to`, `failures` and `notes`, each finding with its fields that are not `null`. This section is informative.
 
 ## Test vectors
 

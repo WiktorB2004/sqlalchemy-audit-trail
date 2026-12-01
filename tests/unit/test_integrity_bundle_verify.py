@@ -16,6 +16,7 @@ import sys
 import textwrap
 import zipfile
 from collections.abc import Iterator
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from audit_trail.integrity import (
 from audit_trail.integrity._block import genesis_body, parse_body, retire_body
 from audit_trail.integrity._cli import main
 from audit_trail.integrity._verify import StoredBlock
+from audit_trail.maintenance import KEEP
 from tests.unit import bundle_support as support
 from tests.unit.bundle_support import (
     ARCHIVE,
@@ -339,6 +341,34 @@ def test_a_retire_block_after_the_scope_explains_rows_when_vouched_for() -> None
             assert NoteKind.OUT_OF_SCOPE in kinds(report.notes)
 
 
+def retired_in_scope() -> bytes:
+    """A bundle whose last block retires the transaction partition."""
+    built = chain()
+    retire_after(built, SEALER)
+    found = entries(built)
+    found["rows.jsonl"] = lines(
+        r for r in jsonl(found["rows.jsonl"]) if r["table"] != "transaction"
+    )
+    return pack(found)
+
+
+def test_a_retire_inside_the_retention_is_retired_early() -> None:
+    data = retired_in_scope()
+    assert check(data).failures == []
+    early = {FailureKind.RETIRED_EARLY}
+    for retention, transactions, failures in (
+        ({}, None, early),  # kept while no severity has a retention
+        ({}, timedelta(days=1), early),
+        ({}, timedelta(0), set()),
+        ({support.INFO: timedelta(days=30)}, None, early),
+        ({support.INFO: KEEP}, None, early),
+    ):
+        report = check(data, retention=retention, transaction_retention=transactions)
+        assert kinds(report.failures) == failures, (retention, transactions)
+    with pytest.raises(ValueError, match="cannot be KEEP"):
+        check(data, retention={}, transaction_retention=KEEP)
+
+
 # -- the manifest and host files -----------------------------------------------
 
 
@@ -634,6 +664,41 @@ def test_the_cli_refuses_unusable_inputs(
     with pytest.raises(SystemExit) as exited:
         cli("verify-bundle", bundle)
     assert exited.value.code == 2
+
+
+def test_the_cli_takes_the_retention(
+    tmp_path: Path, files: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    bundle = tmp_path / "retired.zip"
+    bundle.write_bytes(retired_in_scope())
+    keys = files["keys"]
+    base = ("verify-bundle", bundle, "--keys", keys)
+    for options, code in (
+        ((), 0),
+        (("--transaction-retention", "1"), 1),
+        (("--transaction-retention", "0"), 0),
+        (("--retention", f"{support.INFO}=0.5"), 1),
+        (("--retention", f"{support.INFO}=KEEP"), 1),
+        # The transaction table expires with the shortest retention.
+        (("--retention", f"{support.INFO}=keep", "--retention", "30=0"), 0),
+    ):
+        assert cli(*base, *options) == code, options
+        if code:
+            assert "FAIL RETIRED_EARLY" in capsys.readouterr().out
+    for options in (
+        ("--retention", "info=1"),
+        ("--retention", "20"),
+        ("--retention", "20=-1"),
+        ("--retention", "20=nan"),
+        ("--retention", "20=soon"),
+        ("--retention", "20=1e300"),
+        ("--retention", "20=1", "--retention", "20=KEEP"),
+        ("--transaction-retention", "KEEP"),
+    ):
+        with pytest.raises(SystemExit) as exited:
+            cli(*base, *options)
+        assert exited.value.code == 2, options
+        assert "error:" in capsys.readouterr().err
 
 
 def test_the_cli_prints_json(

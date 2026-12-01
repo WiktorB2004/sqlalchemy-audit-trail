@@ -25,6 +25,13 @@ JSON object ``{key_id: {"valid_from": n, "retired_at": n | null,
 "compromised_from": n | null}}``, the form of ``history`` in a bundle's
 ``keys.json``. A checkpoint file holds one checkpoint note, as
 ``Checkpoint.to_note()`` gives it.
+
+``--retention SEV=DAYS`` (repeatable) and ``--transaction-retention DAYS``
+give the retention ``drop_expired`` runs with, so that a partition retired
+inside it is ``RETIRED_EARLY``. ``SEV`` is the integer severity, ``DAYS`` a
+number of days or ``KEEP`` (never dropped, as ``maintenance.KEEP``). A
+severity not given is not checked; ``--transaction-retention`` alone checks
+only the transaction table.
 """
 
 from __future__ import annotations
@@ -32,8 +39,10 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import sys
 from collections.abc import Sequence
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -62,6 +71,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line; returns the exit code."""
     parser = _parser()
     args = parser.parse_args(argv)
+    retention: dict[int, timedelta | None] | None = None
+    if args.retention or args.transaction_retention is not None:
+        retention = {}
+        for severity, limit in args.retention:
+            if severity in retention:
+                parser.error(f"--retention gives severity {severity} twice")
+            retention[severity] = limit
     try:
         verifier = _keys(Path(args.keys))
         history = None if args.key_history is None else _history(args.key_history)
@@ -75,6 +91,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             verifier=verifier,
             key_history=history,
             checkpoints=checkpoints,
+            retention=retention,
+            transaction_retention=args.transaction_retention,
             system_severity=args.system_severity,
             require_signatures=args.require_signatures,
             manifest_sha256=args.manifest_sha256,
@@ -145,6 +163,23 @@ def _parser() -> argparse.ArgumentParser:
         help="the SHA-256 of manifest.note kept when the bundle was written",
     )
     verify.add_argument(
+        "--retention",
+        metavar="SEV=DAYS",
+        type=_retention,
+        action="append",
+        default=[],
+        help=(
+            "retention of a severity, in days or KEEP; a partition retired "
+            "inside it fails as RETIRED_EARLY; may be given more than once"
+        ),
+    )
+    verify.add_argument(
+        "--transaction-retention",
+        metavar="DAYS",
+        type=_days,
+        help="retention of the transaction table, in days",
+    )
+    verify.add_argument(
         "--system-severity",
         metavar="N",
         type=int,
@@ -162,6 +197,35 @@ def _parser() -> argparse.ArgumentParser:
     )
     verify.add_argument("--json", action="store_true", help="print the report as JSON")
     return parser
+
+
+def _days(value: str) -> timedelta:
+    try:
+        days = float(value)
+    except ValueError:
+        days = math.nan
+    if not math.isfinite(days) or days < 0:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not a number of days at or above 0"
+        )
+    try:
+        return timedelta(days=days)
+    except OverflowError:
+        raise argparse.ArgumentTypeError(f"{value!r} days is too long") from None
+
+
+def _retention(value: str) -> tuple[int, timedelta | None]:
+    severity, sep, limit = value.partition("=")
+    try:
+        level = int(severity)
+    except ValueError:
+        sep = ""
+    if not sep:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not SEV=DAYS, with an integer severity"
+        )
+    # KEEP never drops the severity; to a verifier it is forever, as None.
+    return level, None if limit.strip().upper() == "KEEP" else _days(limit)
 
 
 def _keys(path: Path) -> SignatureVerifier:
