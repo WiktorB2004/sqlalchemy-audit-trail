@@ -75,6 +75,8 @@ GRANT INSERT (
 ) ON audit.audit_activity TO audit_scrubber;
 GRANT UPDATE (seal_salts, seal_erased)
     ON audit.audit_transaction, audit.audit_activity TO audit_scrubber;
+-- reapply_erasures() reads the chain to check the journal against it.
+GRANT SELECT ON audit.audit_seal_block TO audit_scrubber;
 -- --8<-- [end:integrity-scrubber]
 
 -- --8<-- [start:sealer]

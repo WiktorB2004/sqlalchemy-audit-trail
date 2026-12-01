@@ -113,6 +113,11 @@ The EDPB's guidelines on blockchains ([Guidelines 02/2025](https://www.edpb.euro
 
 **Restores undo erasures.** A restore brings the database back as it was: a scrub run after the backup is undone, its values and salts are back, and its `audit.scrubbed` entry and stamps are gone with it, so nothing in the restored database shows that it ever ran. To erase them again, keep an [erasure journal](integrity.md#erasures-across-restores) with your checkpoints, and run `reapply_erasures()` after every restore, before the database is used again.
 
+The journal does not bring back every erasure:
+
+- `reapply_erasures()` erases only rows that were sealed when the backup was taken, unless given `include_unproven=True`. The others, such as the tail after the last seal in a point-in-time recovery or rows written while a dump ran, are listed in `outside` and **still hold the erased data**. Review them, then run it again with `include_unproven=True`, or replay the original scrub calls.
+- The erasure of a row without commitments (written before integrity was turned on, as on an install upgraded from 0.4, or by a writer without `Integrity()`) is never journaled: the scrub stamps only rows with commitments. A restore brings such values back silently. Keep your own log of scrub calls (the object or the actor, and the reason) and replay it after a restore.
+
 **Backups, WAL and replicas.** A scrub deletes the salt from the live database only. Base backups, archived WAL, dumps and replicas taken before the scrub still hold the value **and** its salt, until they age out. The erasure is complete only once the oldest backup from before it has expired, so keep backup retention in step with what you promise data subjects. The same holds for logs of failed audit writes, which contain the values and their salts (see [limitations](../limitations.md#tamper-evidence)).
 
 ## Bundles

@@ -166,7 +166,8 @@ class Erasure:
         xid: The scrub's transaction id, which its stamps carry.
         erased_at: ``created_at`` of its ``audit.scrubbed`` record.
         severity: The severity of that record.
-        reasons: The reason codes its records give, sorted.
+        reasons: The reason codes its records give, sorted; for a scrub
+            that re-applied another, the original one's (``reapplies``).
         rows: The rows it erased, by table and ``id``.
     """
 
@@ -426,6 +427,22 @@ async def aerasure_journal(
     )
 
 
+def _reasons(data: object) -> list[str]:
+    """The reason codes of an ``audit.scrubbed`` record's data.
+
+    A re-applied scrub's record gives the original scrub's reasons, from
+    ``reapplies``, so that a journal taken after a reapply keeps them.
+    """
+    payload = data.get("payload") if isinstance(data, Mapping) else None
+    if not isinstance(payload, Mapping):
+        return []
+    reapplies = payload.get("reapplies")
+    if isinstance(reapplies, Mapping) and isinstance(reapplies.get("reasons"), list):
+        return [r for r in reapplies["reasons"] if isinstance(r, str)]
+    reason = payload.get("reason")
+    return [reason] if isinstance(reason, str) else []
+
+
 def _build(
     connection: Connection, tables: AuditTables, block: Table, since: datetime | None
 ) -> ErasureJournal:
@@ -457,11 +474,7 @@ def _build(
                 "rows": [],
             },
         )
-        data = record.data if isinstance(record.data, Mapping) else {}
-        payload = data.get("payload")
-        reason = payload.get("reason") if isinstance(payload, Mapping) else None
-        if isinstance(reason, str):
-            entry["reasons"].add(reason)
+        entry["reasons"].update(_reasons(record.data))
 
     used: set[int] = {1}
     for name, table in ((ACTIVITY, tables.activity), (TRANSACTION, tables.transaction)):

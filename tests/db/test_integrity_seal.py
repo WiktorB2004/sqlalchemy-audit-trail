@@ -817,7 +817,9 @@ def test_the_cut_and_health_read_bounded_index_ranges(env: Env) -> None:
         if "tableoid" not in s  # the leaf rows, read between the cut bounds
         and (tables.transaction.name in s or tables.activity.name in s)
     ]
-    assert len(audit_reads) == 3  # first cut, the transaction after it, health
+    # The rewind check (one per table), the first cut, the transaction after
+    # it, and health.
+    assert len(audit_reads) == 5
     for statement in audit_reads:
         # Every read of an audit table is an ordered LIMIT, which walks its
         # (xid, id) indexes instead of sorting or counting the whole range.

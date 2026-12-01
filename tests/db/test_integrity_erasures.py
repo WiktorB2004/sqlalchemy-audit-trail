@@ -270,6 +270,9 @@ def test_erasures_survive_a_restore(env: Env, models: Models) -> None:
     ]
     assert {p["operation"] for p in reapplied} == {"scrub", "scrub_actor"}
     assert all(p["reapplies"]["reasons"] == ["legal_request"] for p in reapplied)
+    # A journal taken now, for the next restore, keeps the original reasons.
+    reasons = {r for e in journal_of(env).erasures for r in e.reasons}
+    assert reasons == {"legal_request"}
 
     again = reapply(env, journal_text, note)
     assert (again.activity_rows, again.transaction_rows) == (0, 0)
