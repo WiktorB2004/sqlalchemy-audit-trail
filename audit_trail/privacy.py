@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from collections.abc import Callable, Collection, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -115,6 +116,16 @@ _ACTOR_GROUPS = ("actor",)
 
 _ACTOR_KEYS = "ARRAY[" + ", ".join(f"'{key}'" for key in ACTOR_FIELDS) + "]"
 
+REASON_PATTERN = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
+"""What a scrub's ``reason`` code must match in full: a short code such as
+``retention`` or ``legal_request``, never free text."""
+
+RESERVED_REASON_PREFIX = "audit."
+"""Reason codes starting with this are the package's own."""
+
+REAPPLY_REASON = "audit.restore_reapply"
+"""The reason of the ``audit.scrubbed`` entries ``reapply_erasures`` writes."""
+
 
 class ScrubNotAllowedError(RuntimeError):
     """``scrub`` or ``scrub_actor`` was called without ``allow_scrub=True``."""
@@ -174,6 +185,34 @@ def check_since(since: datetime | None) -> None:
     """
     if since is not None and since.utcoffset() is None:
         raise ValueError("since must be timezone-aware")
+
+
+def check_reason(reason: str | None) -> None:
+    """Refuse a scrub reason that is not a short code.
+
+    The reason is stored in the ``audit.scrubbed`` entry, which is never
+    erased itself, so it must not be able to hold personal data: only a
+    code matching ``REASON_PATTERN``, such as ``retention`` or
+    ``legal_request``. Codes starting with ``audit.`` are the package's.
+
+    Args:
+        reason: The code, or ``None`` for none.
+
+    Raises:
+        ValueError: ``reason`` is not such a code.
+    """
+    if reason is None:
+        return
+    if not isinstance(reason, str) or REASON_PATTERN.fullmatch(reason) is None:
+        raise ValueError(
+            "reason is a short code: a lowercase letter, then up to 63 "
+            "lowercase letters, digits, '_', '.' or '-' (such as "
+            "'legal_request'), never free text"
+        )
+    if reason.startswith(RESERVED_REASON_PREFIX):
+        raise ValueError(
+            f"reason codes starting with {RESERVED_REASON_PREFIX!r} are the package's"
+        )
 
 
 def check_scope_ids(scope_ids: Collection[str] | None) -> None:
@@ -266,6 +305,7 @@ def scrub(
     since: datetime | None,
     scope_ids: Collection[str] | None,
     record: ScrubbedRecord,
+    reason: str | None = None,
 ) -> ScrubResult:
     """Erase the values an object's entries hold, and record it.
 
@@ -295,13 +335,16 @@ def scrub(
         scope_ids: Only entries with one of these ``scope_id`` values;
             ``None`` for no restriction.
         record: Builds the ``audit.scrubbed`` entry.
+        reason: A short code (``check_reason``) stored in the entry.
 
     Returns:
         The number of rows erased.
 
     Raises:
-        ValueError: The connection is in ``AUTOCOMMIT`` mode.
+        ValueError: The connection is in ``AUTOCOMMIT`` mode, or ``reason``
+            is not a code.
     """
+    check_reason(reason)
     _check_transaction(connection)
     statement = scrub_statement(
         tables,
@@ -328,6 +371,7 @@ def scrub(
             "scope_ids": _recorded(scope_ids),
             "activity_rows": erased,
             **_stamped_counts(tables, activity_rows=stamped),
+            **_reason(reason),
         },
     )
     return ScrubResult(activity_rows=erased, transaction_rows=0)
@@ -340,6 +384,7 @@ def scrub_actor(
     *,
     scope_ids: Collection[str] | None,
     record: ScrubbedRecord,
+    reason: str | None = None,
 ) -> ScrubResult:
     """Clear an actor's personal context, and record it.
 
@@ -372,13 +417,16 @@ def scrub_actor(
         scope_ids: The scopes the scrub is restricted to; ``None`` for no
             restriction.
         record: Builds the ``audit.scrubbed`` entry.
+        reason: A short code (``check_reason``) stored in the entry.
 
     Returns:
         The numbers of rows changed.
 
     Raises:
-        ValueError: The connection is in ``AUTOCOMMIT`` mode.
+        ValueError: The connection is in ``AUTOCOMMIT`` mode, or ``reason``
+            is not a code.
     """
+    check_reason(reason)
     _check_transaction(connection)
     transaction = tables.transaction
     activity = tables.activity
@@ -446,9 +494,157 @@ def scrub_actor(
                 activity_rows=stripped_stamped,
                 transaction_rows=cleared_stamped,
             ),
+            **_reason(reason),
         },
     )
     return ScrubResult(activity_rows=stripped, transaction_rows=cleared)
+
+
+def reapply(
+    connection: Connection,
+    tables: AuditTables,
+    *,
+    scrub_ids: Collection[int],
+    actor_ids: Collection[int],
+    transaction_ids: Collection[int],
+    reapplies: dict[str, JSONValue],
+    record: ScrubbedRecord,
+) -> ScrubResult:
+    """Erase the parts of the rows a scrub erased once more, and record it.
+
+    The row-by-row form of ``scrub`` and ``scrub_actor``, for
+    ``reapply_erasures`` after a restore undid them: the caller has
+    checked the rows and names them by ``id``. A group already stamped is
+    left alone. Writes one ``audit.scrubbed`` entry per operation that
+    changed a row, with ``REAPPLY_REASON`` and ``reapplies``, in the
+    connection's current transaction.
+
+    Args:
+        connection: Connection whose role may update the audit tables.
+        tables: Audit tables built with integrity.
+        scrub_ids: ``audit_activity`` rows whose label, changes and payload
+            to erase, as ``scrub`` does.
+        actor_ids: ``audit_activity`` rows whose context keys to remove, as
+            ``scrub_actor`` does.
+        transaction_ids: ``audit_transaction`` rows whose actor fields to
+            clear, as ``scrub_actor`` does.
+        reapplies: What the entries record about the original scrub.
+        record: Builds the ``audit.scrubbed`` entries.
+
+    Returns:
+        The numbers of rows changed.
+    """
+    activity, transaction = tables.activity, tables.transaction
+    erased = erased_stamped = 0
+    if scrub_ids:
+        erased_data = literal_column(_ERASED_DATA, JSONB)
+        erased, erased_stamped = _count_stamped(
+            connection,
+            activity,
+            update(activity)
+            .where(
+                activity.c.id.in_(sorted(scrub_ids)),
+                _unstamped(activity, SCRUB_GROUPS),
+            )
+            .values(
+                object_label=null(),
+                data=erased_data,
+                **_seal_erased(activity, SCRUB_GROUPS),
+            ),
+        )
+    stripped = cleared = stripped_stamped = cleared_stamped = 0
+    if actor_ids:
+        keys = literal_column(_ACTOR_KEYS, ARRAY(Text))
+        context = activity.c.data["context"]
+        stripped, stripped_stamped = _count_stamped(
+            connection,
+            activity,
+            update(activity)
+            .where(
+                activity.c.id.in_(sorted(actor_ids)),
+                _unstamped(activity, _ACTOR_GROUPS),
+            )
+            .values(
+                data=func.jsonb_set(
+                    activity.c.data,
+                    literal_column("'{context}'"),
+                    context.op("-", return_type=JSONB)(keys),
+                    false(),
+                    type_=JSONB,
+                ),
+                **_seal_erased(activity, _ACTOR_GROUPS),
+            ),
+        )
+    if transaction_ids:
+        cleared, cleared_stamped = _count_stamped(
+            connection,
+            transaction,
+            update(transaction)
+            .where(
+                transaction.c.id.in_(sorted(transaction_ids)),
+                _unstamped(transaction, _ACTOR_GROUPS),
+            )
+            .values(
+                {
+                    **{name: null() for name in ACTOR_FIELDS},
+                    **_seal_erased(transaction, _ACTOR_GROUPS),
+                }
+            ),
+        )
+    common: dict[str, JSONValue] = {
+        "reason": REAPPLY_REASON,
+        "reapplies": reapplies,
+    }
+    if erased:
+        _write_record(
+            connection,
+            tables,
+            record.context,
+            record,
+            object_type=None,
+            object_id=None,
+            payload={
+                "operation": "scrub",
+                "activity_rows": erased,
+                **_stamped_counts(tables, activity_rows=erased_stamped),
+                **common,
+            },
+        )
+    if stripped or cleared:
+        _write_record(
+            connection,
+            tables,
+            record.context,
+            record,
+            object_type=None,
+            object_id=None,
+            payload={
+                "operation": "scrub_actor",
+                "activity_rows": stripped,
+                "transaction_rows": cleared,
+                **_stamped_counts(
+                    tables,
+                    activity_rows=stripped_stamped,
+                    transaction_rows=cleared_stamped,
+                ),
+                **common,
+            },
+        )
+    return ScrubResult(activity_rows=erased + stripped, transaction_rows=cleared)
+
+
+def _unstamped(table: Table, groups: Sequence[str]) -> ColumnElement[bool]:
+    # A row with any of the groups not yet stamped; rows written without
+    # integrity have no stamps and never get here.
+    stamps = table.c[integrity_schema.ERASED]
+    return or_(
+        stamps.is_(None),
+        *(not_(stamps.has_key(group)) for group in groups),
+    )
+
+
+def _reason(reason: str | None) -> dict[str, JSONValue]:
+    return {} if reason is None else {"reason": reason}
 
 
 def _all_entries_match(

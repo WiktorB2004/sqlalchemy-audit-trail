@@ -63,6 +63,7 @@ from audit_trail.integrity._block import (
 )
 from audit_trail.integrity._checkpoint import Checkpoint, check_extensions
 from audit_trail.integrity._history import KeyHistory
+from audit_trail.integrity._journal import ErasureJournal, check_journal
 from audit_trail.integrity._seal import (
     SealRefusedError,
     block_table,
@@ -147,6 +148,7 @@ def export_checkpoint(
     require_replicated: bool = False,
     replication_timeout: timedelta = DEFAULT_REPLICATION_TIMEOUT,
     extensions: Iterable[str] = (),
+    journal: ErasureJournal | None = None,
 ) -> Checkpoint:
     """Append a checkpoint block and return the checkpoint that names it.
 
@@ -182,6 +184,10 @@ def export_checkpoint(
             or format characters or line breaks, and does not start with
             ``sqlalchemy-audit-trail/``. They are not stored in the block:
             keep them with the checkpoint.
+        journal: An erasure journal (``erasure_journal``) to commit to: the
+            statement becomes version 2, with its commitment. Each block it
+            states must be in the chain, with that hash, at or before the
+            checkpoint's. Keep the journal with the checkpoint.
 
     Returns:
         The checkpoint, signed by ``signer`` if given.
@@ -189,8 +195,9 @@ def export_checkpoint(
     Raises:
         ValueError: The tables were built without integrity, the connection
             is in a transaction or in ``AUTOCOMMIT`` mode, the server is in
-            recovery, or an extension line is not valid (checked before
-            anything is written).
+            recovery, an extension line is not valid (checked before
+            anything is written), or the journal does not match the chain
+            (nothing is written).
         SealRefusedError: ``NO_GENESIS``.
         ReplicationError: ``require_replicated``, and the synchronous
             standbys did not confirm the block, or checking them failed;
@@ -213,6 +220,9 @@ def export_checkpoint(
             seq, digest = _append_checkpoint(connection, block, signer)
             statement = head_at(connection, block, seq)
             assert statement is not None  # just written
+            if journal is not None:
+                check_journal(connection, block, journal, statement)
+                statement = replace(statement, journal=journal.commitment)
             committing = True  # only the COMMIT is left
     except OperationalError as exc:
         if not committing:
@@ -235,6 +245,7 @@ async def aexport_checkpoint(
     require_replicated: bool = False,
     replication_timeout: timedelta = DEFAULT_REPLICATION_TIMEOUT,
     extensions: Iterable[str] = (),
+    journal: ErasureJournal | None = None,
 ) -> Checkpoint:
     """Async ``export_checkpoint``, on an ``AsyncConnection``; the same arguments.
 
@@ -255,6 +266,7 @@ async def aexport_checkpoint(
             require_replicated=require_replicated,
             replication_timeout=replication_timeout,
             extensions=extensions,
+            journal=journal,
         )
     )
 
@@ -326,6 +338,7 @@ def prepare_checkpoint(
     verify: Mapping[str, Any] | None = None,
     verified: VerificationReport | None = None,
     extensions: Iterable[str] = (),
+    journal: ErasureJournal | None = None,
 ) -> Checkpoint:
     """The unsigned statement of a checkpoint of a head that verified.
 
@@ -360,6 +373,9 @@ def prepare_checkpoint(
         verified: The report of an earlier ``verify``.
         extensions: The application's lines, as ``export_checkpoint`` takes
             them, signed with the statement.
+        journal: An erasure journal to commit to, as ``export_checkpoint``
+            takes it; each block it states must be in the chain, with that
+            hash, at or before the head.
 
     Returns:
         The checkpoint, unsigned, naming the verified head.
@@ -370,7 +386,8 @@ def prepare_checkpoint(
             block of this chain as it is now.
         ValueError: Both or neither of ``verify`` and ``verified``, an
             unknown ``verify`` argument, an invalid extension line, a
-            connection in a transaction, or as ``verify``.
+            journal that does not match the chain, a connection in a
+            transaction, or as ``verify``.
     """
     lines = check_extensions(extensions)
     if (verify is None) == (verified is None):
@@ -391,12 +408,15 @@ def prepare_checkpoint(
     head = clean_head(report, name, CheckpointRefusedError)
     with _pg.read_only(connection):
         current = head_at(connection, block, head.seq)
-    if current is None or current.text != head.text:
-        raise CheckpointRefusedError(
-            f"the report's head, block {head.seq}, is not a block of this chain "
-            "as it is now",
-            report,
-        )
+        if current is None or current.text != head.text:
+            raise CheckpointRefusedError(
+                f"the report's head, block {head.seq}, is not a block of this "
+                "chain as it is now",
+                report,
+            )
+        if journal is not None:
+            check_journal(connection, block, journal, current)
+            current = replace(current, journal=journal.commitment)
     return replace(current, extensions=lines)
 
 
@@ -407,6 +427,7 @@ async def aprepare_checkpoint(
     verify: Mapping[str, Any] | None = None,
     verified: VerificationReport | None = None,
     extensions: Iterable[str] = (),
+    journal: ErasureJournal | None = None,
 ) -> Checkpoint:
     """Async ``prepare_checkpoint``, on an ``AsyncConnection``; the same arguments.
 
@@ -421,6 +442,7 @@ async def aprepare_checkpoint(
             verify=verify,
             verified=verified,
             extensions=extensions,
+            journal=journal,
         )
     )
 
@@ -505,7 +527,7 @@ def record_checkpoint(
         ):
             raise ValueError(f"the checkpoint is signed outside a window: {found[1]}")
     stored = checkpoint.to_note()
-    statement = replace(checkpoint, signatures=(), extensions=()).text
+    statement = replace(checkpoint, signatures=(), extensions=(), journal=None).text
     block = block_table(tables)
     _pg.check_transactional(connection, "record_checkpoint")
     _check_idle(connection, "record_checkpoint")

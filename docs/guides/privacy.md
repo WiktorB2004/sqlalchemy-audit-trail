@@ -58,7 +58,7 @@ result = maintenance.scrub("Customer", object_id_for(Customer, 17))
 print(result.activity_rows)
 ```
 
-`scrub(object_type, object_id, *, include_targets=True, since=None, scope_ids=None)` replaces every non-null value in `data["changes"]` and `data["payload"]` of the object's entries with `"[erased]"` and sets `object_label` to `NULL`. Field names stay, so the history still shows *that* something changed; `null` stays `null`. With `include_targets`, entries whose target is the object (the changes of its children) are erased too. `since`, a timezone-aware datetime, limits the scrub to newer entries and to fewer partitions. The context snapshots are left alone; that is what `scrub_actor` is for.
+`scrub(object_type, object_id, *, include_targets=True, since=None, scope_ids=None, reason=None)` replaces every non-null value in `data["changes"]` and `data["payload"]` of the object's entries with `"[erased]"` and sets `object_label` to `NULL`. Field names stay, so the history still shows *that* something changed; `null` stays `null`. With `include_targets`, entries whose target is the object (the changes of its children) are erased too. `since`, a timezone-aware datetime, limits the scrub to newer entries and to fewer partitions. The context snapshots are left alone; that is what `scrub_actor` is for.
 
 ### An actor's context
 
@@ -67,7 +67,7 @@ result = maintenance.scrub_actor("17")
 print(result.transaction_rows, result.activity_rows)
 ```
 
-`scrub_actor(actor_id, *, scope_ids=None)` sets `actor_label`, `remote_addr`, `user_agent` and `meta` to `NULL` on the `audit_transaction` rows created with this actor, and removes the same keys from `data["context"]` of the actor's entries. `actor_id` stays. A transaction row belongs to the actor it was created with: a request that wrote its first entry anonymously and set the actor afterwards keeps its address on that anonymous row.
+`scrub_actor(actor_id, *, scope_ids=None, reason=None)` sets `actor_label`, `remote_addr`, `user_agent` and `meta` to `NULL` on the `audit_transaction` rows created with this actor, and removes the same keys from `data["context"]` of the actor's entries. `actor_id` stays. A transaction row belongs to the actor it was created with: a request that wrote its first entry anonymously and set the actor afterwards keeps its address on that anonymous row.
 
 Both return a `ScrubResult(activity_rows, transaction_rows)` with the numbers of rows changed; rows already scrubbed are not counted again. Both run in one transaction on the `AuditTrail`'s engine, together with an `audit.scrubbed` entry recording who scrubbed what and how many rows, without any erased value. The entry's severity is `system_severity`. Without `allow_scrub=True` they raise `ScrubNotAllowedError`. For an `AuditTrail` on an async engine, use `ascrub()` and `ascrub_actor()`.
 
@@ -92,6 +92,17 @@ A `str` is refused with `TypeError`, since it would be read as a set of letters.
 
 The `audit.scrubbed` entry records the restriction under `scope_ids` in its payload: the sorted list, or `null` for none.
 
+### Recording why
+
+Both take a `reason`, a short code stored in the `audit.scrubbed` entry:
+
+```python
+maintenance.scrub("Customer", object_id_for(Customer, 17), reason="legal_request")
+maintenance.scrub_actor("17", reason="retention")
+```
+
+The entry itself is never erased, so the reason must not be able to hold personal data: it is a code, a lowercase letter followed by up to 63 lowercase letters, digits, `_`, `.` or `-`, never free text. Anything else raises `ValueError` before anything is changed. Codes starting with `audit.` are the library's own. Keep the meaning of each code, and any detail of the request, in your own records. Without a reason the payload has no `reason` key.
+
 ## Scrubbing with integrity
 
 With [tamper evidence](integrity.md) on, every erasable part of an entry (the label, the changes, the payload and the actor's context) also has a salted SHA-256 commitment, which is sealed into the hash chain, and a random 16-byte salt kept next to it in `seal_salts`. The query API never returns either column.
@@ -99,5 +110,7 @@ With [tamper evidence](integrity.md) on, every erasable part of an entry (the la
 `scrub()` and `scrub_actor()` erase the value as before, and also **delete the salt** of each part they erase, and record in `seal_erased` the transaction id of the scrub, which its `audit.scrubbed` entry carries too. The commitment stays, so the chain still verifies, and `verify()` checks that every erasure points to a recorded scrub. Without the value and the salt, the commitment can no longer be linked to the value, as far as SHA-256 holds: it hides the value computationally, not perfectly.
 
 The EDPB's guidelines on blockchains ([Guidelines 02/2025](https://www.edpb.europa.eu/our-work-tools/documents/public-consultations/2025/guidelines-022025-processing-personal-data_en), version 2.0, paragraph 52) describe the same measure for data on a blockchain: a salted hash remains personal data while the salt exists, and should no longer be linkable to the data once the salt is deleted, provided the salt was not leaked. The guidelines are written for blockchains and apply here only by analogy.
+
+**Restores undo erasures.** A restore brings the database back as it was: a scrub run after the backup is undone, its values and salts are back, and its `audit.scrubbed` entry and stamps are gone with it, so nothing in the restored database shows that it ever ran. To erase them again, keep an [erasure journal](integrity.md#erasures-across-restores) with your checkpoints, and run `reapply_erasures()` after every restore, before the database is used again.
 
 **Backups, WAL and replicas.** A scrub deletes the salt from the live database only. Base backups, archived WAL, dumps and replicas taken before the scrub still hold the value **and** its salt, until they age out. The erasure is complete only once the oldest backup from before it has expired, so keep backup retention in step with what you promise data subjects. The same holds for logs of failed audit writes, which contain the values and their salts (see [limitations](../limitations.md#tamper-evidence)).

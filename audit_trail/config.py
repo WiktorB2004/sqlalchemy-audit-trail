@@ -631,6 +631,7 @@ class AuditTrail:
         include_targets: bool = True,
         since: datetime | None = None,
         scope_ids: Collection[str] | None = None,
+        reason: str | None = None,
     ) -> ScrubResult:
         """Erase the values the entries of one object hold.
 
@@ -656,6 +657,12 @@ class AuditTrail:
                 empty collection erases nothing, and an entry without a
                 scope never matches a restriction. Recorded in the
                 ``audit.scrubbed`` entry.
+            reason: Why, as a short code stored in the ``audit.scrubbed``
+                entry, such as ``"legal_request"`` or ``"retention"``: a
+                lowercase letter, then up to 63 lowercase letters, digits,
+                ``_``, ``.`` or ``-``. Free text is refused, since the entry
+                is never erased. Codes starting with ``audit.`` are the
+                package's. ``None`` for none.
 
         Returns:
             A ``ScrubResult``: ``activity_rows`` is the number of entries
@@ -666,8 +673,8 @@ class AuditTrail:
             ScrubNotAllowedError: ``allow_scrub`` is ``False``.
             TypeError: ``engine`` is async; use ``ascrub``; or
                 ``scope_ids`` is a ``str``.
-            ValueError: ``since`` is naive, or ``engine`` is in
-                ``AUTOCOMMIT`` mode.
+            ValueError: ``since`` is naive, ``reason`` is not a code, or
+                ``engine`` is in ``AUTOCOMMIT`` mode.
         """
         from audit_trail import privacy
 
@@ -677,6 +684,7 @@ class AuditTrail:
             raise TypeError("the engine is async; use ascrub")
         privacy.check_since(since)
         privacy.check_scope_ids(scope_ids)
+        privacy.check_reason(reason)
         record = self._scrubbed_record()
         if self.auto_create_partitions:
             self.maintenance.ensure_partitions(months_ahead=0)
@@ -690,6 +698,7 @@ class AuditTrail:
                 since=since,
                 scope_ids=scope_ids,
                 record=record,
+                reason=reason,
             )
 
     async def ascrub(
@@ -700,6 +709,7 @@ class AuditTrail:
         include_targets: bool = True,
         since: datetime | None = None,
         scope_ids: Collection[str] | None = None,
+        reason: str | None = None,
     ) -> ScrubResult:
         """Async ``scrub``, for an ``AuditTrail`` built with an ``AsyncEngine``.
 
@@ -710,6 +720,7 @@ class AuditTrail:
             since: Only entries created at or after this aware datetime.
             scope_ids: Only entries with one of these ``scope_id`` values;
                 see ``scrub``.
+            reason: A short code stored in the entry; see ``scrub``.
 
         Returns:
             A ``ScrubResult``; see ``scrub``.
@@ -728,6 +739,7 @@ class AuditTrail:
             raise TypeError("the engine is sync; use scrub")
         privacy.check_since(since)
         privacy.check_scope_ids(scope_ids)
+        privacy.check_reason(reason)
         record = self._scrubbed_record()
         if self.auto_create_partitions:
             await self.maintenance.aensure_partitions(months_ahead=0)
@@ -742,11 +754,16 @@ class AuditTrail:
                     since=since,
                     scope_ids=scope_ids,
                     record=record,
+                    reason=reason,
                 )
             )
 
     def scrub_actor(
-        self, actor_id: str, *, scope_ids: Collection[str] | None = None
+        self,
+        actor_id: str,
+        *,
+        scope_ids: Collection[str] | None = None,
+        reason: str | None = None,
     ) -> ScrubResult:
         """Clear the personal context stored for one actor.
 
@@ -773,6 +790,7 @@ class AuditTrail:
                 tenants of an admin. ``None`` for no restriction; an empty
                 collection changes nothing. Recorded in the
                 ``audit.scrubbed`` entry.
+            reason: A short code stored in the entry; see ``scrub``.
 
         Returns:
             A ``ScrubResult`` with the numbers of activity and transaction
@@ -782,7 +800,8 @@ class AuditTrail:
             ScrubNotAllowedError: ``allow_scrub`` is ``False``.
             TypeError: ``engine`` is async; use ``ascrub_actor``; or
                 ``scope_ids`` is a ``str``.
-            ValueError: ``engine`` is in ``AUTOCOMMIT`` mode.
+            ValueError: ``reason`` is not a code, or ``engine`` is in
+                ``AUTOCOMMIT`` mode.
         """
         from audit_trail import privacy
 
@@ -791,16 +810,26 @@ class AuditTrail:
         if not isinstance(engine, Engine):
             raise TypeError("the engine is async; use ascrub_actor")
         privacy.check_scope_ids(scope_ids)
+        privacy.check_reason(reason)
         record = self._scrubbed_record()
         if self.auto_create_partitions:
             self.maintenance.ensure_partitions(months_ahead=0)
         with engine.begin() as conn:
             return privacy.scrub_actor(
-                conn, self.tables, actor_id, scope_ids=scope_ids, record=record
+                conn,
+                self.tables,
+                actor_id,
+                scope_ids=scope_ids,
+                record=record,
+                reason=reason,
             )
 
     async def ascrub_actor(
-        self, actor_id: str, *, scope_ids: Collection[str] | None = None
+        self,
+        actor_id: str,
+        *,
+        scope_ids: Collection[str] | None = None,
+        reason: str | None = None,
     ) -> ScrubResult:
         """Async ``scrub_actor``, for an ``AuditTrail`` built with an ``AsyncEngine``.
 
@@ -808,6 +837,7 @@ class AuditTrail:
             actor_id: The actor's ``actor_id``.
             scope_ids: The scopes the scrub is restricted to; see
                 ``scrub_actor``.
+            reason: A short code stored in the entry; see ``scrub``.
 
         Returns:
             A ``ScrubResult`` with the numbers of activity and transaction
@@ -817,7 +847,8 @@ class AuditTrail:
             ScrubNotAllowedError: ``allow_scrub`` is ``False``.
             TypeError: ``engine`` is sync; use ``scrub_actor``; or
                 ``scope_ids`` is a ``str``.
-            ValueError: ``engine`` is in ``AUTOCOMMIT`` mode.
+            ValueError: ``reason`` is not a code, or ``engine`` is in
+                ``AUTOCOMMIT`` mode.
         """
         from audit_trail import privacy
 
@@ -826,6 +857,7 @@ class AuditTrail:
         if isinstance(engine, Engine):
             raise TypeError("the engine is sync; use scrub_actor")
         privacy.check_scope_ids(scope_ids)
+        privacy.check_reason(reason)
         record = self._scrubbed_record()
         if self.auto_create_partitions:
             await self.maintenance.aensure_partitions(months_ahead=0)
@@ -837,6 +869,7 @@ class AuditTrail:
                     actor_id,
                     scope_ids=scope_ids,
                     record=record,
+                    reason=reason,
                 )
             )
 

@@ -1,0 +1,849 @@
+"""The erasure journal: the scrubs since a point, to re-apply after a restore.
+
+A restore brings the database back as it was before a scrub: the erased
+values and their salts are back, and the ``audit.scrubbed`` record and the
+stamps went with them. ``erasure_journal`` lists the scrubs since a point,
+built from their records and the rows they stamped; a checkpoint commits to
+it (``Checkpoint.journal``, a version 2 statement), and after a restore
+``reapply_erasures`` erases those rows again.
+
+Each entry is one scrub, by its transaction id, and names every row it
+erased: its table, ``id`` and ``xid``, the groups erased, the leaf hash of
+its sealed fields (which a scrub never changes) and the seal block that
+held it, if any. The journal also states the hash of each block it names.
+It holds no erased value and no salt.
+
+Its canonical form is the ``canonical`` JSON of::
+
+    {"v": 1, "chain": "<uuid>", "since": "<RFC 3339>" | null,
+     "blocks": [[seq, "<base64 block hash>"], ...],
+     "erasures": [{"xid": 812, "erased_at": "<RFC 3339>", "severity": 40,
+                   "reasons": ["legal_request"],
+                   "rows": [{"table": "activity", "id": 17, "xid": 640,
+                             "groups": ["changes", "label", "payload"],
+                             "seq": 9, "leaf": "<base64>"}, ...]}, ...]}
+
+with ``blocks`` sorted by ``seq``, ``erasures`` by ``xid``, ``rows`` by
+table and ``id``, and the groups and reasons sorted. Its commitment is
+``SHA-256("sqlalchemy-audit-trail/erasure-journal/v1" || 0x00 || form)``.
+
+``reapply_erasures`` trusts a journal only through a checkpoint: signed by a
+key the verifier knows (and inside its window, given a key history), whose
+journal commitment is this journal's. The blocks the checkpoint and the
+journal state, by ``seq`` and hash, that the current chain still holds with
+those hashes prove the chain shared up to the newest of them: a block's
+hash covers every block before it. Only rows sealed in that shared prefix,
+whose leaf hash still matches, are erased again; the rest are reported and
+left alone.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import Connection, Table, select, text
+
+from audit_trail import _pg
+from audit_trail.context import AuditContext
+from audit_trail.integrity import _schema
+from audit_trail.integrity._block import TRANSACTION_STREAM, activity_stream
+from audit_trail.integrity._canonical import canonical
+from audit_trail.integrity._checkpoint import Checkpoint
+from audit_trail.integrity._codec import (
+    b64,
+    context,
+    decode_strict,
+    is_int,
+    parse_rfc3339,
+    rfc3339,
+)
+from audit_trail.integrity._commit import (
+    ACTIVITY_GROUPS,
+    SCRUB_GROUPS,
+    TRANSACTION_GROUPS,
+)
+from audit_trail.integrity._history import KeyHistory
+from audit_trail.integrity._note import NoteError
+from audit_trail.integrity._seal import block_table, sealed_horizon
+from audit_trail.integrity._sign import SignatureVerifier
+from audit_trail.integrity._verify import (
+    ACTIVITY,
+    SCRUBBED_VERB,
+    TRANSACTION,
+    StoredBlock,
+    Verifier,
+    _leaf,
+    _stamp,
+)
+from audit_trail.tables import AuditTables
+
+if TYPE_CHECKING:
+    # Sync-only hosts lack greenlet; only the async variants need asyncio.
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+JOURNAL_VERSION = 1
+"""Value of ``v`` in a journal."""
+
+JOURNAL_CONTEXT = context("erasure-journal")
+"""Domain separation string of a journal commitment."""
+
+_ACTOR = ("actor",)
+
+
+class JournalRefusedError(ValueError):
+    """``reapply_erasures`` does not trust the journal; nothing was changed."""
+
+
+@dataclass(frozen=True)
+class ErasedRow:
+    """One row a scrub erased.
+
+    Attributes:
+        table: ``activity`` or ``transaction``.
+        id: The row's ``id``.
+        xid: The row's ``xid``.
+        groups: The groups the scrub erased, sorted.
+        seq: The seal block that held the row when the journal was built;
+            ``None`` when it was not sealed yet.
+        leaf: The leaf hash of the row's sealed fields.
+    """
+
+    table: str
+    id: int
+    xid: int
+    groups: tuple[str, ...]
+    seq: int | None
+    leaf: bytes
+
+    def __post_init__(self) -> None:
+        groups = tuple(sorted(set(self.groups)))
+        object.__setattr__(self, "groups", groups)
+        if self.table == TRANSACTION:
+            valid = groups == TRANSACTION_GROUPS
+        elif self.table == ACTIVITY:
+            scrubbed = set(groups) & set(SCRUB_GROUPS)
+            valid = (
+                bool(groups)
+                and set(groups) <= set(ACTIVITY_GROUPS)
+                and scrubbed in (set(), set(SCRUB_GROUPS))
+            )
+        else:
+            valid = False
+        if not valid:
+            raise ValueError(f"row {self.id}: not a table and groups a scrub erases")
+        if not (is_int(self.id) and is_int(self.xid)) or self.id < 1 or self.xid < 0:
+            raise ValueError("a row's id and xid are non-negative integers")
+        if self.seq is not None and (not is_int(self.seq) or self.seq < 1):
+            raise ValueError("a row's seq is a block number")
+        if not isinstance(self.leaf, bytes) or len(self.leaf) != 32:
+            raise ValueError("a row's leaf is a 32-byte hash")
+
+    def _form(self) -> dict[str, object]:
+        return {
+            "table": self.table,
+            "id": self.id,
+            "xid": self.xid,
+            "groups": list(self.groups),
+            "seq": self.seq,
+            "leaf": b64(self.leaf),
+        }
+
+
+@dataclass(frozen=True)
+class Erasure:
+    """One scrub: the rows its transaction erased.
+
+    Attributes:
+        xid: The scrub's transaction id, which its stamps carry.
+        erased_at: ``created_at`` of its ``audit.scrubbed`` record.
+        severity: The severity of that record.
+        reasons: The reason codes its records give, sorted.
+        rows: The rows it erased, by table and ``id``.
+    """
+
+    xid: int
+    erased_at: datetime
+    severity: int
+    reasons: tuple[str, ...] = ()
+    rows: tuple[ErasedRow, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "reasons", tuple(sorted(set(self.reasons))))
+        object.__setattr__(
+            self, "rows", tuple(sorted(self.rows, key=lambda r: (r.table, r.id)))
+        )
+        if not is_int(self.xid) or not is_int(self.severity):
+            raise ValueError("an erasure's xid and severity are integers")
+        if any(not isinstance(reason, str) for reason in self.reasons):
+            raise ValueError("an erasure's reasons are codes")
+        keys = [(r.table, r.id) for r in self.rows]
+        if len(set(keys)) != len(keys):
+            raise ValueError(f"erasure {self.xid} names a row twice")
+
+    def _form(self) -> dict[str, object]:
+        return {
+            "xid": self.xid,
+            "erased_at": rfc3339(self.erased_at),
+            "severity": self.severity,
+            "reasons": list(self.reasons),
+            "rows": [row._form() for row in self.rows],
+        }
+
+
+@dataclass(frozen=True)
+class ErasureJournal:
+    """The scrubs since a point, as ``erasure_journal`` builds them.
+
+    Attributes:
+        chain: The chain id.
+        since: Only scrubs recorded at or after this; ``None`` for all.
+        blocks: ``(seq, block_hash)`` of every block a row names, sorted:
+            what the chain held when the journal was built.
+        erasures: The scrubs, by ``xid``.
+
+    Raises:
+        ValueError: A row names a block ``blocks`` does not state, or a
+            field is invalid.
+    """
+
+    chain: str
+    since: datetime | None
+    blocks: tuple[tuple[int, bytes], ...] = ()
+    erasures: tuple[Erasure, ...] = field(default=())
+
+    def __post_init__(self) -> None:
+        blocks = tuple(sorted(self.blocks))
+        object.__setattr__(self, "blocks", blocks)
+        object.__setattr__(
+            self, "erasures", tuple(sorted(self.erasures, key=lambda e: e.xid))
+        )
+        if not isinstance(self.chain, str):
+            raise ValueError("chain is the chain id")
+        if self.since is not None and self.since.utcoffset() is None:
+            raise ValueError("since must be timezone-aware")
+        stated = {seq for seq, _ in blocks}
+        if len(stated) != len(blocks) or any(
+            not is_int(seq) or not isinstance(h, bytes) or len(h) != 32
+            for seq, h in blocks
+        ):
+            raise ValueError("blocks are distinct (seq, 32-byte hash) pairs")
+        xids = [e.xid for e in self.erasures]
+        if len(set(xids)) != len(xids):
+            raise ValueError("an xid has one erasure")
+        named = {r.seq for e in self.erasures for r in e.rows if r.seq is not None}
+        if named != stated:
+            raise ValueError("blocks are exactly the blocks the rows name")
+
+    @property
+    def rows(self) -> int:
+        """The number of rows the journal names."""
+        return sum(len(erasure.rows) for erasure in self.erasures)
+
+    def to_json(self) -> str:
+        """The canonical form, the text to keep with the checkpoint."""
+        return self._canonical().decode()
+
+    @property
+    def commitment(self) -> bytes:
+        """The SHA-256 commitment a version 2 checkpoint states."""
+        return hashlib.sha256(JOURNAL_CONTEXT + b"\x00" + self._canonical()).digest()
+
+    def _canonical(self) -> bytes:
+        return canonical(
+            {
+                "v": JOURNAL_VERSION,
+                "chain": self.chain,
+                "since": None if self.since is None else rfc3339(self.since),
+                "blocks": [[seq, b64(digest)] for seq, digest in self.blocks],
+                "erasures": [erasure._form() for erasure in self.erasures],
+            }
+        )
+
+    @classmethod
+    def from_json(cls, text: str) -> ErasureJournal:
+        """Read a journal back from ``to_json``.
+
+        Raises:
+            ValueError: The text is not a journal in its canonical form.
+        """
+        try:
+            value: Any = json.loads(text)
+            journal = _journal(value)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise ValueError(f"not an erasure journal: {exc}") from None
+        if journal.to_json() != text:
+            raise ValueError("not an erasure journal: the text is not canonical")
+        return journal
+
+
+def _fields(value: object, names: Iterable[str]) -> Mapping[str, Any]:
+    if not isinstance(value, dict) or sorted(value) != sorted(names):
+        raise ValueError("unexpected fields")
+    return value
+
+
+def _time(value: object) -> datetime:
+    parsed = parse_rfc3339(value)
+    if parsed is None:
+        raise ValueError("a time is RFC 3339 UTC text")
+    return parsed
+
+
+def _hash(value: object) -> bytes:
+    digest = decode_strict(value, 32)
+    if digest is None:
+        raise ValueError("a hash is base64 of 32 bytes")
+    return digest
+
+
+def _journal(value: object) -> ErasureJournal:
+    fields = _fields(value, ("v", "chain", "since", "blocks", "erasures"))
+    if fields["v"] != JOURNAL_VERSION or not is_int(fields["v"]):
+        raise ValueError("unknown journal version")
+    since = None if fields["since"] is None else _time(fields["since"])
+    blocks = []
+    for item in fields["blocks"]:
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError("a block is [seq, hash]")
+        blocks.append((item[0], _hash(item[1])))
+    erasures = []
+    for item in fields["erasures"]:
+        entry = _fields(item, ("xid", "erased_at", "severity", "reasons", "rows"))
+        rows = []
+        for row in entry["rows"]:
+            r = _fields(row, ("table", "id", "xid", "groups", "seq", "leaf"))
+            rows.append(
+                ErasedRow(
+                    r["table"],
+                    r["id"],
+                    r["xid"],
+                    tuple(r["groups"]),
+                    r["seq"],
+                    _hash(r["leaf"]),
+                )
+            )
+        erasures.append(
+            Erasure(
+                entry["xid"],
+                _time(entry["erased_at"]),
+                entry["severity"],
+                tuple(entry["reasons"]),
+                tuple(rows),
+            )
+        )
+    return ErasureJournal(fields["chain"], since, tuple(blocks), tuple(erasures))
+
+
+# -- building --------------------------------------------------------------
+
+
+def erasure_journal(
+    connection: Connection,
+    tables: AuditTables,
+    *,
+    since: datetime | None = None,
+) -> ErasureJournal:
+    """The journal of the scrubs recorded since a point.
+
+    Reads, in one ``REPEATABLE READ``, ``READ ONLY`` transaction, the
+    ``audit.scrubbed`` records created at or after ``since``, every row
+    stamped by one of their transactions, and the chain, to name the seal
+    block of each row and that block's hash. A scrub without integrity
+    stamps (from before ``write_genesis``, or one that erased nothing) is
+    left out. It reads every row a scrub ever stamped, so on a large log
+    run it next to the checkpoints, not on every request.
+
+    Keep the journal (``to_json``) with the checkpoint that commits to it:
+    ``export_checkpoint(journal=...)`` or ``prepare_checkpoint(journal=...)``.
+    Choose ``since`` before the oldest backup that may be restored, such as
+    the ``sealed_at`` of the checkpoint taken with that backup.
+
+    Args:
+        connection: A connection that can read the audit tables and the
+            block table, not in a transaction.
+        tables: Audit tables built with integrity.
+        since: An aware datetime; ``None`` for every scrub.
+
+    Returns:
+        The journal.
+
+    Raises:
+        ValueError: ``since`` is naive, the connection is in a transaction,
+            the tables were built without integrity, or the chain has no
+            genesis block.
+    """
+    if since is not None and since.utcoffset() is None:
+        raise ValueError("since must be timezone-aware")
+    block = block_table(tables)
+    _check_idle(connection, "erasure_journal")
+    transaction = connection.begin()
+    try:
+        connection.execute(
+            text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        )
+        return _build(connection, tables, block, since)
+    finally:
+        # Nothing was written; ending it either way releases the snapshot.
+        transaction.rollback()
+
+
+async def aerasure_journal(
+    connection: AsyncConnection,
+    tables: AuditTables,
+    *,
+    since: datetime | None = None,
+) -> ErasureJournal:
+    """Async ``erasure_journal``, on an ``AsyncConnection``; the same arguments.
+
+    Raises:
+        ValueError: As ``erasure_journal``.
+    """
+    return await connection.run_sync(
+        lambda sync_conn: erasure_journal(sync_conn, tables, since=since)
+    )
+
+
+def _build(
+    connection: Connection, tables: AuditTables, block: Table, since: datetime | None
+) -> ErasureJournal:
+    head = sealed_horizon(connection, block)
+    if head is None:
+        raise ValueError(
+            f"{block.fullname} has no genesis block; run "
+            "migrations.write_genesis() first"
+        )
+    chain = head[0]
+    stored = _read_blocks(connection, block)
+    verifier = Verifier(stored)
+    hashes = {b.seq: b.block_hash for b in stored}
+
+    activity = tables.activity
+    xid = activity.c[_schema.XID]
+    records = select(activity.c.created_at, activity.c.severity, activity.c.data, xid)
+    records = records.where(activity.c.verb == SCRUBBED_VERB, xid.is_not(None))
+    if since is not None:
+        records = records.where(activity.c.created_at >= since)
+    scrubs: dict[int, dict[str, Any]] = {}
+    for record in connection.execute(records.order_by(xid, activity.c.id)):
+        entry = scrubs.setdefault(
+            int(record.xid),
+            {
+                "erased_at": record.created_at,
+                "severity": int(record.severity),
+                "reasons": set(),
+                "rows": [],
+            },
+        )
+        data = record.data if isinstance(record.data, Mapping) else {}
+        payload = data.get("payload")
+        reason = payload.get("reason") if isinstance(payload, Mapping) else None
+        if isinstance(reason, str):
+            entry["reasons"].add(reason)
+
+    used: set[int] = set()
+    for name, table in ((ACTIVITY, tables.activity), (TRANSACTION, tables.transaction)):
+        statement = select(table).where(
+            table.c[_schema.ERASED].is_not(None), table.c[_schema.XID].is_not(None)
+        )
+        result = connection.execute(
+            statement, execution_options={"yield_per": _schema.DEFAULT_CHUNK_ROWS}
+        )
+        for row in result.mappings():
+            stamps = row[_schema.ERASED]
+            if not isinstance(stamps, Mapping):
+                continue
+            by_scrub: dict[int, list[str]] = {}
+            for group, value in stamps.items():
+                stamp = _stamp(value)
+                if stamp is not None and stamp in scrubs:
+                    by_scrub.setdefault(stamp, []).append(str(group))
+            if not by_scrub:
+                continue
+            row_xid, row_id = int(row[_schema.XID]), int(row["id"])
+            stream = (
+                TRANSACTION_STREAM
+                if name == TRANSACTION
+                else activity_stream(row["severity"])
+            )
+            incarnation = verifier.incarnation_of(stream, row_id, row_xid)
+            sealed = None if incarnation is None else incarnation.seal_of(row_xid)
+            seq = None if sealed is None else sealed.seq
+            if seq is not None:
+                used.add(seq)
+            leaf = _leaf(name, dict(row))
+            for stamp, groups in by_scrub.items():
+                scrubs[stamp]["rows"].append(
+                    ErasedRow(name, row_id, row_xid, tuple(groups), seq, leaf)
+                )
+    erasures = tuple(
+        Erasure(
+            scrub_xid,
+            entry["erased_at"],
+            entry["severity"],
+            tuple(entry["reasons"]),
+            tuple(entry["rows"]),
+        )
+        for scrub_xid, entry in scrubs.items()
+        if entry["rows"]
+    )
+    return ErasureJournal(
+        chain, since, tuple((seq, hashes[seq]) for seq in sorted(used)), erasures
+    )
+
+
+def _read_blocks(connection: Connection, block: Table) -> list[StoredBlock]:
+    return [
+        StoredBlock(
+            int(row.seq),
+            str(row.kind),
+            bytes(row.body),
+            bytes(row.prev_hash),
+            bytes(row.block_hash),
+            row.sealed_at,
+        )
+        for row in connection.execute(
+            select(
+                block.c.seq,
+                block.c.kind,
+                block.c.body,
+                block.c.prev_hash,
+                block.c.block_hash,
+                block.c.sealed_at,
+            ).order_by(block.c.seq)
+        )
+    ]
+
+
+def check_journal(
+    connection: Connection, block: Table, journal: ErasureJournal, head: Checkpoint
+) -> None:
+    """Refuse to commit a checkpoint naming ``head`` to a journal that the
+    chain does not bear out: of another chain, or stating a block after the
+    head or with a hash the chain does not hold there.
+
+    Raises:
+        ValueError: The journal does not match the chain.
+    """
+    if not isinstance(journal, ErasureJournal):
+        raise ValueError("journal is an ErasureJournal")
+    if journal.chain != head.chain:
+        raise ValueError("the journal is of another chain")
+    if not journal.blocks:
+        return
+    if journal.blocks[-1][0] > head.seq:
+        raise ValueError(
+            f"the journal names block {journal.blocks[-1][0]}, after the "
+            f"checkpoint's head {head.seq}"
+        )
+    stored = _stored_hashes(connection, block, [seq for seq, _ in journal.blocks])
+    for seq, digest in journal.blocks:
+        held = stored.get(seq)
+        if held is None or not hmac.compare_digest(held, digest):
+            raise ValueError(f"the journal states block {seq} as the chain does not")
+
+
+def _stored_hashes(
+    connection: Connection, block: Table, seqs: list[int]
+) -> dict[int, bytes]:
+    found: dict[int, bytes] = {}
+    for start in range(0, len(seqs), 1000):
+        chunk = seqs[start : start + 1000]
+        for row in connection.execute(
+            select(block.c.seq, block.c.block_hash).where(block.c.seq.in_(chunk))
+        ):
+            found[int(row.seq)] = bytes(row.block_hash)
+    return found
+
+
+# -- re-applying -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReappliedErasures:
+    """What ``reapply_erasures`` did.
+
+    Attributes:
+        shared_to: The newest block the checkpoint proves this chain shares
+            with the one it was taken of.
+        activity_rows: ``audit_activity`` rows changed; a row erased by both
+            a scrub and a ``scrub_actor`` counts once for each.
+        transaction_rows: ``audit_transaction`` rows changed.
+        already_erased: Rows whose groups were stamped already, left alone.
+        outside: Rows not sealed within the shared prefix, left alone:
+            nothing proves the row here is the one the scrub erased. Erase
+            them with ``scrub`` or ``scrub_actor`` if they are.
+        missing: Rows the database no longer has, such as rows of a dropped
+            partition.
+        mismatched: Rows within the shared prefix whose sealed fields no
+            longer match the journal, left alone; ``verify`` reports them.
+    """
+
+    shared_to: int
+    activity_rows: int = 0
+    transaction_rows: int = 0
+    already_erased: int = 0
+    outside: tuple[ErasedRow, ...] = ()
+    missing: tuple[ErasedRow, ...] = ()
+    mismatched: tuple[ErasedRow, ...] = ()
+
+
+def reapply_erasures(
+    connection: Connection,
+    tables: AuditTables,
+    journal: ErasureJournal | str,
+    *,
+    checkpoint: Checkpoint | str,
+    verifier: SignatureVerifier,
+    key_history: KeyHistory | None = None,
+    context: AuditContext | None = None,
+) -> ReappliedErasures:
+    """Erase again, after a restore, the rows a trusted journal names.
+
+    Run it after the restore (and after ``declare_fork``, when the restore
+    calls for one), before the database is used again: until then the
+    restored rows hold the erased values and their salts.
+
+    The journal is trusted only through ``checkpoint``: it must be signed,
+    every signature of a key ``verifier`` knows must verify and at least one
+    must (with ``key_history``, each such key inside its window at the
+    checkpoint's ``seq``), and its journal commitment must be this
+    journal's. Otherwise ``JournalRefusedError``, and nothing changes.
+
+    The blocks the checkpoint and the journal state that this chain still
+    holds, with the same hash, prove it shared up to the newest of them
+    (``shared_to``); a stated block at or below that with another hash is
+    refused. A row is erased again only when the journal names a seal block
+    for it within that prefix and its sealed fields still give the leaf
+    hash the journal holds. Groups already stamped are left alone, so a
+    second run changes nothing.
+
+    In one ``READ COMMITTED`` transaction of its own, each scrub's rows are
+    erased as ``scrub`` and ``scrub_actor`` erase them (salts deleted,
+    stamped with this transaction's id), and recorded by ``audit.scrubbed``
+    entries with the reason ``audit.restore_reapply``, the severity of the
+    original record, and ``reapplies``: its ``xid`` and reasons.
+
+    Args:
+        connection: A connection whose role may update the audit tables
+            (as for ``scrub``), not in a transaction and not in
+            ``AUTOCOMMIT`` mode.
+        tables: Audit tables built with integrity.
+        journal: The journal, or its ``to_json`` text.
+        checkpoint: The checkpoint that commits to it, or its note text,
+            kept off the database.
+        verifier: Checks the checkpoint's signatures.
+        key_history: When each key was valid, by block ``seq``.
+        context: Who re-applies, for the entries; else the active
+            ``context()``, else anonymous.
+
+    Returns:
+        What was erased, and the rows left alone.
+
+    Raises:
+        JournalRefusedError: The checkpoint is unsigned, its signatures do
+            not verify or are outside their windows, it commits to no
+            journal or another one, it is of another chain, or the chain
+            does not hold the blocks it and the journal state.
+        ValueError: The journal or the checkpoint is malformed, the
+            connection is in a transaction or in ``AUTOCOMMIT`` mode, or
+            the tables were built without integrity.
+    """
+    from audit_trail import privacy
+
+    if isinstance(journal, str):
+        journal = ErasureJournal.from_json(journal)
+    if isinstance(checkpoint, str):
+        checkpoint = Checkpoint.from_note(checkpoint)
+    _trust(journal, checkpoint, verifier, key_history)
+    block = block_table(tables)
+    _pg.check_transactional(connection, "reapply_erasures")
+    _check_idle(connection, "reapply_erasures")
+    record_context = privacy.scrub_context(None) if context is None else context
+    with connection.begin():
+        connection.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+        head = sealed_horizon(connection, block)
+        if head is None or head[0] != checkpoint.chain:
+            raise JournalRefusedError("the checkpoint is of another chain")
+        shared_to = _shared_prefix(connection, block, journal, checkpoint)
+        outside: list[ErasedRow] = []
+        missing: list[ErasedRow] = []
+        mismatched: list[ErasedRow] = []
+        already = activity_rows = transaction_rows = 0
+        for erasure in journal.erasures:
+            inside = []
+            for row in erasure.rows:
+                if row.seq is None or row.seq > shared_to:
+                    outside.append(row)
+                else:
+                    inside.append(row)
+            current = _current_rows(connection, tables, inside)
+            scrub_ids: set[int] = set()
+            actor_ids: set[int] = set()
+            transaction_ids: set[int] = set()
+            for row in inside:
+                found = current.get((row.table, row.id))
+                if found is None:
+                    missing.append(row)
+                    continue
+                if int(found[_schema.XID]) != row.xid or not hmac.compare_digest(
+                    _leaf(row.table, found), row.leaf
+                ):
+                    mismatched.append(row)
+                    continue
+                stamps = found[_schema.ERASED] or {}
+                if all(group in stamps for group in row.groups):
+                    already += 1
+                    continue
+                if row.table == TRANSACTION:
+                    transaction_ids.add(row.id)
+                    continue
+                if set(SCRUB_GROUPS) <= set(row.groups):
+                    scrub_ids.add(row.id)
+                if "actor" in row.groups:
+                    actor_ids.add(row.id)
+            if not (scrub_ids or actor_ids or transaction_ids):
+                continue
+            result = privacy.reapply(
+                connection,
+                tables,
+                scrub_ids=scrub_ids,
+                actor_ids=actor_ids,
+                transaction_ids=transaction_ids,
+                reapplies={"xid": erasure.xid, "reasons": list(erasure.reasons)},
+                record=privacy.ScrubbedRecord(erasure.severity, record_context, None),
+            )
+            activity_rows += result.activity_rows
+            transaction_rows += result.transaction_rows
+    return ReappliedErasures(
+        shared_to,
+        activity_rows,
+        transaction_rows,
+        already,
+        tuple(outside),
+        tuple(missing),
+        tuple(mismatched),
+    )
+
+
+async def areapply_erasures(
+    connection: AsyncConnection,
+    tables: AuditTables,
+    journal: ErasureJournal | str,
+    *,
+    checkpoint: Checkpoint | str,
+    verifier: SignatureVerifier,
+    key_history: KeyHistory | None = None,
+    context: AuditContext | None = None,
+) -> ReappliedErasures:
+    """Async ``reapply_erasures``, on an ``AsyncConnection``; the same arguments.
+
+    Raises:
+        JournalRefusedError: As ``reapply_erasures``.
+        ValueError: As ``reapply_erasures``.
+    """
+    return await connection.run_sync(
+        lambda sync_conn: reapply_erasures(
+            sync_conn,
+            tables,
+            journal,
+            checkpoint=checkpoint,
+            verifier=verifier,
+            key_history=key_history,
+            context=context,
+        )
+    )
+
+
+def _trust(
+    journal: ErasureJournal,
+    checkpoint: Checkpoint,
+    verifier: SignatureVerifier,
+    key_history: KeyHistory | None,
+) -> None:
+    """Refuse a journal that no trusted checkpoint commits to."""
+    if not checkpoint.signatures:
+        raise JournalRefusedError("the checkpoint is not signed")
+    try:
+        keys = checkpoint.verify(verifier)
+    except NoteError as exc:
+        raise JournalRefusedError(f"the checkpoint's signatures: {exc}") from None
+    if key_history is not None:
+        for key_id in keys:
+            found = key_history.check(key_id, checkpoint.seq)
+            if found is not None:
+                raise JournalRefusedError(
+                    f"the checkpoint is signed outside a window: {found[1]}"
+                )
+    if checkpoint.journal is None:
+        raise JournalRefusedError("the checkpoint commits to no erasure journal")
+    if not hmac.compare_digest(checkpoint.journal, journal.commitment):
+        raise JournalRefusedError(
+            "the checkpoint commits to another erasure journal than this one"
+        )
+    if journal.chain != checkpoint.chain:
+        raise JournalRefusedError("the journal is of another chain")
+
+
+def _shared_prefix(
+    connection: Connection,
+    block: Table,
+    journal: ErasureJournal,
+    checkpoint: Checkpoint,
+) -> int:
+    """The newest stated block this chain holds with the stated hash."""
+    stated = dict(journal.blocks)
+    known = stated.get(checkpoint.seq)
+    if known is not None and not hmac.compare_digest(known, checkpoint.block_hash):
+        raise JournalRefusedError(
+            f"the journal and the checkpoint state block {checkpoint.seq} differently"
+        )
+    stated[checkpoint.seq] = checkpoint.block_hash
+    stored = _stored_hashes(connection, block, sorted(stated))
+    held = [
+        seq
+        for seq, digest in stated.items()
+        if seq in stored and hmac.compare_digest(stored[seq], digest)
+    ]
+    if not held:
+        raise JournalRefusedError(
+            "the chain holds none of the blocks the checkpoint and the journal "
+            "state: nothing is proven shared"
+        )
+    shared_to = max(held)
+    for seq in sorted(stated):
+        if seq < shared_to and seq not in held:
+            raise JournalRefusedError(
+                f"block {seq} has another hash than the journal states, below "
+                f"block {shared_to}, which matches: the chain is not consistent"
+            )
+    return shared_to
+
+
+def _current_rows(
+    connection: Connection, tables: AuditTables, rows: list[ErasedRow]
+) -> dict[tuple[str, int], dict[str, Any]]:
+    """The rows as stored now, by ``(table, id)``."""
+    found: dict[tuple[str, int], dict[str, Any]] = {}
+    for name, table in ((ACTIVITY, tables.activity), (TRANSACTION, tables.transaction)):
+        ids = sorted({row.id for row in rows if row.table == name})
+        for start in range(0, len(ids), 1000):
+            chunk = ids[start : start + 1000]
+            for stored in connection.execute(
+                select(table).where(table.c.id.in_(chunk))
+            ).mappings():
+                found[(name, int(stored["id"]))] = dict(stored)
+    return found
+
+
+def _check_idle(connection: Connection, name: str) -> None:
+    if connection.in_transaction():
+        raise ValueError(
+            f"{name} runs its own transaction; pass a connection that is not "
+            "in a transaction"
+        )

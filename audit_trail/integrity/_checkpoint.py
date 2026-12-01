@@ -19,11 +19,19 @@ is the one the chain was in when the checkpoint was taken: a fork explains a
 checkpoint only from an incarnation before its own, never one taken after
 it. A new field of the package means a new statement version, with its own
 first line and its own number of lines; readers accept every version up to
-theirs, so a checkpoint keeps reading after an upgrade. The lines after the
-statement belong to the application (``export_checkpoint``'s
-``extensions``): signed with the rest of the text, never read by
-``verify``. Each is non-empty, at most 1024 bytes of UTF-8, without control
-or invisible format characters or line breaks, and lines starting with
+theirs, so a checkpoint keeps reading after an upgrade. Version 2 adds a
+third line, the commitment of an erasure journal (``_journal``)::
+
+    sqlalchemy-audit-trail/checkpoint/v2
+    {"block_hash":"<base64>","chain":"<uuid>","incarnation":1,...}
+    {"erasure_journal":"<base64>"}
+
+A checkpoint without a journal is still written as version 1, byte for
+byte as before. The lines after the statement belong to the application
+(``export_checkpoint``'s ``extensions``): signed with the rest of the text,
+never read by ``verify``. Each is non-empty, at most 1024 bytes of UTF-8,
+without control or invisible format characters or line breaks, and lines
+starting with
 ``sqlalchemy-audit-trail/`` are reserved for the package.
 
 It travels as a C2SP signed note (``_note``), so existing note tooling can
@@ -65,7 +73,10 @@ from audit_trail.integrity._note import (
 from audit_trail.integrity._sign import SignatureVerifier, Signer
 
 HEADER = context("checkpoint").decode()
-"""First line of a version 1 statement, the current one."""
+"""First line of a version 1 statement: a checkpoint without a journal."""
+
+HEADER_V2 = "sqlalchemy-audit-trail/checkpoint/v2"
+"""First line of a version 2 statement: one that commits to an erasure journal."""
 
 RESERVED_PREFIX = NAMESPACE
 """Extension lines may not start with this: such lines are the package's."""
@@ -92,9 +103,13 @@ class Checkpoint:
         extensions: The application's lines after the statement, signed
             with it, in order; see ``export_checkpoint``'s ``extensions``
             for what a line may hold.
+        journal: The commitment of an erasure journal
+            (``ErasureJournal.commitment``), 32 bytes; ``None`` for a
+            checkpoint without one, written as a version 1 statement.
 
     Raises:
-        ValueError: An extension line is not valid.
+        ValueError: An extension line is not valid, or ``journal`` is not
+            32 bytes.
     """
 
     chain: str
@@ -105,9 +120,14 @@ class Checkpoint:
     incarnation: int = 1
     signatures: tuple[NoteSignature, ...] = ()
     extensions: tuple[str, ...] = ()
+    journal: bytes | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "extensions", check_extensions(self.extensions))
+        if self.journal is not None and (
+            not isinstance(self.journal, bytes) or len(self.journal) != 32
+        ):
+            raise ValueError("journal is the 32-byte commitment of an erasure journal")
 
     @property
     def text(self) -> str:
@@ -123,7 +143,11 @@ class Checkpoint:
                 "incarnation": self.incarnation,
             }
         )
-        lines = [HEADER, statement.decode(), *self.extensions]
+        if self.journal is None:
+            lines = [HEADER, statement.decode(), *self.extensions]
+        else:
+            journal = canonical({"erasure_journal": b64(self.journal)}).decode()
+            lines = [HEADER_V2, statement.decode(), journal, *self.extensions]
         return "".join(line + "\n" for line in lines)
 
     @property
@@ -256,8 +280,24 @@ def _statement_v1(lines: list[str]) -> Checkpoint:
     return Checkpoint(chain, seq, block_hash, xid_to, sealed_at, incarnation)
 
 
+def _statement_v2(lines: list[str]) -> Checkpoint:
+    """The checkpoint of a version 2 statement: version 1's, then the journal."""
+    checkpoint = _statement_v1(lines[:2])
+    try:
+        fields: Any = json.loads(lines[2])
+    except ValueError:
+        raise _malformed("the journal line is not JSON") from None
+    if not isinstance(fields, dict) or sorted(fields) != ["erasure_journal"]:
+        raise _malformed("the journal line has other fields")
+    journal = decode_strict(fields["erasure_journal"], 32)
+    if journal is None:
+        raise _malformed("the journal commitment is invalid")
+    return replace(checkpoint, journal=journal)
+
+
 _VERSIONS: dict[str, tuple[int, Callable[[list[str]], Checkpoint]]] = {
     HEADER: (2, _statement_v1),
+    HEADER_V2: (3, _statement_v2),
 }
 """Statement readers by first line: the number of lines, and the reader.
 
