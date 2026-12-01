@@ -1,13 +1,15 @@
-"""The ``xid8`` column type, which SQLAlchemy does not have."""
+"""Column types of the integrity feature that SQLAlchemy does not have."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import Text, cast
+from sqlalchemy import JSON, Text, cast
 from sqlalchemy.engine import Dialect
 from sqlalchemy.sql.elements import BindParameter, ColumnElement
 from sqlalchemy.types import TypeDecorator, UserDefinedType
+
+from audit_trail.integrity._canonical import loads_exact
 
 
 class _Xid8(UserDefinedType[int]):
@@ -37,3 +39,31 @@ class Xid8(TypeDecorator[int]):
 
     def process_result_value(self, value: Any, dialect: Dialect) -> int | None:
         return None if value is None else int(value)
+
+
+class ExactJSON(TypeDecorator[Any]):
+    """A ``jsonb`` value read as text and parsed with ``loads_exact``.
+
+    The host engine's ``json_deserializer`` reads numbers as binary64 floats
+    and ints through ``int(str)``, which obeys ``sys.set_int_max_str_digits()``.
+    Hashing needs every number exact, so the value is cast to ``TEXT`` in SQL
+    and parsed here instead. Only for reading: use it through ``read_exactly``.
+    """
+
+    impl = Text
+    cache_ok = True
+
+    def process_result_value(self, value: Any, dialect: Dialect) -> Any:
+        return None if value is None else loads_exact(value)
+
+
+def read_exactly(column: ColumnElement[Any]) -> ColumnElement[Any]:
+    """Select a JSON column through ``ExactJSON``, under its own name.
+
+    Any other column is returned as it is.
+    """
+    if not isinstance(column.type, JSON):
+        return column
+    name = getattr(column, "name", None)
+    exact = cast(column, ExactJSON())
+    return exact.label(name) if name else exact

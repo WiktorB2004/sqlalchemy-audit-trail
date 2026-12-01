@@ -18,9 +18,11 @@ from hypothesis import strategies as st
 
 from audit_trail.integrity._block import activity_leaf_row, transaction_leaf_row
 from audit_trail.integrity._canonical import (
+    MAX_DEPTH,
     MAX_INT_DIGITS,
     CanonicalEncodingError,
     canonical,
+    loads_exact,
 )
 from audit_trail.integrity._commit import (
     SALT_LENGTH,
@@ -73,7 +75,7 @@ def no_int_limit() -> Iterator[None]:
 
 
 def test_int_digit_limit_is_pinned() -> None:
-    # Taken from Python's default; a Python that changes it changes the format.
+    # A fixed limit of the format: a change to it changes which values encode.
     assert MAX_INT_DIGITS == 4300
 
 
@@ -115,14 +117,145 @@ def test_decimal_digit_limit() -> None:
     assert canonical(Decimal("0E+999999999")) == canonical(Decimal("-0E-9")) == b"0"
 
 
-def test_deep_nesting_is_refused() -> None:
+@pytest.fixture
+def low_int_limit() -> Iterator[None]:
+    # The lowest limit Python allows, as a host may set it.
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(640)
+    yield
+    sys.set_int_max_str_digits(previous)
+
+
+@pytest.mark.usefixtures("low_int_limit")
+def test_numbers_ignore_a_lowered_int_limit() -> None:
+    with pytest.raises(ValueError, match="640"):
+        str(10**MAX_INT_DIGITS // 10)  # the setting is in effect
+    largest = 10**MAX_INT_DIGITS - 1
+    assert canonical(largest) == b"9" * MAX_INT_DIGITS
+    assert canonical(-largest) == b"-" + b"9" * MAX_INT_DIGITS
+    assert canonical(10**640) == b"1" + b"0" * 640
+    assert canonical([10 ** (MAX_INT_DIGITS - 1)]) == (
+        b"[1" + b"0" * (MAX_INT_DIGITS - 1) + b"]"
+    )
+    decimal = "1." + "1" * (MAX_INT_DIGITS - 1)
+    assert canonical(Decimal(decimal)) == decimal.encode()
+    assert canonical(Decimal(f"1E+{MAX_INT_DIGITS - 1}")) == canonical(
+        10 ** (MAX_INT_DIGITS - 1)
+    )
+    assert canonical(1e308) == canonical(Decimal("1E+308"))
+    for refused in (10**MAX_INT_DIGITS, -(10**MAX_INT_DIGITS)):
+        with pytest.raises(CanonicalEncodingError, match="4300 digits"):
+            canonical(refused)
+    with pytest.raises(CanonicalEncodingError, match="4300 digits"):
+        canonical(Decimal(f"1E+{MAX_INT_DIGITS}"))
+    assert sys.get_int_max_str_digits() == 640  # left as the host set it
+
+
+@pytest.mark.usefixtures("low_int_limit")
+def test_loads_exact_reads_every_digit() -> None:
+    # Beyond a double: 40 significant digits, and an int past 2**53.
+    text = '{"d": 0.1234567890123456789012345678901234567890, "i": 9007199254740993}'
+    value = loads_exact(text)
+    assert value == {
+        "d": Decimal("0.1234567890123456789012345678901234567890"),
+        "i": 9007199254740993,
+    }
+    assert canonical(value) == (
+        b'{"d":0.123456789012345678901234567890123456789,"i":9007199254740993}'
+    )
+    assert canonical(json.loads(text)) != canonical(value)  # a double rounds
+    # An int longer than the host's limit, read as an int all the same.
+    long = "-" + "7" * MAX_INT_DIGITS
+    (read,) = loads_exact(f"[{long}]")
+    assert type(read) is int
+    assert read == -(10**MAX_INT_DIGITS - 1) // 9 * 7
+    assert canonical(read) == long.encode()
+    assert type(loads_exact("1e2")) is Decimal
+    assert canonical(loads_exact("-0.0")) == b"0"
+
+
+def test_loads_exact_limits() -> None:
+    # Past the digit limit: a Decimal, which the encoder refuses, not an int.
+    too_long = loads_exact("1" + "0" * MAX_INT_DIGITS)
+    assert type(too_long) is Decimal
+    with pytest.raises(CanonicalEncodingError, match="4300 digits"):
+        canonical(too_long)
+    with pytest.raises(CanonicalEncodingError, match="nested"):
+        loads_exact("[" * 100_000 + "]" * 100_000)
+    with pytest.raises(ValueError, match="Expecting"):
+        loads_exact("{")
+
+
+def test_int_boundary_digits() -> None:
+    for digits in (639, 640, 641, 642, MAX_INT_DIGITS):
+        assert canonical(10**digits - 1) == b"9" * digits
+        assert canonical(10 ** (digits - 1)) == b"1" + b"0" * (digits - 1)
+    with pytest.raises(CanonicalEncodingError, match="4300 digits"):
+        canonical(10**MAX_INT_DIGITS)
+
+
+def _arrays(depth: int) -> list[object]:
     value: list[object] = []
-    for _ in range(sys.getrecursionlimit() * 2):
+    for _ in range(depth - 1):
         value = [value]
-    with pytest.raises(CanonicalEncodingError, match="nested"):
-        canonical(value)
-    with pytest.raises(CanonicalEncodingError, match="nested"):
-        canonical({"a": value})
+    return value
+
+
+def _objects(depth: int) -> dict[str, object]:
+    value: dict[str, object] = {}
+    for _ in range(depth - 1):
+        value = {"a": value}
+    return value
+
+
+def test_depth_limit_is_pinned() -> None:
+    assert MAX_DEPTH == 256
+
+
+def test_depth_limit() -> None:
+    assert canonical(_arrays(MAX_DEPTH)) == b"[" * 256 + b"]" * 256
+    assert canonical(_objects(MAX_DEPTH)).count(b"{") == 256
+    # A scalar inside the 256th level is not refused: only containers count.
+    around: object = 1
+    for _ in range(MAX_DEPTH):
+        around = [around]
+    assert canonical(around) == b"[" * 256 + b"1" + b"]" * 256
+    mixed: object = _objects(MAX_DEPTH // 2)
+    for _ in range(MAX_DEPTH // 2):
+        mixed = [mixed]
+    assert canonical(mixed).count(b"[") == 128
+    for refused in (
+        _arrays(MAX_DEPTH + 1),
+        _objects(MAX_DEPTH + 1),
+        [_objects(MAX_DEPTH)],
+        {"a": _arrays(MAX_DEPTH)},
+        _arrays(10 * sys.getrecursionlimit()),
+    ):
+        with pytest.raises(CanonicalEncodingError, match="more than 256 levels"):
+            canonical(refused)
+
+
+def test_depth_limit_ignores_the_call_stack() -> None:
+    value = [_arrays(MAX_DEPTH - 1), _objects(MAX_DEPTH - 1)]
+    expected = canonical(value)
+
+    def deep(levels: int) -> bytes:
+        return canonical(value) if levels == 0 else deep(levels - 1)
+
+    # Call it with only a few frames left before the recursion limit.
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(1000)
+    try:
+        depth = 0
+        frame = sys._getframe()
+        while frame.f_back is not None:
+            frame = frame.f_back
+            depth += 1
+        assert deep(1000 - depth - 20) == expected
+    finally:
+        sys.setrecursionlimit(limit)
+    with pytest.raises(CanonicalEncodingError, match="more than 256 levels"):
+        canonical([value, _arrays(MAX_DEPTH)])
 
 
 def test_readers_types_give_the_same_text() -> None:

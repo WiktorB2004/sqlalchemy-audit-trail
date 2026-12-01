@@ -42,7 +42,7 @@ from audit_trail.integrity._seal import (
     missing_block_table,
 )
 from audit_trail.integrity._sign import SignatureVerifier, Signer
-from audit_trail.integrity._types import Xid8
+from audit_trail.integrity._types import Xid8, read_exactly
 from audit_trail.integrity._verify import (
     ACTIVITY,
     TRANSACTION,
@@ -445,7 +445,7 @@ def _rows(
     xid, row_id = table.c[_schema.XID], table.c.id
     last: tuple[int, int] | None = None
     while True:
-        statement = select(table).where(xid.is_not(None))
+        statement = select(*map(read_exactly, table.c)).where(xid.is_not(None))
         if last is not None:
             statement = statement.where(
                 tuple_(xid, row_id)

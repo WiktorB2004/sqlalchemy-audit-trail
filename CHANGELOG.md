@@ -7,6 +7,12 @@
 - Docs: a normative specification of the canonical JSON encoding, commitments, leaf hashes, segment roots and block hashes (`docs/spec/canonical.md`), with JSON test vectors under `docs/spec/vectors/`, so a verifier can be written in another language. The format is unchanged
 - `audit_trail.maintenance.KEEP`, a retention value for severities that `drop_expired()` must never drop. A `KEEP` severity that also gets a finite retention, in the same mapping or another layer of a `collections.ChainMap`, makes `drop_expired()` raise `ValueError` naming the severity before anything is dropped. A severity partition shared by a `KEEP` severity and others whose retention has passed is kept, logged with a warning and listed in `skipped` with the reason `kept_for_keep`, with or without integrity. `verify(retention=...)` reads it as kept forever. Transaction partitions are shared, so they still expire with `transaction_retention`; entries keep their context in `data["context"]`, and with integrity on, retire blocks explain the dropped transaction stream. `None` behaves as before
 
+### Fixed
+
+- The canonical encoder of integrity refused integers of fewer than 4300 digits when the host lowered `sys.set_int_max_str_digits()`, with a message that still said 4300. It now converts integers without that setting and refuses only those of more than 4300 digits, the fixed limit of the format
+- The canonical encoder's nesting limit was Python's recursion limit, about 497 levels and fewer when called from a deep stack, and depended on the caller. It is now a fixed 256 levels of arrays and objects, the top-level value at depth 1, refused with `CanonicalEncodingError` however deep the caller's stack is. A row written by 0.4.0 with arrays or objects nested more than 256 levels deep now fails verification; the spec states both limits and `docs/spec/vectors/limits.json` tests their boundaries
+- The sealer and `verify()` read `jsonb` columns through the database driver's JSON parser, which reads a number with a fraction as a binary64 float and an integer through `int(str)`, so a number with more than 17 significant digits stored by another writer lost digits, and an integer longer than a lowered `sys.set_int_max_str_digits()` made them raise. They now read each `jsonb` column as text and parse it exactly, without the host's digit limit, as the spec requires. Values the package writes hash the same as before
+
 ## 0.4.0 - 2026-11-29
 
 ### Changed

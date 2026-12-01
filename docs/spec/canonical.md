@@ -37,6 +37,8 @@ A number has no type beyond its value. `1`, `1.0`, `1.00`, `1e0` and `100e-2` ar
 
 A reader of stored JSON MUST parse every number as an exact decimal. It MUST NOT round a number through an IEEE 754 binary64 double or a 64-bit integer. Audit data holds integers beyond 2<sup>53</sup> (`xid` values, `bigint` ids, application data), and `jsonb` keeps every digit of a decimal.
 
+The reference reader does this: the sealer and the verifier read every `jsonb` column as PostgreSQL's text of it and parse that with `loads_exact`, which reads a number with a fraction or an exponent as an exact decimal, and an integer as an exact integer without the host's digit limit. They do not use the database driver's JSON parser. A number the reference writer stores (a double as its shortest round-trip text, an integer exactly) reads back as the same value either way; an exact reading matters for numbers that another writer stored.
+
 A writer that holds an IEEE 754 binary64 double MUST use the decimal value of its shortest round-trip text: the shortest decimal that reads back as the same double, and of those the closest to the double's exact value. This is what Python's `repr(float)` gives, and what Python's `json` module writes into `jsonb`. For example, the double nearest `12345678901234567890` has the exact value `12345678901234567168`, and encodes as `12345678901234567000`.
 
 ### Literals
@@ -100,8 +102,14 @@ A key MUST NOT hold U+0000 or a lone surrogate. Keys are unique: `jsonb` keeps o
 
 ### Limits
 
-- A number whose text has more than **4300** digits MUST be refused. Digits are the characters `0` to `9` of the text as written above; the sign and the `.` do not count, and the `0` before the `.` of a number below 1 does. So `1e4299` and `1e-4299` encode, `1e4300` and `1e-4300` are refused, and `1.` followed by 5000 zeros encodes as `1`.
-- The reference encoder refuses a value nested deeper than Python's recursion limit allows. With Python's default limit of 1000 that is 497 levels of arrays and objects when it is called near the top of the stack, and fewer when it is called deeper. The limit is not a fixed number of the format. An implementation SHOULD accept at least 256 levels, and values written by the package SHOULD NOT nest deeper than that.
+Both limits are fixed numbers of the format. An encoder MUST accept every value within them and MUST refuse every value beyond them, whatever its platform, settings or call stack.
+
+- **Digits.** A number whose text has more than **4300** digits MUST be refused, and a number of at most 4300 digits MUST encode. Digits are the characters `0` to `9` of the text as written above; the sign and the `.` do not count, and the `0` before the `.` of a number below 1 does. So `1e4299` and `1e-4299` encode, `1e4300` and `1e-4300` are refused, and `1.` followed by 5000 zeros encodes as `1`. The limit does not follow any runtime setting: in Python, the encoder MUST NOT depend on `sys.set_int_max_str_digits()`, which a host may lower to 640.
+- **Depth.** The top-level value is at depth 1. The elements of an array and the member values of an object at depth *d* are at depth *d* + 1. An array or object at a depth greater than **256** MUST be refused, even an empty one, and every value whose arrays and objects are all at depth 256 or less MUST encode. Other values are never refused for their depth: a number inside 256 nested arrays is at depth 257 and encodes. Put another way, at most 256 brackets and braces may be open at once. Keys do not count as levels. So `[[]]` has depth 2, 256 nested arrays encode, and 257 are refused.
+
+The reference encoder raises `CanonicalEncodingError` for both. It does not recurse, so its depth limit is the same however deep the caller's stack is.
+
+The limits bind the encoder. A reader of stored JSON MUST read every number of up to 4300 digits exactly, whatever its settings, so that the encoder, not the reader, decides what has an encoding. A reader MAY refuse a value nested too deeply for it to parse; for anything a writer stored, that is far beyond 256 levels.
 
 ### Refusals
 
@@ -237,13 +245,14 @@ The vectors are JSON files under [`docs/spec/vectors/`](https://github.com/Wikto
 |---|---|
 | [`canonical.json`](vectors/canonical.json) | `encode`: `input` and its `canonical` text. `refuse`: inputs that have no encoding |
 | [`numbers.json`](vectors/numbers.json) | `encode`: numbers a reader must parse exactly: integers beyond 2<sup>53</sup>, long decimals, negative zero, `1e16` and above |
+| [`limits.json`](vectors/limits.json) | `encode`: numbers of exactly 4300 digits and values nested exactly 256 levels deep. `refuse`: one digit or one level more |
 | [`commitments.json`](vectors/commitments.json) | `group`, `salt`, `value`, its `canonical` text and the `commitment` |
 | [`leaves.json`](vectors/leaves.json) | `row`, its `canonical` text and the `leaf` hash; with `table`, `row` is a stored row and the leaf row is derived from it first |
 | [`blocks.json`](vectors/blocks.json) | `merkle`: leaf hashes and their `root`. `blocks`: one chain of `prev_hash`, `body` and `block_hash`, one block of each kind but `ack` |
 
 Read the inputs as follows:
 
-- In `numbers.json`, every number of `input` is an exact decimal. A reader MUST pass these.
+- In `numbers.json` and `limits.json`, every number of `input` is an exact decimal. A reader MUST pass these. `limits.json` holds an integer of 4301 digits, one more than Python's default limit for `int`, so a reader may need to lift its own digit limit to read it. The reference reader, `loads_exact`, reads it as a decimal, which the encoder then refuses.
 - In `canonical.json`, `commitments.json` and `leaves.json`, a number of `input`, `value` or `row` with a fraction or an exponent is a binary64 double, as Python's `json` module reads it, and other numbers are exact integers. Only one case differs from an exact reading: `large float` in `canonical.json`, where the double's [shortest round-trip text](#values) gives `12345678901234567000`. Read exactly, the same input encodes as `12345678901234567890`.
 - In `leaves.json`, a case with `table` holds a row as a driver reads it back: `issued_at` and `created_at` are timestamps with an offset, and `request_id` and `correlation_id` are UUIDs. Build the leaf row from it as in [Leaf hash](#leaf-hash). A case without `table` hashes `row` as it is.
 - In `blocks.json`, the `merkle` leaves are the leaf hashes of `{"n": 0}`, `{"n": 1}` and so on.

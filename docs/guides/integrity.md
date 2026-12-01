@@ -6,7 +6,7 @@ This makes the log **tamper-evident, not tamper-proof**. Nothing here stops a ch
 
 ## How it works
 
-- **At write time**, every audit row gets its PostgreSQL transaction id in a new `xid` column, and a salted SHA-256 commitment for each part that scrubbing may erase (the label, the changes, the payload and the actor's context). Writes take no extra lock and no extra round trip.
+- **At write time**, every audit row gets its PostgreSQL transaction id in a new `xid` column, and a salted SHA-256 commitment for each part that scrubbing may erase (the label, the changes, the payload and the actor's context). Writes take no extra lock and no extra round trip. Audited values must fit the format's fixed [limits](../spec/canonical.md#limits): at most 4300 digits per number and at most 256 nested levels of arrays and objects. A value beyond them is refused with `CanonicalEncodingError`, and the sealer and `verify()` read stored numbers exactly, whatever the host's `sys.set_int_max_str_digits()`.
 - **The sealer** (`audit.maintenance.seal()`, run every minute or so) appends a `seal` block covering the rows of every transaction that has finished since the last block. Each block holds one Merkle root per partition (the tree hash of [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962#section-2.1)), and the hash of the block before it. It never updates an audit row.
 - **Retention** appends a `retire` block before it drops a partition, so a dropped partition is accounted for.
 - **Scrubbing** still works: `scrub()` and `scrub_actor()` delete the salt of each part they erase and stamp the part with the scrub's own transaction id, which points to the scrub's `audit.scrubbed` entry. An erasure is therefore **attributable**: every erased value points to a recorded scrub.
