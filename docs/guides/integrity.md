@@ -282,6 +282,8 @@ report = verifier.maintenance.verify(verifier=KEYS, key_history=history)
 
 A block signature counts at the block's `seq`, a checkpoint signature at the `seq` the checkpoint names. A signature that verifies but falls outside its key's window is a failure: `KEY_NOT_VALID` before `valid_from`, from `retired_at` on, or for a key the history does not name, and `KEY_COMPROMISED` from `compromised_from` on. Such a signature counts as none: a fork it signed explains no checkpoint, and a checkpoint it signed anchors nothing. Signatures before `compromised_from` still count. `record_checkpoint(key_history=...)` applies the same windows before it stores a note. The `SignatureVerifier` protocol is unchanged.
 
+A window limits which blocks a key may attest, not when it signed: nothing in a checkpoint says when it was signed, so whoever holds a retired or stolen key can still sign a statement naming an earlier block inside its window, and it verifies. When a key is compromised, drop it from the verifier you use for newly received checkpoints (and for `record_checkpoint`), and keep it only in the verifier that checks the checkpoints you already stored.
+
 ### Signing outside the transaction
 
 `export_checkpoint()` signs the block inside its own transaction, under the sealer's lock. That is fine for a key in memory or a KMS that answers in milliseconds, but not for a signer that waits, such as a person typing a PIN on a hardware token: every sealer waits with it. Split the export in two:

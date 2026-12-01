@@ -7,7 +7,10 @@ its own records and passes it to ``verify(key_history=...)`` and
 ``record_checkpoint``; nothing here reads the database.
 
 A position is a block ``seq``: a block's own for a block signature, the
-``seq`` a checkpoint names for a checkpoint signature.
+``seq`` a checkpoint names for a checkpoint signature. A window limits which
+blocks a key may attest, not when it signed: whoever holds a key can still
+sign a statement naming an earlier block inside its window. Drop a
+compromised key from the verifier used for newly received checkpoints.
 """
 
 from __future__ import annotations
@@ -74,6 +77,12 @@ class KeyHistory:
     A signature by a key the history does not name does not count either:
     give every key the verifier knows a window.
 
+    A window limits which blocks a key may attest, not when it signed: a
+    checkpoint signature is judged at the ``seq`` the checkpoint names, so
+    whoever holds a key can still sign a statement naming an earlier block
+    inside its window. Drop a compromised key from the verifier used for
+    newly received checkpoints (``record_checkpoint``).
+
     Args:
         windows: ``key_id`` (``name+hash``, as ``Signer.key_id`` gives it)
             to its window.
@@ -97,27 +106,21 @@ class KeyHistory:
         """The windows, by ``key_id``; a copy."""
         return dict(self._windows)
 
-    def problem(self, key_id: str, position: int) -> KeyProblem | None:
-        """Why ``key_id``'s signature at ``position`` does not count, if so."""
+    def check(self, key_id: str, position: int) -> tuple[KeyProblem, str] | None:
+        """Why ``key_id``'s signature at ``position`` does not count, and a
+        sentence saying so; ``None`` when it counts."""
         window = self._windows.get(key_id)
         if window is None:
-            return KeyProblem.NOT_VALID
-        return window.problem(position)
-
-    def describe(self, key_id: str, position: int) -> str | None:
-        """A sentence for a signature that does not count; ``None`` if it does."""
-        window = self._windows.get(key_id)
-        if window is None:
-            return f"the key history has no window for {key_id}"
+            return KeyProblem.NOT_VALID, f"the key history has no window for {key_id}"
         problem = window.problem(position)
         if problem is KeyProblem.COMPROMISED:
-            return (
+            return problem, (
                 f"{key_id} is compromised from block {window.compromised_from}; "
                 f"this signature is at {position}"
             )
         if problem is KeyProblem.NOT_VALID:
             end = "" if window.retired_at is None else f" to {window.retired_at}"
-            return (
+            return problem, (
                 f"{key_id} may sign from block {window.valid_from}{end}; this "
                 f"signature is at {position}"
             )
@@ -128,5 +131,3 @@ class KeyHistory:
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, KeyHistory) and self._windows == other._windows
-
-    __hash__ = None  # type: ignore[assignment]

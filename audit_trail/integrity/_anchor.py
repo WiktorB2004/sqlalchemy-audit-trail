@@ -39,6 +39,7 @@ a key it knows. A checkpoint taken after the fork is never explained by it.
 
 from __future__ import annotations
 
+import inspect
 import re
 import time
 from collections.abc import Iterable, Iterator, Mapping
@@ -57,14 +58,12 @@ from audit_trail.integrity._block import (
     activity_stream,
     checkpoint_body,
     fork_body,
-    horizon_of,
     parse_body,
     seal_body,
 )
 from audit_trail.integrity._checkpoint import Checkpoint, check_extensions
 from audit_trail.integrity._history import KeyHistory
 from audit_trail.integrity._seal import (
-    HORIZON_KINDS,
     SealRefusedError,
     block_table,
     current_window,
@@ -78,7 +77,7 @@ from audit_trail.integrity._seal import (
 from audit_trail.integrity._sign import SignatureVerifier, Signer
 from audit_trail.integrity._verify import VerificationReport
 from audit_trail.integrity._verify_db import (
-    DEFAULT_CHUNK_ROWS,
+    clean_head,
     run_verification,
     verify_options,
 )
@@ -211,22 +210,7 @@ def export_checkpoint(
     try:
         with connection.begin():
             _lock(connection, block)
-            head = sealed_horizon(connection, block)
-            last = last_block(connection, block)
-            if head is None or last is None:
-                raise _no_genesis(block)
-            chain, xid_to = head
-            seq = int(last.seq) + 1
-            body = checkpoint_body(chain, seq, xid_to)
-            digest = insert_block(
-                connection,
-                block,
-                seq,
-                "checkpoint",
-                bytes(last.block_hash),
-                body,
-                signer,
-            )
+            seq, digest = _append_checkpoint(connection, block, signer)
             statement = head_at(connection, block, seq)
             assert statement is not None  # just written
             committing = True  # only the COMMIT is left
@@ -286,12 +270,7 @@ def head_at(connection: Connection, block: Table, seq: int) -> Checkpoint | None
     found = connection.execute(
         select(block.c.block_hash, block.c.sealed_at).where(block.c.seq == seq)
     ).one_or_none()
-    horizon = connection.execute(
-        select(block.c.body)
-        .where(block.c.kind.in_(HORIZON_KINDS), block.c.seq <= seq)
-        .order_by(block.c.seq.desc())
-        .limit(1)
-    ).scalar_one_or_none()
+    horizon = sealed_horizon(connection, block, upto=seq)
     if found is None or horizon is None:
         return None
     fork = connection.execute(
@@ -300,16 +279,31 @@ def head_at(connection: Connection, block: Table, seq: int) -> Checkpoint | None
         .order_by(block.c.seq.desc())
         .limit(1)
     ).scalar_one_or_none()
-    parsed = parse_body(bytes(horizon))
     incarnation = 1 if fork is None else int(parse_body(bytes(fork))["incarnation"])
+    chain, xid_to = horizon
     return Checkpoint(
-        str(parsed["chain"]),
-        seq,
-        bytes(found.block_hash),
-        horizon_of(parsed),
-        found.sealed_at,
-        incarnation,
+        chain, seq, bytes(found.block_hash), xid_to, found.sealed_at, incarnation
     )
+
+
+def _append_checkpoint(
+    connection: Connection, block: Table, signer: Signer | None, note: str | None = None
+) -> tuple[int, bytes]:
+    """Append a ``checkpoint`` block after the last one; its ``seq`` and hash.
+
+    Run under the sealer's lock (``_lock``), in the caller's transaction.
+    """
+    head = sealed_horizon(connection, block)
+    last = last_block(connection, block)
+    if head is None or last is None:
+        raise _no_genesis(block)
+    chain, xid_to = head
+    seq = int(last.seq) + 1
+    body = checkpoint_body(chain, seq, xid_to, note=note)
+    digest = insert_block(
+        connection, block, seq, "checkpoint", bytes(last.block_hash), body, signer
+    )
+    return seq, digest
 
 
 class CheckpointRefusedError(ValueError):
@@ -323,22 +317,6 @@ class CheckpointRefusedError(ValueError):
     def __init__(self, message: str, report: VerificationReport) -> None:
         super().__init__(message)
         self.report = report
-
-
-VERIFY_ARGUMENTS = frozenset(
-    {
-        "retention",
-        "transaction_retention",
-        "system_severity",
-        "chunk_rows",
-        "checkpoints",
-        "verifier",
-        "require_signatures",
-        "key_history",
-        "since",
-    }
-)
-"""The keyword arguments of ``verify`` that ``prepare_checkpoint`` passes on."""
 
 
 def prepare_checkpoint(
@@ -400,36 +378,17 @@ def prepare_checkpoint(
     _check_idle(connection, "prepare_checkpoint")
     block = block_table(tables)
     if verify is not None:
-        unknown = sorted(set(verify) - VERIFY_ARGUMENTS)
+        allowed = inspect.signature(verify_options).parameters
+        unknown = sorted(set(verify) - set(allowed))
         if unknown:
             raise ValueError(f"verify takes no argument {', '.join(unknown)}")
-        options = verify_options(
-            verify.get("retention"),
-            verify.get("transaction_retention"),
-            verify.get("system_severity"),
-            verify.get("chunk_rows", DEFAULT_CHUNK_ROWS),
-            verify.get("checkpoints", ()),
-            verify.get("verifier"),
-            verify.get("require_signatures", False),
-            verify.get("key_history"),
-            verify.get("since"),
-        )
+        options = verify_options(**verify)
         report = run_verification(connection, tables, block, options)
+        name = "verify"
     else:
         assert verified is not None
-        report = verified
-    if not isinstance(report, VerificationReport):
-        raise ValueError("verified is a VerificationReport")
-    if report.failures:
-        kinds = ", ".join(sorted({str(f.kind) for f in report.failures}))
-        raise CheckpointRefusedError(
-            f"the verification has {len(report.failures)} failures ({kinds}); "
-            "no checkpoint is prepared",
-            report,
-        )
-    head = report.head
-    if head is None:
-        raise CheckpointRefusedError("the report names no head", report)
+        report, name = verified, "verified"
+    head = clean_head(report, name, CheckpointRefusedError)
     with _pg.read_only(connection):
         current = head_at(connection, block, head.seq)
     if current is None or current.text != head.text:
@@ -533,19 +492,18 @@ def record_checkpoint(
             head is not a block of this chain as it is, the connection is in
             a transaction or in ``AUTOCOMMIT`` mode, the server is in
             recovery, or the tables were built without integrity.
-        SealRefusedError: ``NO_GENESIS``.
+        OperationalError: The connection was lost, also during the
+            ``COMMIT``; whether the block was written, a retry with the
+            same note tells, and writes it at most once.
     """
     checkpoint = Checkpoint.from_note(note) if isinstance(note, str) else note
     if not checkpoint.signatures:
         raise ValueError("the checkpoint is not signed; sign it first")
     for key_id in checkpoint.verify(verifier):
-        problem = (
-            None
-            if key_history is None
-            else (key_history.describe(key_id, checkpoint.seq))
-        )
-        if problem is not None:
-            raise ValueError(f"the checkpoint is signed outside a window: {problem}")
+        if key_history is not None and (
+            found := key_history.check(key_id, checkpoint.seq)
+        ):
+            raise ValueError(f"the checkpoint is signed outside a window: {found[1]}")
     stored = checkpoint.to_note()
     statement = replace(checkpoint, signatures=(), extensions=()).text
     block = block_table(tables)
@@ -553,10 +511,6 @@ def record_checkpoint(
     _check_idle(connection, "record_checkpoint")
     with connection.begin():
         _lock(connection, block)
-        head = sealed_horizon(connection, block)
-        last = last_block(connection, block)
-        if head is None or last is None:
-            raise _no_genesis(block)
         current = head_at(connection, block, checkpoint.seq)
         if current is None or current.text != statement:
             raise ValueError(
@@ -566,18 +520,7 @@ def record_checkpoint(
         for seq, recorded in recorded_notes(connection, block, checkpoint.seq):
             if recorded == stored:
                 return RecordedCheckpoint(seq, checkpoint, False)
-        chain, xid_to = head
-        seq = int(last.seq) + 1
-        body = checkpoint_body(chain, seq, xid_to, note=stored)
-        insert_block(
-            connection,
-            block,
-            seq,
-            "checkpoint",
-            bytes(last.block_hash),
-            body,
-            signer,
-        )
+        seq, _digest = _append_checkpoint(connection, block, signer, stored)
     return RecordedCheckpoint(seq, checkpoint, True)
 
 
@@ -595,7 +538,7 @@ async def arecord_checkpoint(
     Raises:
         NoteError: As ``record_checkpoint``.
         ValueError: As ``record_checkpoint``.
-        SealRefusedError: As ``record_checkpoint``.
+        OperationalError: As ``record_checkpoint``.
     """
     return await connection.run_sync(
         lambda sync_conn: record_checkpoint(

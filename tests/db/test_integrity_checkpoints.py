@@ -6,11 +6,13 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any
 
 import pytest
 from sqlalchemy import Engine, func, select, text
+from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from audit_trail import AuditEvent, Severity, event, migrations
@@ -320,27 +322,48 @@ def test_since_skips_rows_before_the_report(env: Env) -> None:
 def test_since_refuses_a_report_with_failures(env: Env) -> None:
     clean = run(env)
     failure = Finding(FailureKind.ROOT_MISMATCH, "a sealed row changed", seq=2)
-    with pytest.raises(ValueError, match="has failures"):
+    with pytest.raises(ValueError, match="has 1 failures"):
         run(env, since=replace(clean, failures=[failure]))
     with pytest.raises(ValueError, match="names no head"):
         run(env, since=replace(clean, head=None))
 
 
-def test_since_is_faster_than_a_full_run(env: Env) -> None:
-    write(env, 2000)
+@contextmanager
+def rows_read(engine: Engine) -> Iterator[list[int]]:
+    """Count the audit rows the partition reads fetch, as ``[rows]``.
+
+    The work a run does, not its wall time, which a loaded runner skews.
+    """
+    counted = [0]
+
+    def count(_conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and (
+            "seal_commitments" in statement and " LIMIT " in statement.upper()
+        ):
+            counted[0] += cursor.rowcount
+
+    sa_event.listen(engine, "after_cursor_execute", count)
+    try:
+        yield counted
+    finally:
+        sa_event.remove(engine, "after_cursor_execute", count)
+
+
+def test_since_reads_only_the_rows_after_the_report(env: Env) -> None:
+    write(env, 200)
     seal(env)
     earlier = run(env)
     write(env, 5)
     seal(env)
-    start = time.perf_counter()
-    full = run(env)
-    full_time = time.perf_counter() - start
-    start = time.perf_counter()
-    partial = run(env, since=earlier)
-    partial_time = time.perf_counter() - start
+    with rows_read(env.engine) as full_rows:
+        full = run(env)
+    with rows_read(env.engine) as partial_rows:
+        partial = run(env, since=earlier)
     assert full.status is partial.status is Status.VALID
     assert partial.since == earlier.verified_to
-    assert partial_time < full_time / 2, (partial_time, full_time)
+    # write() logs in one transaction: one transaction row, n activity rows.
+    assert full_rows[0] == (1 + 3) + (1 + 200) + (1 + 5)
+    assert partial_rows[0] == 1 + 5
 
 
 # -- forks ----------------------------------------------------------------------

@@ -12,7 +12,7 @@ lock.
 from __future__ import annotations
 
 import itertools
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -103,10 +103,10 @@ class VerifyOptions:
 
 
 def verify_options(
-    retention: Mapping[int, timedelta | None] | None,
-    transaction_retention: timedelta | None,
-    system_severity: int | None,
-    chunk_rows: int,
+    retention: Mapping[int, timedelta | None] | None = None,
+    transaction_retention: timedelta | None = None,
+    system_severity: int | None = None,
+    chunk_rows: int = DEFAULT_CHUNK_ROWS,
     checkpoints: Iterable[Checkpoint | str] = (),
     verifier: SignatureVerifier | None = None,
     require_signatures: bool = False,
@@ -144,22 +144,37 @@ def verify_options(
     )
 
 
-def clean_head(report: VerificationReport, name: str) -> Checkpoint:
+def clean_head(
+    report: VerificationReport,
+    name: str,
+    refused: Callable[[str, VerificationReport], ValueError] | None = None,
+) -> Checkpoint:
     """The head of a report without failures.
 
+    Args:
+        report: The report.
+        name: What the caller calls it, for the messages.
+        refused: Builds the error for a report with failures or without a
+            head, from the message and the report; ``ValueError`` if
+            ``None``.
+
     Raises:
-        ValueError: The report has failures or names no head.
+        ValueError: ``report`` is not a ``VerificationReport``; or, built
+            by ``refused``, it has failures or names no head.
     """
     if not isinstance(report, VerificationReport):
         raise ValueError(f"{name} is a VerificationReport")
     if report.failures:
-        raise ValueError(
-            f"the report given as {name} has failures; a checkpoint or a "
-            "later run builds only on a clean one"
+        kinds = ", ".join(sorted({str(f.kind) for f in report.failures}))
+        message = (
+            f"the report given as {name} has {len(report.failures)} failures "
+            f"({kinds}); a checkpoint or a later run builds only on a clean one"
         )
-    if report.head is None:
-        raise ValueError(f"the report given as {name} names no head")
-    return report.head
+    elif report.head is None:
+        message = f"the report given as {name} names no head"
+    else:
+        return report.head
+    raise ValueError(message) if refused is None else refused(message, report)
 
 
 def verify(

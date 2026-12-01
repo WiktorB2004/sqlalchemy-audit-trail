@@ -95,9 +95,11 @@ def test_a_history_needs_windows() -> None:
 
 def test_a_key_without_a_window_is_not_valid() -> None:
     history = KeyHistory({OLD.key_id: KeyWindow()})
-    assert history.problem(OLD.key_id, 7) is None
-    assert history.problem(NEW.key_id, 7) is KeyProblem.NOT_VALID
-    assert "no window" in (history.describe(NEW.key_id, 7) or "")
+    assert history.check(OLD.key_id, 7) is None
+    found = history.check(NEW.key_id, 7)
+    assert found is not None
+    assert found[0] is KeyProblem.NOT_VALID
+    assert "no window" in found[1]
     assert history == KeyHistory(history.windows)
 
 

@@ -501,13 +501,19 @@ HORIZON_KINDS = ("genesis", "seal", "fork")
 """Blocks that move the sealed horizon: a fork restarts it at ``xid_at_fork``."""
 
 
-def sealed_horizon(connection: Connection, block: Table) -> tuple[str, int] | None:
-    """The chain id and the horizon of the newest genesis, seal or fork block."""
+def sealed_horizon(
+    connection: Connection, block: Table, upto: int | None = None
+) -> tuple[str, int] | None:
+    """The chain id and the horizon of the newest genesis, seal or fork block.
+
+    With ``upto``, of the newest one at or before that ``seq``: the horizon
+    as it was when block ``upto`` was written.
+    """
+    query = select(block.c.body).where(block.c.kind.in_(HORIZON_KINDS))
+    if upto is not None:
+        query = query.where(block.c.seq <= upto)
     body = connection.execute(
-        select(block.c.body)
-        .where(block.c.kind.in_(HORIZON_KINDS))
-        .order_by(block.c.seq.desc())
-        .limit(1)
+        query.order_by(block.c.seq.desc()).limit(1)
     ).scalar_one_or_none()
     if body is None:
         return None

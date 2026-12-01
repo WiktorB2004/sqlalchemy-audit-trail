@@ -853,9 +853,7 @@ class Verifier:
         """Blocks whose signature verified with a known key."""
         self._checkpoints = tuple(checkpoints)
         self._chain_id: str | None = None
-        # Stored hashes of the blocks the checkpoints name, and the
-        # incarnation each block is in.
-        self._hashes: dict[int, bytes] = {}
+        # The incarnation of each block the checkpoints name.
         self._incarnation_at: dict[int, int] = {}
         # Hashes of the blocks a fork may name as its prior checkpoint.
         self._anchors: dict[int, bytes] = {}
@@ -933,7 +931,6 @@ class Verifier:
             self._check_signature(block)
             chain = self._read_block(block, number, chain)
             if block.seq in wanted:
-                self._hashes[block.seq] = block.block_hash
                 # A fork block is the first block of the incarnation it starts.
                 self._incarnation_at[block.seq] = len(self.incarnations)
         if not self.incarnations:
@@ -1011,12 +1008,13 @@ class Verifier:
         """Fail a verified signature outside its key's window; whether it was."""
         if self._history is None:
             return False
-        detail = self._history.describe(key_id, position)
-        if detail is None:
+        found = self._history.check(key_id, position)
+        if found is None:
             return False
+        problem, detail = found
         kind = (
             FailureKind.KEY_COMPROMISED
-            if self._history.problem(key_id, position) is KeyProblem.COMPROMISED
+            if problem is KeyProblem.COMPROMISED
             else FailureKind.KEY_NOT_VALID
         )
         self._fail(kind, f"{what}: {detail}", seq=position)
@@ -1143,7 +1141,7 @@ class Verifier:
         since = self._since
         if since is None:
             return
-        stored = self._hashes.get(since.seq)
+        stored = self._block_hashes.get(since.seq)
         where = {"seq": since.seq}
         if since.chain != self._chain_id:
             self._fail(
@@ -1973,7 +1971,7 @@ class Verifier:
                     **where,
                 )
                 continue
-            stored = self._hashes.get(checkpoint.seq)
+            stored = self._block_hashes.get(checkpoint.seq)
             if stored is not None and hmac.compare_digest(
                 stored, checkpoint.block_hash
             ):
