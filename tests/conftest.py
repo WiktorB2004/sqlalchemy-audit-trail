@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import Engine, create_engine, make_url, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.pool import QueuePool
 
 DB_TESTS = Path(__file__).parent / "db"
 
@@ -66,15 +67,46 @@ def engine(database_url: str) -> Iterator[Engine]:
     eng.dispose()
 
 
+def session_settings(engine: Engine) -> list[str]:
+    """Settings changed by ``SET`` on the idle connections of ``engine``'s pool.
+
+    A session-level ``SET`` (``lock_timeout``, say) outlives the test that
+    ran it: the pool hands the connection to a later test, which then fails
+    on a lock wait it would otherwise ride out.
+    """
+    pool = engine.pool
+    idle = pool.checkedin() if isinstance(pool, QueuePool) else 0
+    connections = [engine.connect() for _ in range(idle)]
+    try:
+        return [
+            f"{name} = {value}"
+            for conn in connections
+            for name, value in conn.execute(
+                text(
+                    "SELECT name, setting FROM pg_settings "
+                    "WHERE source = 'session' AND setting <> reset_val"
+                )
+            )
+        ]
+    finally:
+        for conn in connections:
+            conn.close()
+
+
 @pytest.fixture
 def schema(engine: Engine) -> Iterator[str]:
-    """A fresh, empty schema, dropped after the test."""
+    """A fresh, empty schema, dropped after the test.
+
+    Fails the test if it left a session setting on a pooled connection.
+    """
     name = f"test_{uuid.uuid4().hex[:12]}"
     with engine.begin() as conn:
         conn.execute(text(f'CREATE SCHEMA "{name}"'))
     yield name
     with engine.begin() as conn:
         conn.execute(text(f'DROP SCHEMA "{name}" CASCADE'))
+    leaked = session_settings(engine)
+    assert not leaked, f"session settings left on pooled connections: {leaked}"
 
 
 @pytest.fixture(params=["asyncpg", "psycopg"])
