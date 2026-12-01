@@ -400,7 +400,51 @@ def malformed_cases() -> list[tuple[str, bytes]]:
             "a manifest that is not one",
             rezip(data, changed={"manifest.note": b"hello\n"}),
         ),
+        (
+            "a line nested too deep",
+            rezip(data, changed={"rows.jsonl": b"[" * 200_000 + b"\n"}),
+        ),
+        (
+            "a group nested too deep",
+            rezip(
+                data,
+                changed={
+                    "rows.jsonl": lines(
+                        [{**rows[0], "groups": {"actor": "[" * 200_000}}]
+                    )
+                },
+            ),
+        ),
+        ("an encrypted entry", headers(data, flags=0x1)),
+        ("an unknown compression method", headers(data, method=99)),
+        (
+            "a key history that is not one",
+            rezip(
+                data,
+                changed={
+                    "keys.json": json.dumps(
+                        {"key_ids": [], "history": {"k": {"valid_from": 0}}}
+                    ).encode()
+                },
+            ),
+        ),
     ]
+
+
+def headers(data: bytes, *, flags: int = 0, method: int | None = None) -> bytes:
+    """The zip with every entry's flag bits or compression method changed, in
+    both its local header and its central directory record."""
+    out = bytearray(data)
+    for signature, at in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        start = out.find(signature)
+        while start != -1:
+            bits = int.from_bytes(out[start + at : start + at + 2], "little")
+            out[start + at : start + at + 2] = (bits | flags).to_bytes(2, "little")
+            if method is not None:
+                where = start + at + 2
+                out[where : where + 2] = method.to_bytes(2, "little")
+            start = out.find(signature, start + 4)
+    return bytes(out)
 
 
 @pytest.mark.parametrize(
@@ -409,6 +453,19 @@ def malformed_cases() -> list[tuple[str, bytes]]:
 def test_a_malformed_bundle_raises_bundle_error(case: str, data: bytes) -> None:
     with pytest.raises(BundleError):
         check(data)
+
+
+@pytest.mark.parametrize(
+    ("case", "data"), malformed_cases(), ids=lambda v: v if isinstance(v, str) else ""
+)
+def test_the_cli_exits_2_on_a_malformed_bundle(
+    case: str, data: bytes, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bundle, keys = tmp_path / "bundle.zip", tmp_path / "keys.txt"
+    bundle.write_bytes(data)
+    keys.write_text(f"{SEALER.vkey}\n")
+    assert cli("verify-bundle", bundle, "--keys", keys) == 2
+    assert "not a readable bundle" in capsys.readouterr().err
 
 
 def test_bundle_error_names_no_value() -> None:
@@ -467,8 +524,9 @@ def test_the_cli_exit_codes(
 ) -> None:
     bundle, keys = files["bundle"], files["keys"]
     assert cli("verify-bundle", bundle, "--keys", keys) == 0
-    out = capsys.readouterr().out
-    assert "VALID (UNANCHORED)" in out
+    printed = capsys.readouterr()
+    assert "VALID (UNANCHORED)" in printed.out
+    assert "warning: no trusted checkpoint anchors the bundle" in printed.err
     assert cli("verify-bundle", bundle, "--keys", keys, "--require-anchor") == 1
     assert (
         cli(
@@ -484,6 +542,7 @@ def test_the_cli_exit_codes(
         )
         == 0
     )
+    assert "warning" not in capsys.readouterr().err
     assert cli("verify-bundle", files["tampered"], "--keys", keys) == 1
     out = capsys.readouterr().out
     assert "FAIL ROOT_MISMATCH seq=2 table=transaction" in out
@@ -507,8 +566,16 @@ def test_the_cli_refuses_unusable_inputs(
     keys = files["keys"]
     assert cli("verify-bundle", bundle, "--keys", keys, "--checkpoint", bad) == 2
     history = bundle.with_name("bad.json")
-    history.write_text('{"k": {"valid_from": 0}}')
-    assert cli("verify-bundle", bundle, "--keys", keys, "--key-history", history) == 2
+    for text in (
+        '{"k": {"valid_from": 0}}',
+        '{"k": {"other": 1}}',
+        "[]",
+        "[" * 200_000,
+    ):
+        history.write_text(text)
+        assert (
+            cli("verify-bundle", bundle, "--keys", keys, "--key-history", history) == 2
+        )
     with pytest.raises(SystemExit) as exited:
         cli("verify-bundle", bundle)
     assert exited.value.code == 2
@@ -551,3 +618,23 @@ def test_the_cli_runs_without_sqlalchemy(files: dict[str, Path]) -> None:
     assert result.returncode == 0, result.stderr
     assert "VALID" in result.stdout
     assert "loaded: []" in result.stdout
+
+
+def test_the_key_history_json_form_round_trips() -> None:
+    from audit_trail.integrity import KeyHistory, KeyWindow
+    from audit_trail.integrity._history import (
+        history_from_mapping,
+        history_to_mapping,
+    )
+
+    history = KeyHistory(
+        {"a": KeyWindow(), "b": KeyWindow(2, retired_at=5, compromised_from=4)}
+    )
+    form = history_to_mapping(history)
+    assert form["b"] == {"valid_from": 2, "retired_at": 5, "compromised_from": 4}
+    assert history_to_mapping(history_from_mapping(form)) == form
+    assert history_from_mapping({"a": {}}).windows == {"a": KeyWindow()}
+    bad: object
+    for bad in ([], {"a": []}, {"a": {"x": 1}}, {"a": {"valid_from": "1"}}, {1: {}}):
+        with pytest.raises(ValueError, match=r"window|key history|seq"):
+            history_from_mapping(bad)

@@ -11,6 +11,13 @@ Exit codes:
 - 2: it could not be checked: the bundle, a key file or a checkpoint file
   is malformed or unreadable, or the arguments are wrong.
 
+Without ``--require-anchor``, 0 means only that the bundle is internally
+consistent: anyone can build such a bundle from scratch, with their own
+chain and unsigned blocks. An auditor should pass ``--require-anchor`` and
+``--require-signatures``, so that 0 also means a trusted checkpoint names a
+block of the bundle and a trusted key signed every block. Without
+``--require-anchor``, an unanchored report prints a warning on stderr.
+
 The key file holds one verifier key per line, as ``Ed25519Signer.vkey`` or
 ``EcdsaP256Signer.vkey`` gives it (``<name>+<key hash>+<base64>``); blank
 lines and lines starting with ``#`` are skipped. The key history file is a
@@ -32,7 +39,7 @@ from typing import Any, TextIO
 
 from audit_trail.integrity._bundle_verify import BundleError, verify_bundle
 from audit_trail.integrity._checkpoint import Checkpoint
-from audit_trail.integrity._history import KeyHistory, KeyWindow
+from audit_trail.integrity._history import KeyHistory, history_from_mapping
 from audit_trail.integrity._note import NoteError
 from audit_trail.integrity._sign import SignatureVerifier
 from audit_trail.integrity._verify import Anchor, Finding, Status, VerificationReport
@@ -84,9 +91,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         _print_text(args.bundle, report, sys.stdout)
     if report.status is Status.FAILED:
         return INVALID
-    if args.require_anchor and report.anchor is not Anchor.ANCHORED:
-        print("error: the bundle is not anchored by a checkpoint", file=sys.stderr)
-        return INVALID
+    if report.anchor is not Anchor.ANCHORED:
+        if args.require_anchor:
+            print("error: the bundle is not anchored by a checkpoint", file=sys.stderr)
+            return INVALID
+        print(
+            "warning: no trusted checkpoint anchors the bundle; it is only "
+            "internally consistent (pass --require-anchor to fail on this)",
+            file=sys.stderr,
+        )
     return VALID
 
 
@@ -101,7 +114,10 @@ def _parser() -> argparse.ArgumentParser:
         help="check a bundle written by export_bundle, without the database",
         description=(
             "Check a bundle written by export_bundle, without the database. "
-            "Exit codes: 0 verified, 1 failed, 2 malformed or unreadable."
+            "Exit codes: 0 verified, 1 failed, 2 malformed or unreadable. "
+            "Without --require-anchor, 0 means only that the bundle is "
+            "internally consistent: an auditor should pass --require-anchor "
+            "and --require-signatures."
         ),
     )
     verify.add_argument("bundle", metavar="FILE", help="the bundle (.zip)")
@@ -173,22 +189,11 @@ def _history(name: str) -> KeyHistory:
     path = Path(name)
     try:
         value = json.loads(_read(path))
-    except ValueError:
+    except (ValueError, RecursionError):
         raise _InputError(f"{path} is not JSON") from None
-    if not isinstance(value, dict):
-        raise _InputError(f"{path} is not a JSON object of key windows")
-    windows: dict[str, KeyWindow] = {}
     try:
-        for key_id, window in value.items():
-            if not isinstance(window, dict) or set(window) - {
-                "valid_from",
-                "retired_at",
-                "compromised_from",
-            }:
-                raise ValueError(f"the window of {key_id} is not valid")
-            windows[key_id] = KeyWindow(**window)
-        return KeyHistory(windows)
-    except (TypeError, ValueError) as exc:
+        return history_from_mapping(value)
+    except ValueError as exc:
         raise _InputError(f"{path}: {exc}") from None
 
 

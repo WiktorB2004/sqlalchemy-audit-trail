@@ -14,8 +14,6 @@ live horizon. The layout is in the ``_bundle`` module documentation.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import hashlib
 import hmac
 import io
@@ -40,20 +38,21 @@ from audit_trail.integrity._bundle_format import (
     KEYS,
     MANIFEST,
     MANIFEST_HEADER,
+    NULL_KEYS,
     RETIRED,
     ROWS,
     SCRUBS,
     STREAM_TYPE,
 )
 from audit_trail.integrity._checkpoint import Checkpoint
-from audit_trail.integrity._codec import is_int, parse_rfc3339
+from audit_trail.integrity._codec import decode_strict, is_int, parse_rfc3339
 from audit_trail.integrity._commit import (
     ACTIVITY_GROUPS,
     ACTOR_FIELDS,
     LEAF_CONTEXT,
     TRANSACTION_GROUPS,
 )
-from audit_trail.integrity._history import KeyHistory, KeyProblem
+from audit_trail.integrity._history import KeyHistory, KeyProblem, history_from_mapping
 from audit_trail.integrity._note import Note, NoteError, parse_note, verify_note
 from audit_trail.integrity._sign import SignatureVerifier
 from audit_trail.integrity._verify import (
@@ -77,7 +76,7 @@ entry; a longer one is refused as malformed."""
 
 T = TypeVar("T")
 
-_NULLS = frozenset({"changes", "payload", *(f"context.{f}" for f in ACTOR_FIELDS)})
+_NULLS = frozenset(NULL_KEYS)
 _LEAF_PREFIX = b"\x00" + LEAF_CONTEXT
 _BUFFER = 1 << 20
 
@@ -224,6 +223,15 @@ class _Reader:
 
     def __init__(self, archive: zipfile.ZipFile) -> None:
         self._archive = archive
+        for info in archive.infolist():
+            # zipfile raises other errors than BadZipFile for these.
+            if info.flag_bits & 0x1:
+                raise BundleError(f"the bundle's entry {info.filename!r} is encrypted")
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise BundleError(
+                    f"the bundle's entry {info.filename!r} is compressed with "
+                    "another method than stored or deflate"
+                )
         names = [info.filename for info in archive.infolist()]
         if len(set(names)) != len(names):
             raise BundleError("the bundle holds an entry twice")
@@ -269,7 +277,7 @@ class _Reader:
     def hash_only(self, name: str) -> None:
         with self._archive.open(name) as handle:
             digest, size = hashlib.sha256(), 0
-            while chunk := handle.read(1 << 20):
+            while chunk := handle.read(_BUFFER):
                 digest.update(chunk)
                 size += len(chunk)
         self.read[name] = (digest.digest(), size)
@@ -289,7 +297,8 @@ class _Line:
 def _object(data: bytes | str, where: object, part: str = "") -> dict[str, Any]:
     try:
         value = json.loads(data)
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # RecursionError: nested deeper than the parser goes.
         raise BundleError(f"{where}{part}: not JSON") from None
     if not isinstance(value, dict):
         raise BundleError(f"{where}{part}: not a JSON object")
@@ -297,13 +306,10 @@ def _object(data: bytes | str, where: object, part: str = "") -> dict[str, Any]:
 
 
 def _b64(record: Mapping[str, Any], key: str, where: object) -> bytes:
-    value = record.get(key)
-    if isinstance(value, str):
-        try:
-            return base64.b64decode(value, validate=True)
-        except (binascii.Error, ValueError):
-            pass
-    raise BundleError(f"{where}: {key} is not base64")
+    value = decode_strict(record.get(key))
+    if value is None:
+        raise BundleError(f"{where}: {key} is not base64")
+    return value
 
 
 def _int(record: Mapping[str, Any], key: str, where: object) -> int:
@@ -542,8 +548,11 @@ class _Run:
             isinstance(k, str) for k in key_ids
         ):
             raise BundleError(f"{KEYS}: key_ids is not a list of key ids")
-        if history is not None and not isinstance(history, dict):
-            raise BundleError(f"{KEYS}: history is not an object")
+        if history is not None:
+            try:
+                history_from_mapping(history)
+            except ValueError as exc:
+                raise BundleError(f"{KEYS}: history: {exc}") from None
 
     def _manifest(self, core: Verifier, header: _Header, data: bytes) -> None:
         note, files = _read_manifest(data, header.chain)
@@ -729,7 +738,7 @@ def _severity(stream: str, where: object) -> int:
 def _value(text: str, where: object, group: str) -> object:
     try:
         return json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise BundleError(f"{where}: group {group} is not JSON") from None
 
 

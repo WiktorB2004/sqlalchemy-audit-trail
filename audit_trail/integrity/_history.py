@@ -131,3 +131,41 @@ class KeyHistory:
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, KeyHistory) and self._windows == other._windows
+
+
+_WINDOW_FIELDS = ("valid_from", "retired_at", "compromised_from")
+
+
+def history_to_mapping(history: KeyHistory) -> dict[str, dict[str, int | None]]:
+    """The JSON form of a key history: ``{key_id: {valid_from, retired_at,
+    compromised_from}}``, as a bundle's ``keys.json`` and the command line's
+    key history file hold it."""
+    return {
+        key_id: {name: getattr(window, name) for name in _WINDOW_FIELDS}
+        for key_id, window in history.windows.items()
+    }
+
+
+def history_from_mapping(value: object) -> KeyHistory:
+    """The key history of its JSON form (``history_to_mapping``).
+
+    A window may leave out a field, which then takes its default.
+
+    Raises:
+        ValueError: ``value`` is not that form, or a window is not valid.
+    """
+    if not isinstance(value, Mapping):
+        raise ValueError("a key history is a JSON object of key windows")
+    windows: dict[str, KeyWindow] = {}
+    for key_id, window in value.items():
+        if (
+            not isinstance(key_id, str)
+            or not isinstance(window, Mapping)
+            or not set(window) <= set(_WINDOW_FIELDS)
+        ):
+            raise ValueError(f"the window of {key_id} is not valid")
+        try:
+            windows[key_id] = KeyWindow(**window)
+        except TypeError:
+            raise ValueError(f"the window of {key_id} is not valid") from None
+    return KeyHistory(windows)

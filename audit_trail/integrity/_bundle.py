@@ -163,6 +163,7 @@ from audit_trail.integrity._bundle_format import (
     KEYS,
     MANIFEST,
     MANIFEST_HEADER,
+    NULL_KEYS,
     RETIRED,
     ROWS,
     SCRUBS,
@@ -172,11 +173,10 @@ from audit_trail.integrity._canonical import CanonicalEncodingError, canonical
 from audit_trail.integrity._checkpoint import Checkpoint
 from audit_trail.integrity._codec import b64, rfc3339
 from audit_trail.integrity._commit import (
-    ACTOR_FIELDS,
     activity_groups,
     transaction_groups,
 )
-from audit_trail.integrity._history import KeyHistory
+from audit_trail.integrity._history import KeyHistory, history_to_mapping
 from audit_trail.integrity._note import sign_note
 from audit_trail.integrity._read import keyset_rows, read_blocks
 from audit_trail.integrity._schema import DEFAULT_CHUNK_ROWS
@@ -661,16 +661,7 @@ def _checkpoints(
 
 
 def _keys(key_ids: set[str], history: KeyHistory | None) -> dict[str, object]:
-    windows = None
-    if history is not None:
-        windows = {
-            key_id: {
-                "valid_from": window.valid_from,
-                "retired_at": window.retired_at,
-                "compromised_from": window.compromised_from,
-            }
-            for key_id, window in history.windows.items()
-        }
+    windows = None if history is None else history_to_mapping(history)
     return {"key_ids": sorted(key_ids), "history": windows}
 
 
@@ -874,16 +865,13 @@ def _nulls(table_name: str, row: Mapping[str, Any]) -> list[str]:
     data = row.get("data")
     if table_name == TRANSACTION or not isinstance(data, Mapping):
         return []
-    found = [
-        name for name in ("changes", "payload") if name in data and data[name] is None
-    ]
     context = data.get("context")
-    if isinstance(context, Mapping):
-        found += [
-            f"context.{name}"
-            for name in ACTOR_FIELDS
-            if name in context and context[name] is None
-        ]
+    found = []
+    for key in NULL_KEYS:
+        holder, _, name = key.rpartition(".")
+        where = context if holder else data
+        if isinstance(where, Mapping) and name in where and where[name] is None:
+            found.append(key)
     return found
 
 

@@ -374,7 +374,7 @@ report = verify_bundle(
 assert report.status is not Status.FAILED
 ```
 
-It checks the blocks of the bundle as `verify()` checks the chain, from the block before the scope on, and every row against the seal blocks in scope, with the same findings for everything in the scope; the tests compare the two on each tamper case of `verify()`'s own tests. It reads the bundle one entry and one row at a time, so memory does not grow with the rows. A bundle that cannot be read as one (not a zip, an entry missing or out of order, a line that is not JSON of the format) raises `BundleError`, whose message names the entry and line, never a value.
+It checks the blocks of the bundle as `verify()` checks the chain, from the block before the scope on, and every row against the seal blocks in scope, and everything inside the scope gets the same findings as from `verify()`, with the exceptions below. It reads the bundle one entry and one row at a time, so memory does not grow with the rows. A bundle that cannot be read as one (not a zip, an entry missing or out of order, a line that is not JSON of the format) raises `BundleError`, whose message names the entry and line, never a value.
 
 Trust comes only from the arguments. `verifier` holds the keys trusted to sign blocks, checkpoints and the manifest; the key ids and the key history in the bundle are never used for trust. A checkpoint in the bundle counts only when a key `verifier` knows signed it, like one given in `checkpoints=`. The report is `ANCHORED` when a trusted checkpoint names a block of the bundle, with its hash, the block before the scope included.
 
@@ -400,6 +400,8 @@ python -m audit_trail.integrity verify-bundle audit-2026-q1.zip \
 - `--manifest-sha256`, `--system-severity` and `--require-signatures` are `verify_bundle()`'s arguments; `--require-anchor` fails a bundle that no trusted checkpoint anchors; `--json` prints the report as JSON.
 
 It exits with 0 when the bundle verified (`VALID` or `VALID_WITH_NOTES`), 1 when it did not (`FAILED`, or not anchored with `--require-anchor`), and 2 when it could not be checked: the bundle, a key file or a checkpoint file is malformed or unreadable, or the arguments are wrong.
+
+Without `--require-anchor`, 0 means only that the bundle is internally consistent: anyone can build such a bundle from scratch, with a chain of their own and unsigned blocks, and the command then prints a warning on stderr. An auditor should pass `--require-anchor` and `--require-signatures`, so that 0 also means a trusted checkpoint names a block of the bundle and a trusted key signed every block.
 
 ## Restores and forks
 
