@@ -62,8 +62,9 @@ def test_the_extension_vector() -> None:
     checkpoint = replace(base(), extensions=tuple(VECTOR["extensions"]))
     assert checkpoint.text == VECTOR["text"]
     assert checkpoint.text.startswith(GOLDEN["text"])
-    assert checkpoint.text.removeprefix(GOLDEN["text"]).splitlines() == (
-        VECTOR["extensions"]
+    assert (
+        checkpoint.text.removeprefix(GOLDEN["text"]).splitlines()
+        == (VECTOR["extensions"])
     )
     assert checkpoint.signed([signer()]).to_note() == VECTOR["signed_note"]
 
@@ -116,10 +117,10 @@ BAD_LINES = [
     "a\tb",
     "a\x7fb",
     "a\x85b",
-    "a b",
-    "a b",
+    "a\u2028b",
+    "a\u2029b",
     "x" * (MAX_EXTENSION_LENGTH + 1),
-    "é" * (MAX_EXTENSION_LENGTH // 2 + 1),
+    "\u00e9" * (MAX_EXTENSION_LENGTH // 2 + 1),
     "audit-trail/journal: x",
     "sqlalchemy-audit-trail/checkpoint/v1",
 ]
@@ -147,7 +148,7 @@ def test_an_invalid_extension_line_is_refused(line: str) -> None:
 
 @pytest.mark.parametrize(
     "line",
-    ["x" * MAX_EXTENSION_LENGTH, "example/note: café — ok", " padded "],
+    ["x" * MAX_EXTENSION_LENGTH, "example/note: caf\u00e9 \u2014 ok", " padded "],
     ids=["longest", "unicode", "spaces"],
 )
 def test_a_valid_extension_line_is_kept(line: str) -> None:
@@ -161,9 +162,7 @@ def test_extensions_must_be_lines_not_one_string() -> None:
         replace(base(), extensions="example/a: b")  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize(
-    "line", [line for line in BAD_LINES if line and " " not in line]
-)
+@pytest.mark.parametrize("line", [line for line in BAD_LINES if line])
 def test_a_note_with_an_invalid_extension_line_is_malformed(line: str) -> None:
     text = GOLDEN["text"] + line + "\n"
     with pytest.raises(NoteError) as info:
