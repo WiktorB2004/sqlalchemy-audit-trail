@@ -284,6 +284,7 @@ def test_the_kinds_are_the_closed_sets() -> None:
     assert [kind.value for kind in NoteKind] == [
         "ERASED",
         "ERASED_RECEIPT_RETIRED",
+        "SCRUBBED_ROWS_RETIRED",
         "RETIRED",
         "PRE_GENESIS",
         "UNSEALED_TAIL",
@@ -703,6 +704,74 @@ def test_a_retired_receipt_must_be_covered_by_its_retire_block() -> None:
         FailureKind.SEGMENT_MISSING,
     }
     assert NoteKind.ERASED_RECEIPT_RETIRED not in report.kinds()
+
+
+OLD_PART = "audit_activity_20_p2026_01"
+
+
+def seal_old(chain: Chain, xid_to: int, row: dict[str, Any]) -> None:
+    """Seal ``row`` alone into ``OLD_PART``, up to ``xid_to``."""
+    builder = SegmentBuilder()
+    builder.add(activity_stream(row["severity"]), OLD_PART, activity_leaf_row(row))
+    body = seal_body(CHAIN, chain.next, chain.sealed_to, xid_to, builder.segments())
+    chain.add("seal", body)
+    chain.sealed_to = xid_to
+
+
+def retire_old(chain: Chain, row: dict[str, Any]) -> None:
+    stream = activity_stream(row["severity"])
+    chain.retire(OLD_PART, [stream], datetime(2026, 2, 1, tzinfo=UTC))
+
+
+def scrub_with_retired_row(recorded: int) -> tuple[Chain, list[dict[str, Any]]]:
+    """A scrub at 250 of row 2 and of row 1, whose partition was retired since;
+    its record counts ``recorded`` rows. The chain, and the rows left."""
+    old = activity_row(1, 150)
+    scrub(old, 250)
+    chain = Chain()
+    seal_old(chain, 200, old)
+    present = activity_row(2, 220)
+    scrub(present, 250)
+    scrubbed = record(3, 250, operation="scrub", activity_rows=recorded)
+    chain.seal(300, [], [present, scrubbed])
+    retire_old(chain, old)
+    return chain, [present, scrubbed]
+
+
+def test_rows_gone_with_a_retired_partition_explain_missing_stamps() -> None:
+    chain, rows = scrub_with_retired_row(2)
+    report = check(chain, [], rows)
+    assert report.failures == []
+    assert sorted((f.kind, f.group or "", f.count) for f in report.notes) == [
+        (NoteKind.ERASED, "", 1),
+        (NoteKind.RETIRED, "", 1),
+        (NoteKind.SCRUBBED_ROWS_RETIRED, "changes", 1),
+        (NoteKind.SCRUBBED_ROWS_RETIRED, "label", 1),
+        (NoteKind.SCRUBBED_ROWS_RETIRED, "payload", 1),
+    ]
+
+
+def test_a_retired_partition_explains_no_more_stamps_than_its_rows() -> None:
+    chain, rows = scrub_with_retired_row(3)
+    report = check(chain, [], rows)
+    assert failures(report) == {FailureKind.SCRUB_COUNT_MISMATCH}
+    assert NoteKind.SCRUBBED_ROWS_RETIRED not in report.kinds()
+
+
+def test_rows_sealed_from_the_scrubs_xid_on_explain_nothing() -> None:
+    # The retired partition's only row is sealed from 200 on, after the
+    # scrub at 150: the scrub cannot have stamped it.
+    present = activity_row(2, 120)
+    scrub(present, 150)
+    scrubbed = record(3, 150, operation="scrub", activity_rows=2)
+    chain = Chain()
+    chain.seal(200, [], [present, scrubbed])
+    old = activity_row(1, 210)
+    seal_old(chain, 300, old)
+    retire_old(chain, old)
+    report = check(chain, [], [present, scrubbed])
+    assert failures(report) == {FailureKind.SCRUB_COUNT_MISMATCH}
+    assert NoteKind.SCRUBBED_ROWS_RETIRED not in report.kinds()
 
 
 def _segments_of(activities: list[dict[str, Any]]) -> list[Any]:
