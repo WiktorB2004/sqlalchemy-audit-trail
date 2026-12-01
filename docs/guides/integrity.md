@@ -310,7 +310,7 @@ Every call has an async form for an `AsyncConnection`: `aexport_checkpoint()`, `
 
 ## Exporting a bundle
 
-`export_bundle()` writes a range of the chain, and every row it seals, to one zip file that can be checked without the database: for an auditor, a court, or an archive that outlives the cluster.
+`export_bundle()` writes a range of the chain, and every row it seals, to one zip file that can be checked without the database: for an auditor, a court, or an archive that outlives the cluster. The format is specified, field by field, in the [bundle format specification](../spec/bundle-v1.md), with vector bundles to test a verifier against.
 
 ```python
 from datetime import UTC, datetime
@@ -359,7 +359,7 @@ A bundle holds the audit rows as they are stored, with their personal data and t
 
 ### Verifying a bundle offline
 
-`verify_bundle()` checks a bundle without the database, and without SQLAlchemy: on an auditor's laptop, or years later from an archive.
+`verify_bundle()` checks a bundle without the database, and without SQLAlchemy: on an auditor's laptop, or years later from an archive. The [bundle format specification](../spec/bundle-v1.md) gives its algorithm step by step, for a verifier in another language.
 
 ```python
 from audit_trail.integrity import Status, verify_bundle

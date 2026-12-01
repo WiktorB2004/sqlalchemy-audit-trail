@@ -11,7 +11,9 @@ The key words MUST, MUST NOT, SHOULD and MAY are to be read as in [RFC 2119](htt
 - `SHA-256(x)` is the 32-byte SHA-256 digest of the bytes `x`, `||` is byte concatenation, and `0x00` is a single byte. A quoted string such as `"sqlalchemy-audit-trail/leaf/v1"` stands for its ASCII bytes.
 - `canonical(v)` is the canonical encoding of the JSON value `v`.
 - **base64** is standard base64 ([RFC 4648, section 4](https://www.rfc-editor.org/rfc/rfc4648#section-4)) with `=` padding. A reader decodes it strictly: a character outside the alphabet, or wrong padding, is an error.
-- A **timestamp** is UTC text with six fraction digits and `Z`, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The reference reader accepts any ISO 8601 date and time that ends in `Z`.
+- A **timestamp** is UTC text with six fraction digits and `Z`, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. A writer MUST write this form and a reader MUST accept it. A timestamp in another form is outside version 1, and a reader MAY refuse the bundle as malformed. The reference reader is more lenient: it accepts any date and time that Python's `datetime.fromisoformat` reads and that ends in `Z`.
+- **JSON** is [RFC 8259](https://www.rfc-editor.org/rfc/rfc8259) JSON. A writer MUST NOT write `NaN`, `Infinity` or `-Infinity`, nor an object with two equal keys. A bundle that holds one is outside version 1, and a reader MAY refuse it as malformed. The reference reader accepts the non-finite numbers and keeps the last of two equal keys.
+- **Numbers.** The canonical encoding spec requires a reader to parse numbers as exact decimals. The reference bundle reader does not do so yet: it parses an integer exactly, but a number with a fraction or an exponent as an IEEE 754 binary64 double. Rows written by this package give the same commitments either way, since every number they hold round-trips through a double. A group text from another writer that holds a decimal a double cannot represent exactly may fail with `COMMITMENT_MISMATCH` in the reference reader, where an exact reader finds it valid. A verifier SHOULD parse numbers exactly; no vector holds such a number.
 - An **integer** is a JSON number without a fraction or exponent. `true` and `false` are not integers.
 - A **stream** is `transaction`, or `activity.<severity>` with the severity as a decimal integer without leading zeros, such as `activity.20`. A **partition** is the name of a partition of an audit table, without a schema.
 - **Failing** means adding a finding of a failure kind to the report, and **noting** means adding a finding of a note kind. Neither stops the verification. Every finding is collected.
@@ -188,7 +190,7 @@ The second line is the canonical encoding of an object with exactly the members 
 
 An extension line belongs to the application: it is signed with the statement and never interpreted. It is non-empty text of at most 1024 bytes of UTF-8, with no control character, format character (Unicode `Cf`, such as a bidi override), surrogate, line separator or paragraph separator, and does not start with `sqlalchemy-audit-trail/`, which is reserved for the package.
 
-Statement version 2 is defined by the erasure-journal change. A reader accepts every statement version up to its own; a checkpoint whose first line is a statement version the reader does not know is malformed.
+A reader accepts every statement version up to its own; a checkpoint whose first line is a statement version the reader does not know is malformed.
 
 ## Malformed bundles
 
@@ -536,12 +538,16 @@ The vectors are under [`docs/spec/vectors/bundle/`](https://github.com/WiktorB20
 | `options` | The inputs: `keys` (verifier keys), `checkpoints` (notes), `key_history` (as in `keys.json`, or `null`), `retention` (severity as text to seconds or `null` for forever, or `null` for none), `transaction_retention` (seconds or `null`), `system_severity`, `require_signatures` and `manifest_sha256` |
 | `expected` | `status`, `anchor`, `verified_to`, `failures` and `notes`, each finding with its `kind` and its fields that are not `null`, without `detail` |
 
-A verifier passes a vector when it gives the same status, anchor and `verified_to`, and the same failures and notes in any order. The keys are Ed25519 keys from fixed seeds, the salts fixed, the timestamps fixed and the zip entries stored, so the files are rebuilt byte for byte by `tests/unit/bundle_vectors.py` (`uv run python -m tests.unit.bundle_vectors`); a test fails when the files differ from what it builds, when a vector does not give its expected report, or when a finding kind a bundle verifier reports has no vector.
+A verifier passes a vector when it gives the same status, anchor and `verified_to`, and the same failures and notes in any order. The keys are Ed25519 keys from fixed seeds, the salts fixed, the timestamps fixed and the zip entries stored (except one deflated entry in `valid-deflated`, whose compressed bytes may differ with another zlib build while its contents do not), so the files are rebuilt byte for byte by `tests/unit/bundle_vectors.py` (`uv run python -m tests.unit.bundle_vectors`); a test fails when the files differ from what it builds, when a vector does not give its expected report, or when a finding kind a bundle verifier reports has no vector.
 
 | Vector | Shows |
 |---|---|
 | `valid` | `VALID`, `ANCHORED`: every block signed, signatures required, a trusted checkpoint in `checkpoints.jsonl`, a host file under a manifest signed by a trusted key |
 | `valid-range` | `VALID`: a scope of one block, resumed from the block before it |
+| `valid-deflated` | `VALID`: as `valid-range`, with `rows.jsonl` deflated |
+| `tables-activity` | `VALID`: the activity table only; the transaction partition is taken as present |
+| `manifest-sha256` | `VALID`: a host file under an unsigned manifest, anchored by the manifest hash given |
+| `manifest-sha256-mismatch` | `MANIFEST_MISMATCH`, `UNANCHORED`: a manifest hash given that is not the manifest's |
 | `prev-mismatch` | `PREV_MISMATCH` |
 | `hash-mismatch` | `HASH_MISMATCH` |
 | `malformed-block` | `MALFORMED_BLOCK`: a seal block that does not start where the last one ended |

@@ -2,13 +2,18 @@
 
 Every input is fixed: Ed25519 keys from fixed seeds (Ed25519 signatures are
 deterministic), salts derived from the row and group, timestamps, and zip
-entries stored uncompressed with a fixed time, so the same code gives the
-same bytes on every machine. Each vector is a bundle (``<name>.zip``) and a
-JSON file (``<name>.json``) with the options to verify it with and the
-findings expected; the expected findings are those ``verify_bundle`` gives,
-checked here against the kinds each vector is built to show.
+entries with a fixed time, so the same code gives the same bytes on every
+machine. Entries are stored, except in ``valid-deflated``, whose deflated
+entry may compress to other bytes with another zlib build; its contents do
+not change. Each vector is a bundle (``<name>.zip``) and a JSON file
+(``<name>.json``) with the options to verify it with and the findings
+expected. The expected findings are those ``verify_bundle`` gives, checked
+here against the kinds each vector is built to show and, for some, the
+fields of a finding.
 
-Regenerate after a deliberate change with::
+The chains, row records and entries come from ``bundle_support``; only the
+fixed salts, the stored zip and the scenarios are here. Regenerate after a
+deliberate change with::
 
     uv run python -m tests.unit.bundle_vectors
 
@@ -26,29 +31,23 @@ import json
 import zipfile
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from audit_trail.integrity import _bundle
 from audit_trail.integrity._block import (
     SealedSegment,
     Segment,
-    SegmentBuilder,
     ack_body,
-    activity_leaf_row,
     activity_stream,
-    block_hash,
     checkpoint_body,
     fork_body,
     genesis_body,
     parse_body,
     retire_body,
     seal_body,
-    transaction_leaf_row,
 )
 from audit_trail.integrity._bundle_verify import verify_bundle
-from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._checkpoint import Checkpoint
 from audit_trail.integrity._codec import b64
 from audit_trail.integrity._commit import (
@@ -56,11 +55,10 @@ from audit_trail.integrity._commit import (
     commitment,
     transaction_groups,
 )
-from audit_trail.integrity._ed25519 import Ed25519Signer
 from audit_trail.integrity._history import KeyHistory, KeyWindow
 from audit_trail.integrity._keys import KeyVerifier
 from audit_trail.integrity._merkle import merkle_root
-from audit_trail.integrity._sign import Signer, sign_block
+from audit_trail.integrity._sign import Signer
 from audit_trail.integrity._verify import (
     FailureKind,
     Finding,
@@ -69,22 +67,28 @@ from audit_trail.integrity._verify import (
     VerificationReport,
     pin,
 )
+from tests.unit import bundle_support as support
+from tests.unit.bundle_support import (
+    ACTIVITIES,
+    ARCHIVE,
+    INFO,
+    OTHER,
+    SEALER,
+    T0,
+    TRANSACTIONS,
+    Chain,
+    jsonl,
+    record,
+    stored,
+)
 
 ROOT = Path(__file__).parents[2]
 DIRECTORY = ROOT / "docs" / "spec" / "vectors" / "bundle"
 
-SEALER = Ed25519Signer.from_seed("audit.example/sealer", bytes(range(32)))
-ARCHIVE = Ed25519Signer.from_seed("audit.example/archive", bytes(range(32, 64)))
-OTHER = Ed25519Signer.from_seed("audit.example/other", bytes(range(64, 96)))
 TRUSTED = [SEALER.vkey, ARCHIVE.vkey]
 
 CHAIN = "00000000-0000-4000-8000-000000000001"
-T0 = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
-CREATED_AT = "2026-03-02T00:00:00.000000Z"
-TRANSACTIONS = "audit_transaction_p2026_03"
-ACTIVITIES = "audit_activity_info_p2026_03"
 SYSTEM_ACTIVITIES = "audit_activity_system_p2026_03"
-INFO = 20
 SYSTEM = 30
 SCRUB_XID = 115
 ERASED = "[erased]"
@@ -230,132 +234,61 @@ def scrub_record(row_id: int, xid: int, rows: int) -> dict[str, Any]:
 
 # -- the chain -------------------------------------------------------------------
 
+Triple = tuple[str, str, dict[str, Any]]
 
-@dataclass
-class Chain:
-    """Blocks and the rows they seal, as bundle records."""
 
-    blocks: list[StoredBlock] = field(default_factory=list)
-    rows: list[dict[str, Any]] = field(default_factory=list)
+def seal(
+    built: Chain,
+    xid_from: int,
+    xid_to: int,
+    rows: Iterable[Triple],
+    signer: Signer | None = SEALER,
+) -> None:
+    """Seal ``(table, partition, row)`` triples into the next block."""
+    built.seal(xid_from, xid_to, signer=signer, rows=rows)
 
-    @property
-    def head(self) -> StoredBlock:
-        return self.blocks[-1]
 
-    def block(self, seq: int) -> StoredBlock:
-        return self.blocks[seq - 1]
-
-    def append(self, kind: str, body: bytes, signer: Signer | None = SEALER) -> None:
-        prev = self.blocks[-1].block_hash if self.blocks else bytes(32)
-        self.blocks.append(stored(len(self.blocks) + 1, kind, body, prev, signer))
-
-    def seal(
-        self,
-        xid_from: int,
-        xid_to: int,
-        rows: Iterable[tuple[str, str, dict[str, Any]]],
-        signer: Signer | None = SEALER,
-    ) -> None:
-        """Seal ``(table, partition, row)`` triples into the next block."""
-        seq = len(self.blocks) + 1
-        builder = SegmentBuilder()
-        records = []
-        for table, partition, row in sorted(
-            rows,
-            key=lambda item: (item[0] != "transaction", item[2]["xid"], item[2]["id"]),
-        ):
-            if table == "transaction":
-                builder.add("transaction", partition, transaction_leaf_row(row))
-            else:
-                builder.add(
-                    activity_stream(row["severity"]), partition, activity_leaf_row(row)
-                )
-            records.append(record(seq, table, partition, row))
-        body = seal_body(CHAIN, seq, xid_from, xid_to, builder.segments())
-        self.append("seal", body, signer)
-        self.rows.extend(records)
-
-    def segments(self, partition: str) -> list[SealedSegment]:
-        found = []
-        for block in self.blocks:
-            if block.kind != "seal":
-                continue
-            for item in parse_body(block.body)["segments"]:
-                if item["partition"] == partition:
-                    root = base64.b64decode(item["root"])
-                    found.append(
-                        SealedSegment(
-                            block.seq,
-                            Segment(item["stream"], partition, item["rows"], root),
-                        )
+def segments(built: Chain, partition: str) -> list[SealedSegment]:
+    found = []
+    for block in built.blocks:
+        if block.kind != "seal":
+            continue
+        for item in parse_body(block.body)["segments"]:
+            if item["partition"] == partition:
+                root = base64.b64decode(item["root"])
+                found.append(
+                    SealedSegment(
+                        block.seq,
+                        Segment(item["stream"], partition, item["rows"], root),
                     )
-        return found
-
-    def retire(
-        self, table: str, partition: str, streams: list[str], signer: Signer | None
-    ) -> None:
-        seq = len(self.blocks) + 1
-        body = retire_body(
-            CHAIN,
-            seq,
-            table=table,
-            partition=partition,
-            streams=streams,
-            upper_bound=T0,
-            retention=None,
-            segments=self.segments(partition),
-        )
-        self.append("retire", body, signer)
+                )
+    return found
 
 
-def stored(
-    seq: int, kind: str, body: bytes, prev: bytes, signer: Signer | None
-) -> StoredBlock:
-    digest = block_hash(prev, body)
-    signature = key_id = alg = None
-    if signer is not None:
-        signature, key_id, alg = sign_block(signer, digest)
-    return StoredBlock(
+def retire(
+    built: Chain, table: str, partition: str, streams: list[str], signer: Signer | None
+) -> None:
+    seq = len(built.blocks) + 1
+    body = retire_body(
+        CHAIN,
         seq,
-        kind,
-        body,
-        prev,
-        digest,
-        T0 + timedelta(minutes=seq),
-        signature,
-        key_id,
-        alg,
+        table=table,
+        partition=partition,
+        streams=streams,
+        upper_bound=T0,
+        retention=None,
+        segments=segments(built, partition),
     )
-
-
-def record(
-    seq: int | None, table: str, partition: str, row: Mapping[str, Any]
-) -> dict[str, Any]:
-    """A row as ``rows.jsonl`` and ``scrubs.jsonl`` hold it."""
-    stream = (
-        "transaction" if table == "transaction" else activity_stream(row["severity"])
-    )
-    return {
-        "seq": seq,
-        "table": table,
-        "stream": stream,
-        "partition": partition,
-        "id": row["id"],
-        "xid": row["xid"],
-        "leaf": _bundle._leaf_text(table, row),
-        "groups": _bundle._group_texts(table, row),
-        "nulls": _bundle._nulls(table, row),
-        "salts": row.get("seal_salts"),
-        "erased": row.get("seal_erased"),
-    }
+    built.append("retire", body, signer)
 
 
 def base(signer: Signer | None = SEALER) -> Chain:
     """Genesis, then two seal blocks of one transaction and one activity row
     each."""
-    built = Chain()
+    built = Chain(chain=CHAIN)
     built.append("genesis", genesis_body(CHAIN, 100), signer)
-    built.seal(
+    seal(
+        built,
         100,
         110,
         [
@@ -364,7 +297,8 @@ def base(signer: Signer | None = SEALER) -> Chain:
         ],
         signer,
     )
-    built.seal(
+    seal(
+        built,
         110,
         120,
         [
@@ -379,9 +313,10 @@ def base(signer: Signer | None = SEALER) -> Chain:
 def with_scrub(recorded: int = 1) -> tuple[Chain, dict[str, Any]]:
     """A chain whose first activity row was scrubbed at ``SCRUB_XID``, the
     scrub's record sealed in block 3; and that record as a bundle record."""
-    built = Chain()
-    built.append("genesis", genesis_body(CHAIN, 100))
-    built.seal(
+    built = Chain(chain=CHAIN)
+    built.append("genesis", genesis_body(CHAIN, 100), SEALER)
+    seal(
+        built,
         100,
         110,
         [
@@ -390,7 +325,8 @@ def with_scrub(recorded: int = 1) -> tuple[Chain, dict[str, Any]]:
         ],
     )
     scrub = scrub_record(3, SCRUB_XID, recorded)
-    built.seal(
+    seal(
+        built,
         110,
         120,
         [
@@ -420,15 +356,7 @@ def checkpoint(
     signer: Signer | None = ARCHIVE,
     block_hash: bytes | None = None,
 ) -> Checkpoint:
-    block = built.block(seq)
-    statement = Checkpoint(
-        CHAIN,
-        seq,
-        block.block_hash if block_hash is None else block_hash,
-        120,
-        block.sealed_at,
-    )
-    return statement if signer is None else statement.signed([signer])
+    return support.checkpoint(built, seq, signer, block_hash=block_hash)
 
 
 # -- bundles ---------------------------------------------------------------------
@@ -446,15 +374,13 @@ def entries(
     checkpoints: Iterable[Checkpoint] = (),
     recorded: Iterable[tuple[int, Checkpoint]] = (),
     hosts: Mapping[str, bytes] | None = None,
+    tables: Iterable[str] = ("activity", "transaction"),
     key_ids: Iterable[str] = (),
     history: Mapping[str, Any] | None = None,
 ) -> dict[str, bytes]:
-    """The entries of a bundle of blocks ``first`` to ``last``, in order.
-
-    ``through`` is the last block written to ``blocks.jsonl`` when it is not
-    ``last``. ``rows`` defaults to every row the seal blocks in scope seal;
-    ``scrubs`` to the records of those rows' stamps that ``rows`` hold.
-    """
+    """``bundle_support.entries``, with what an export would hold by default:
+    ``scrubs`` the records of the stamps of ``rows`` that ``rows`` hold, and
+    ``keys.json`` every key id that signed a block or a checkpoint."""
     last = built.head.seq if last is None else last
     through = last if through is None else through
     previous = first - 1 if first > 1 else None
@@ -471,83 +397,83 @@ def entries(
             and '"verb":"audit.scrubbed"' in (r["leaf"] or "")
             and r["xid"] in stamps
         ]
+    retired = list(retired)
+    checkpoints, recorded = list(checkpoints), list(recorded)
     signed = {b.key_id for b in (*blocks, *retired) if b.key_id is not None}
-    recorded = list(recorded)
     for given in (*checkpoints, *(c for _seq, c in recorded)):
         signed.update(s.key_id for s in given.signatures)
-    found: dict[str, bytes] = {
-        "header.json": canonical(
-            {
-                "bundle_version": 1,
-                "stream_type": "audit",
-                "chain": CHAIN,
-                "scope": {
-                    "first": first,
-                    "last": last,
-                    "previous": previous,
-                    "time": None,
-                },
-                "tables": ["activity", "transaction"],
-                "created_at": CREATED_AT,
-            }
-        ),
-        "blocks.jsonl": lines(_bundle._block_record(b) for b in blocks),
-        "retired.jsonl": lines(_bundle._block_record(b) for b in retired),
-        "rows.jsonl": lines(rows),
-        "scrubs.jsonl": lines(sorted(scrubs, key=lambda r: (r["xid"], r["id"]))),
-        "checkpoints.jsonl": lines(
-            [
-                *(
-                    {"source": "given", "block": None, "note": c.to_note()}
-                    for c in checkpoints
-                ),
-                *(
-                    {"source": "chain", "block": seq, "note": c.to_note()}
-                    for seq, c in recorded
-                ),
-            ]
-        ),
-        "keys.json": canonical(
-            {"key_ids": sorted({*signed, *key_ids}), "history": history}
-        ),
-    }
-    for name, data in (hosts or {}).items():
-        found[f"host/{name}"] = data
-    return found
-
-
-def lines(records: Iterable[Mapping[str, Any]]) -> bytes:
-    return b"".join(canonical(r) + b"\n" for r in records)
+    return support.entries(
+        built,
+        first=first,
+        last=last,
+        through=through,
+        rows=rows,
+        retired=retired,
+        scrubs=sorted(scrubs, key=lambda r: (r["xid"], r["id"])),
+        checkpoints=[
+            *(
+                {"source": "given", "block": None, "note": c.to_note()}
+                for c in checkpoints
+            ),
+            *(
+                {"source": "chain", "block": seq, "note": c.to_note()}
+                for seq, c in recorded
+            ),
+        ],
+        hosts=hosts,
+        tables=tables,
+        key_ids={*signed, *key_ids},
+        history=history,
+    )
 
 
 def manifest(found: Mapping[str, bytes], signer: Signer | None = None) -> str:
-    listed = [
-        (name, hashlib.sha256(data).digest(), len(data)) for name, data in found.items()
-    ]
-    return _bundle._manifest(CHAIN, listed, signer)
+    return support.manifest_over(found, signer, CHAIN)
 
 
-def pack(found: Mapping[str, bytes], note: str) -> bytes:
+def pack(found: Mapping[str, bytes], note: str, deflated: Iterable[str] = ()) -> bytes:
     """A zip of the entries and the manifest note, byte for byte the same on
-    every run: stored, not deflated, with fixed times and attributes."""
+    every run: stored (or deflated, for the names given), with fixed times and
+    attributes."""
+    deflated = set(deflated)
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as archive:
         for name, data in (*found.items(), ("manifest.note", note.encode())):
             info = zipfile.ZipInfo(name, date_time=_ZIP_TIME)
-            info.compress_type = zipfile.ZIP_STORED
+            info.compress_type = (
+                zipfile.ZIP_DEFLATED if name in deflated else zipfile.ZIP_STORED
+            )
             info.create_system = 3
             info.external_attr = 0o644 << 16
             archive.writestr(info, data)
     return out.getvalue()
 
 
-def bundle(found: Mapping[str, bytes], signer: Signer | None = None) -> bytes:
+def bundle(
+    found: Mapping[str, bytes],
+    signer: Signer | None = None,
+    deflated: Iterable[str] = (),
+) -> bytes:
     """Pack the entries with a manifest over them."""
-    return pack(found, manifest(found, signer))
+    return pack(found, manifest(found, signer), deflated)
 
 
-def jsonl(data: bytes) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in data.splitlines()]
+def zip_entries(data: bytes) -> list[tuple[object, ...]]:
+    """What a zip holds, whatever bytes its deflated entries compress to."""
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return [
+            (
+                info.filename,
+                info.compress_type,
+                info.date_time,
+                info.external_attr,
+                info.create_system,
+                info.CRC,
+                info.file_size,
+                archive.read(info),
+            )
+            for info in archive.infolist()
+        ]
 
 
 # -- vectors ---------------------------------------------------------------------
@@ -574,6 +500,8 @@ class Vector:
     data: bytes
     options: Options
     shows: frozenset[FailureKind | NoteKind]
+    pins: tuple[dict[str, Any], ...] = ()
+    """Fields some finding of the report must have, each with its kind."""
 
 
 def run(data: bytes, options: Mapping[str, Any]) -> VerificationReport:
@@ -643,10 +571,18 @@ def vectors() -> list[Vector]:
         description: str,
         data: bytes,
         shows: Iterable[FailureKind | NoteKind] = (),
+        pins: Iterable[dict[str, Any]] = (),
         **options: Any,
     ) -> None:
         found.append(
-            Vector(name, description, data, Options(**options), frozenset(shows))
+            Vector(
+                name,
+                description,
+                data,
+                Options(**options),
+                frozenset(shows),
+                tuple(pins),
+            )
         )
 
     built = base()
@@ -698,7 +634,7 @@ def vectors() -> list[Vector]:
     )
 
     bent = base()
-    bent.append("seal", seal_body(CHAIN, 4, 125, 130, []))
+    bent.append("seal", seal_body(CHAIN, 4, 125, 130, []), SEALER)
     add(
         file_name(F.MALFORMED_BLOCK),
         "Block 4 is a seal block that does not start where block 3 ended.",
@@ -778,6 +714,16 @@ def vectors() -> list[Vector]:
         "segment no longer has its root.",
         bundle(entries(built, rows=rows)),
         [F.ROOT_MISMATCH],
+        pins=[
+            {
+                "kind": "ROOT_MISMATCH",
+                "seq": 2,
+                "table": "transaction",
+                "partition": TRANSACTIONS,
+                "stream": "transaction",
+                "count": 1,
+            }
+        ],
     )
 
     add(
@@ -792,6 +738,17 @@ def vectors() -> list[Vector]:
             )
         ),
         [F.ROW_COUNT_MISMATCH],
+        pins=[
+            {
+                "kind": "ROW_COUNT_MISMATCH",
+                "seq": 3,
+                "table": "activity",
+                "partition": ACTIVITIES,
+                "stream": activity_stream(INFO),
+                "count": 0,
+                "root": b64(merkle_root([])),
+            }
+        ],
     )
 
     add(
@@ -804,6 +761,15 @@ def vectors() -> list[Vector]:
             )
         ),
         [F.SEGMENT_MISSING],
+        pins=[
+            {
+                "kind": "SEGMENT_MISSING",
+                "seq": 2,
+                "partition": TRANSACTIONS,
+                "stream": "transaction",
+                "count": 2,
+            }
+        ],
     )
 
     rows = jsonl(entries(built)["rows.jsonl"])
@@ -816,11 +782,11 @@ def vectors() -> list[Vector]:
         [F.COMMITMENT_MISMATCH],
     )
 
-    bare = Chain()
-    bare.append("genesis", genesis_body(CHAIN, 100))
+    bare = Chain(chain=CHAIN)
+    bare.append("genesis", genesis_body(CHAIN, 100), SEALER)
     unsealed = transaction(1, 101)
     unsealed["seal_commitments"] = unsealed["seal_salts"] = None
-    bare.seal(100, 110, [("transaction", TRANSACTIONS, unsealed)])
+    seal(bare, 100, 110, [("transaction", TRANSACTIONS, unsealed)])
     add(
         file_name(F.COMMITMENT_MISSING),
         "Block 2 seals a transaction row whose seal_commitments is null.",
@@ -857,7 +823,7 @@ def vectors() -> list[Vector]:
     )
 
     receipt, _ = with_scrub()
-    receipt.retire("activity", SYSTEM_ACTIVITIES, [activity_stream(SYSTEM)], SEALER)
+    retire(receipt, "activity", SYSTEM_ACTIVITIES, [activity_stream(SYSTEM)], SEALER)
     add(
         file_name(N.ERASED_RECEIPT_RETIRED),
         "The partition holding the scrub's record was retired (block 4), so the "
@@ -886,7 +852,7 @@ def vectors() -> list[Vector]:
     # -- retire blocks --
 
     retired = base()
-    retired.retire("transaction", TRANSACTIONS, ["transaction"], SEALER)
+    retire(retired, "transaction", TRANSACTIONS, ["transaction"], SEALER)
     without = _drop(retired.rows, lambda r: r["table"] == "transaction")
     add(
         file_name(N.RETIRED),
@@ -900,6 +866,15 @@ def vectors() -> list[Vector]:
         "was retired while still inside it.",
         bundle(entries(retired, rows=without)),
         [F.RETIRED_EARLY, N.RETIRED],
+        pins=[
+            {
+                "kind": "RETIRED_EARLY",
+                "seq": 4,
+                "table": "transaction",
+                "partition": TRANSACTIONS,
+                "stream": "transaction",
+            }
+        ],
         retention={str(INFO): 365 * 86400},
     )
 
@@ -926,7 +901,8 @@ def vectors() -> list[Vector]:
             ),
             signer,
         )
-        forked.seal(
+        seal(
+            forked,
             120,
             130,
             [
@@ -963,6 +939,7 @@ def vectors() -> list[Vector]:
             waives=[pin(gone)],
             reason="row deleted by an operator, see the incident report",
         ),
+        SEALER,
     )
     add(
         file_name(N.ACKNOWLEDGED),
@@ -983,7 +960,9 @@ def vectors() -> list[Vector]:
 
     noted_head = base()
     head_note = checkpoint(noted_head, 3)
-    noted_head.append("checkpoint", checkpoint_body(CHAIN, 4, 120, head_note.to_note()))
+    noted_head.append(
+        "checkpoint", checkpoint_body(CHAIN, 4, 120, head_note.to_note()), SEALER
+    )
     add(
         "recorded-checkpoint-before-scope",
         "A bundle of block 4, a checkpoint block that records a checkpoint of "
@@ -1020,6 +999,41 @@ def vectors() -> list[Vector]:
         pack(changed_host, manifest(signed, ARCHIVE)),
         [F.MANIFEST_MISMATCH],
     )
+
+    digest = hashlib.sha256(manifest(hosted).encode()).hexdigest()
+    add(
+        "manifest-sha256",
+        "A host file under an unsigned manifest, anchored by the manifest's "
+        "SHA-256 given as manifest_sha256.",
+        bundle(hosted),
+        manifest_sha256=digest,
+    )
+    add(
+        "manifest-sha256-mismatch",
+        "As manifest-sha256, with a manifest_sha256 that is not the manifest's: "
+        "the manifest does not match, and does not anchor the host file.",
+        bundle(hosted),
+        [F.MANIFEST_MISMATCH, N.UNANCHORED],
+        manifest_sha256=bytes(32).hex(),
+    )
+    add(
+        "valid-deflated",
+        "As valid-range, with rows.jsonl deflated instead of stored.",
+        bundle(entries(built, first=3), deflated=["rows.jsonl"]),
+    )
+    add(
+        "tables-activity",
+        "A bundle of the activity table only: the header's tables are "
+        '["activity"], and the transaction partition sealed in scope is taken as '
+        "present.",
+        bundle(
+            entries(
+                built,
+                tables=["activity"],
+                rows=_drop(built.rows, lambda r: r["table"] == "transaction"),
+            )
+        ),
+    )
     return found
 
 
@@ -1035,11 +1049,16 @@ def build() -> dict[str, bytes]:
                 f"vector {vector.name} shows {sorted(shown)}, built to show "
                 f"{sorted(vector.shows)}"
             )
+        wanted = expected(report)
+        findings = [*wanted["failures"], *wanted["notes"]]
+        for fields in vector.pins:
+            if not any(fields.items() <= f.items() for f in findings):
+                raise AssertionError(f"vector {vector.name} has no finding {fields}")
         document = {
             "description": vector.description,
             "bundle": f"{vector.name}.zip",
             "options": options,
-            "expected": expected(report),
+            "expected": wanted,
         }
         files[f"{vector.name}.zip"] = vector.data
         files[f"{vector.name}.json"] = (
