@@ -156,10 +156,10 @@ def export_checkpoint(
         replication_timeout: How long to wait for that.
         extensions: The application's own lines, added after the statement
             and signed with it; ``Checkpoint.extensions`` gives them back.
-            Each is non-empty, at most 1024 bytes of
-            UTF-8, without control characters, and does not start with
-            ``sqlalchemy-audit-trail/``. They are not
-            stored in the block: keep them with the checkpoint.
+            Each is non-empty, at most 1024 bytes of UTF-8, without control
+            or format characters or line breaks, and does not start with
+            ``sqlalchemy-audit-trail/``. They are not stored in the block:
+            keep them with the checkpoint.
 
     Returns:
         The checkpoint, signed by ``signer`` if given.

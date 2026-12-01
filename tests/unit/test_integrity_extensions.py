@@ -15,14 +15,18 @@ from typing import Any
 import pytest
 
 from audit_trail.integrity._checkpoint import (
+    HEADER,
     MAX_EXTENSION_LENGTH,
+    RESERVED_PREFIX,
     Checkpoint,
     check_extension,
 )
+from audit_trail.integrity._codec import context
 from audit_trail.integrity._ecdsa import EcdsaP256Signer
 from audit_trail.integrity._ed25519 import Ed25519Signer, Ed25519Verifier
 from audit_trail.integrity._keys import KeyVerifier
 from audit_trail.integrity._note import NoteError
+from audit_trail.integrity._sign import BLOCK_SIGNATURE_CONTEXT
 
 VECTOR_DIR = Path(__file__).parent.parent / "fixtures" / "integrity" / "vectors"
 NOTES: dict[str, Any] = json.loads((VECTOR_DIR / "notes.json").read_text())
@@ -119,6 +123,9 @@ BAD_LINES = [
     "a\x85b",
     "a\u2028b",
     "a\u2029b",
+    "example/ok: \u202egnp.exe",
+    "example/ok: a\u200bb",
+    "\ufeffexample/bom: x",
     "x" * (MAX_EXTENSION_LENGTH + 1),
     "\u00e9" * (MAX_EXTENSION_LENGTH // 2 + 1),
     "sqlalchemy-audit-trail/journal: x",
@@ -131,6 +138,9 @@ BAD_IDS = [
     "C1",
     "line separator",
     "paragraph separator",
+    "bidi override",
+    "zero-width space",
+    "byte order mark",
     "too long",
     "too many bytes",
     "reserved",
@@ -188,3 +198,9 @@ def test_a_statement_of_no_known_version_is_malformed(text: str) -> None:
     with pytest.raises(NoteError) as info:
         Checkpoint.from_note(text)
     assert info.value.reason == "MALFORMED"
+
+
+def test_the_reserved_prefix_covers_every_package_line() -> None:
+    assert HEADER.startswith(RESERVED_PREFIX)
+    assert context("anything").decode().startswith(RESERVED_PREFIX)
+    assert BLOCK_SIGNATURE_CONTEXT.decode().startswith(RESERVED_PREFIX)

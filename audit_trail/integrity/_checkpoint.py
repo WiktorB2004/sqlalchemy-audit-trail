@@ -20,8 +20,10 @@ checkpoint only from an incarnation before its own, never one taken after
 it. A new field of the package means a new statement version, with its own
 first line and its own number of lines; readers accept every version up to
 theirs, so a checkpoint keeps reading after an upgrade. The lines after the
-statement belong to the application (``check_extension``): signed with the
-rest of the text, never read by ``verify``. Lines starting with
+statement belong to the application (``export_checkpoint``'s
+``extensions``): signed with the rest of the text, never read by
+``verify``. Each is non-empty, at most 1024 bytes of UTF-8, without control
+or invisible format characters or line breaks, and lines starting with
 ``sqlalchemy-audit-trail/`` are reserved for the package.
 
 It travels as a C2SP signed note (``_note``), so existing note tooling can
@@ -44,6 +46,7 @@ from typing import Any
 from audit_trail.integrity._block import FORMAT_VERSION
 from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._codec import (
+    NAMESPACE,
     b64,
     context,
     decode_strict,
@@ -64,7 +67,7 @@ from audit_trail.integrity._sign import SignatureVerifier, Signer
 HEADER = context("checkpoint").decode()
 """First line of a version 1 statement, the current one."""
 
-RESERVED_PREFIX = "sqlalchemy-audit-trail/"
+RESERVED_PREFIX = NAMESPACE
 """Extension lines may not start with this: such lines are the package's."""
 
 MAX_EXTENSION_LENGTH = 1024
@@ -87,7 +90,8 @@ class Checkpoint:
             then the number of the newest fork block's.
         signatures: The note's signature lines; empty when unsigned.
         extensions: The application's lines after the statement, signed
-            with it, in order (``check_extension``).
+            with it, in order; see ``export_checkpoint``'s ``extensions``
+            for what a line may hold.
 
     Raises:
         ValueError: An extension line is not valid.
@@ -178,17 +182,21 @@ def check_extension(line: str) -> None:
     """Refuse a line an application may not add to a checkpoint.
 
     An extension line is non-empty text of at most ``MAX_EXTENSION_LENGTH``
-    UTF-8 bytes, with no control character (C0, DEL or C1) and no line or
-    paragraph separator, and does not start with ``RESERVED_PREFIX``.
+    UTF-8 bytes, with no control character (C0, DEL or C1), no line or
+    paragraph separator, no surrogate and no format character, and does not
+    start with ``RESERVED_PREFIX``. Format characters (Unicode ``Cf``: bidi
+    overrides such as U+202E, zero-width characters, the soft hyphen) are
+    refused because they hide or reorder text in a log or a terminal, and a
+    signed line should read as what it says.
 
     Raises:
         ValueError: The line is not one.
     """
     if not isinstance(line, str) or not line:
         raise ValueError("an extension line is non-empty text")
-    if any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") for c in line):
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in line):
         raise ValueError(
-            f"extension line {line!r} has a control character or a line break"
+            f"extension line {line!r} has a control or format character or a line break"
         )
     if len(line.encode()) > MAX_EXTENSION_LENGTH:
         raise ValueError(
@@ -227,25 +235,24 @@ def _malformed(why: str) -> NoteError:
 
 def _statement_v1(lines: list[str]) -> Checkpoint:
     """The checkpoint of a version 1 statement: the header and one JSON line."""
-    malformed = _malformed
     try:
         fields: Any = json.loads(lines[1])
     except ValueError:
-        raise malformed("the statement is not JSON") from None
+        raise _malformed("the statement is not JSON") from None
     if not isinstance(fields, dict) or sorted(fields) != list(_FIELDS):
-        raise malformed("the statement has other fields")
+        raise _malformed("the statement has other fields")
     if fields["v"] != FORMAT_VERSION:
-        raise malformed("unknown format version")
+        raise _malformed("unknown format version")
     chain, seq, xid_to = fields["chain"], fields["seq"], fields["xid_to"]
     incarnation = fields["incarnation"]
     if not isinstance(chain, str) or not all(
         is_int(value) for value in (seq, xid_to, incarnation)
     ):
-        raise malformed("chain, seq, xid_to or incarnation has the wrong type")
+        raise _malformed("chain, seq, xid_to or incarnation has the wrong type")
     block_hash = decode_strict(fields["block_hash"], 32)
     sealed_at = parse_rfc3339(fields["sealed_at"])
     if block_hash is None or sealed_at is None or seq < 1 or incarnation < 1:
-        raise malformed("block_hash, sealed_at, seq or incarnation is invalid")
+        raise _malformed("block_hash, sealed_at, seq or incarnation is invalid")
     return Checkpoint(chain, seq, block_hash, xid_to, sealed_at, incarnation)
 
 
