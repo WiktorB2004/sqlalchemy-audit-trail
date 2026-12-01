@@ -61,6 +61,7 @@ from audit_trail.integrity._block import (
     transaction_leaf_row,
 )
 from audit_trail.integrity._sign import Signer, sign_block
+from audit_trail.integrity._types import read_exactly
 from audit_trail.tables import AuditTables
 
 DEFAULT_MAX_ROWS = 50_000
@@ -809,7 +810,7 @@ def leaf_rows(
         statement = (
             select(
                 literal_column("tableoid", BigInteger).label("tableoid"),
-                *(table.c[name] for name in columns),
+                *(read_exactly(table.c[name]) for name in columns),
             )
             .where(xid >= lower, xid < upper, *(windows or {}).get(table.name, []))
             .order_by(xid, table.c.id)

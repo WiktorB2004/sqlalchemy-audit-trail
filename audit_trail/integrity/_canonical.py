@@ -15,7 +15,10 @@ written differently.
   is ``10000000000000000``, ``1.50`` is ``1.5``. JSONB reads ``-0.0`` back as
   ``0`` and an integral float of 1e16 or more as an int, and both give the
   same text. A number written with more than ``MAX_INT_DIGITS`` digits is
-  refused, and so is a value nested deeper than Python's recursion limit.
+  refused, whatever ``sys.set_int_max_str_digits()`` says.
+- An array or object nested deeper than ``MAX_DEPTH`` levels is refused; the
+  top-level value is at depth 1. The encoder does not recurse, so the limit
+  does not depend on the caller's stack or the recursion limit.
 - An object's keys are sorted by their UTF-16 code units, as in JCS.
 - No whitespace anywhere; the result is UTF-8.
 
@@ -25,19 +28,38 @@ never an edit of the existing one.
 
 from __future__ import annotations
 
+import json
 import math
-import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from decimal import Decimal
 from json.encoder import encode_basestring
 from operator import itemgetter
+from typing import Any
 
-MAX_INT_DIGITS = sys.int_info.default_max_str_digits
-"""Most digits of an encoded int or ``Decimal``, Python's default ``str()`` limit.
+MAX_INT_DIGITS = 4300
+"""Most digits of an encoded number, a fixed limit of the format.
 
-It is 4300 on every supported Python; a test pins it, since a change would
-change which values have an encoding.
+It equals Python's default ``str()`` limit for ints, but does not follow
+``sys.set_int_max_str_digits()``: a host that lowers that setting still gets
+the same encoding.
 """
+
+MAX_DEPTH = 256
+"""Most levels of arrays and objects nested in one another.
+
+The top-level value is at depth 1, and the elements and member values of a
+value at depth ``d`` are at depth ``d + 1``. An array or object at a depth
+over ``MAX_DEPTH`` is refused, even an empty one; a value of another kind is
+never refused for its depth. So 256 nested arrays encode, 257 do not.
+"""
+
+_INT_LIMIT = 10**MAX_INT_DIGITS
+# An int below 2**2126 has at most 640 digits. sys.set_int_max_str_digits()
+# takes 0 (no limit) or at least 640, so str() always converts such an int,
+# and int() always reads text of at most 640 characters.
+_STR_SAFE_BITS = 2126
+_STR_SAFE_DIGITS = 640
+_DONE = object()
 
 
 class CanonicalEncodingError(ValueError):
@@ -61,27 +83,83 @@ def canonical(value: object) -> bytes:
     Raises:
         CanonicalEncodingError: The value or a nested one has another type, is
             a non-finite number, a number of more than ``MAX_INT_DIGITS``
-            digits, a string holding ``\\u0000`` or a lone surrogate, or is
-            nested deeper than the recursion limit.
+            digits, a string holding ``\\u0000`` or a lone surrogate, or an
+            array or object nested more than ``MAX_DEPTH`` levels deep.
     """
     parts: list[str] = []
-    try:
-        _encode(value, parts)
-    except RecursionError:
-        raise CanonicalEncodingError(
-            "cannot encode a value nested this deeply"
-        ) from None
+    _encode(value, parts)
     return "".join(parts).encode()
 
 
+def loads_exact(text: str | bytes) -> Any:
+    """Parse JSON text, reading every number exactly.
+
+    The reader the spec asks for: stored JSON is read with this before it is
+    encoded. A number with a fraction or an exponent is a ``Decimal``, never a
+    binary64 float, so ``0.1234567890123456789`` keeps every digit. An
+    integer is an ``int``, converted without ``str()``, so a host's
+    ``sys.set_int_max_str_digits()`` does not apply; one of more than
+    ``MAX_INT_DIGITS`` digits is read as a ``Decimal`` instead, which
+    ``canonical`` refuses, rather than spending quadratic time on it.
+
+    Args:
+        text: JSON text, such as PostgreSQL's text of a ``jsonb`` value.
+
+    Returns:
+        The parsed value, with ``dict``, ``list``, ``str``, ``int``,
+        ``Decimal``, ``bool`` and ``None``.
+
+    Raises:
+        ValueError: The text is not JSON.
+        CanonicalEncodingError: The text nests deeper than the parser can go.
+    """
+    try:
+        return json.loads(text, parse_float=Decimal, parse_int=_exact_int)
+    except RecursionError:
+        raise CanonicalEncodingError("cannot read a value nested this deeply") from None
+
+
+def _exact_int(text: str) -> int | Decimal:
+    if len(text) <= _STR_SAFE_DIGITS:
+        return int(text)
+    exact = Decimal(text)
+    if len(text) - text.startswith("-") > MAX_INT_DIGITS:
+        return exact
+    # Decimal to int converts the digits directly, not through int(str).
+    return int(exact)
+
+
 def _encode(value: object, parts: list[str]) -> None:
+    # A loop over a stack of the open arrays and objects, not recursion, so
+    # the depth limit is the same however deep the caller's stack is.
+    open_values: list[Iterator[object]] = []
+    while True:
+        inner = _write(value, parts)
+        if inner is not None:
+            if len(open_values) == MAX_DEPTH:
+                raise CanonicalEncodingError(
+                    f"cannot encode a value nested more than {MAX_DEPTH} levels deep"
+                )
+            open_values.append(inner)
+        # The next value to write: the next one of the innermost open array or
+        # object, closing each one that has no values left.
+        while open_values:
+            value = next(open_values[-1], _DONE)
+            if value is not _DONE:
+                break
+            open_values.pop()
+        else:
+            return
+
+
+def _write(value: object, parts: list[str]) -> Iterator[object] | None:
+    """Write a value, or open an array or object and return its values."""
     # Most values of a leaf are exactly str or dict: skip the match for them.
     if type(value) is str:
         parts.append(_string(value))
-        return
+        return None
     if type(value) is dict:
-        _object(value, parts)
-        return
+        return _object(value, parts)
     match value:
         case None:
             parts.append("null")
@@ -100,25 +178,28 @@ def _encode(value: object, parts: list[str]) -> None:
                 raise CanonicalEncodingError("cannot encode a non-finite Decimal")
             parts.append(_decimal(value))
         case Mapping():
-            _object(value, parts)
+            return _object(value, parts)
         case list() | tuple():
-            _array(value, parts)
+            return _array(value, parts)
         case _:
             raise CanonicalEncodingError(
                 f"cannot encode a value of type {type(value).__qualname__}"
             )
+    return None
 
 
 def _int(value: int) -> str:
-    try:
-        text = str(int(value))
-    except ValueError:  # over sys.get_int_max_str_digits()
-        text = ""
-    if not text or len(text.lstrip("-")) > MAX_INT_DIGITS:
+    value = int(value)  # a plain int, for subclasses such as IntEnum
+    if value.bit_length() <= _STR_SAFE_BITS:
+        return str(value)
+    if not -_INT_LIMIT < value < _INT_LIMIT:
         raise CanonicalEncodingError(
             f"cannot encode an int of more than {MAX_INT_DIGITS} digits"
         )
-    return text
+    # Decimal(int) converts the int's binary digits, and format() writes the
+    # Decimal's own: neither goes through str(int), so neither obeys
+    # sys.set_int_max_str_digits().
+    return format(Decimal(value), "f")
 
 
 def _decimal(value: Decimal) -> str:
@@ -167,7 +248,7 @@ def _string(value: str) -> str:
     return encode_basestring(value)
 
 
-def _object(value: Mapping[object, object], parts: list[str]) -> None:
+def _object(value: Mapping[object, object], parts: list[str]) -> Iterator[object]:
     keys: list[tuple[str, str]] = []
     ascii_keys = True
     for key in value:
@@ -183,13 +264,20 @@ def _object(value: Mapping[object, object], parts: list[str]) -> None:
         keys.sort(key=_first)
     else:
         keys.sort(key=_utf16)
+    return _members(value, keys, parts)
+
+
+def _members(
+    value: Mapping[object, object], keys: list[tuple[str, str]], parts: list[str]
+) -> Iterator[object]:
+    # Runs from the first next(), right after the object is opened.
     parts.append("{")
     for index, (key, encoded) in enumerate(keys):
         if index:
             parts.append(",")
         parts.append(encoded)
         parts.append(":")
-        _encode(value[key], parts)
+        yield value[key]
     parts.append("}")
 
 
@@ -200,10 +288,11 @@ def _utf16(item: tuple[str, str]) -> bytes:
     return item[0].encode("utf-16-be")
 
 
-def _array(value: Sequence[object], parts: list[str]) -> None:
+def _array(value: Sequence[object], parts: list[str]) -> Iterator[object]:
+    # Runs from the first next(), right after the array is opened.
     parts.append("[")
     for index, item in enumerate(value):
         if index:
             parts.append(",")
-        _encode(item, parts)
+        yield item
     parts.append("]")

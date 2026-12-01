@@ -8,6 +8,7 @@ one kind of failure.
 from __future__ import annotations
 
 import base64
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -311,6 +312,46 @@ def test_rows_before_genesis_and_after_the_last_seal_are_noted(
 
 
 # -- one tamper per kind -------------------------------------------------------
+
+
+LONG_DECIMAL = "0.1234567890123456789012345678901234567890"
+LONG_INT = "7" * 700
+
+
+@pytest.fixture
+def low_int_limit() -> Iterator[None]:
+    # The lowest limit Python allows, as a host may set it.
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(640)
+    yield
+    sys.set_int_max_str_digits(previous)
+
+
+def test_stored_numbers_are_read_exactly(env: Env, low_int_limit: None) -> None:
+    # Another writer stored numbers a double cannot hold and an int longer
+    # than the host's digit limit, in a part of data the leaf covers.
+    with env.trail.context(ANN), env.factory() as session:
+        env.trail.log(session, VerifyEvent.NOTED, payload={"n": 2})
+        session.commit()
+    activity = table_name(env, "activity")
+    execute(
+        env,
+        f"UPDATE {activity} SET data = data || CAST(:extra AS jsonb) "
+        f"WHERE id = (SELECT max(id) FROM {activity})",
+        extra=f'{{"exact": [{LONG_DECIMAL}, {LONG_INT}, -{LONG_INT}]}}',
+    )
+    seal(env)
+    assert_valid(env)
+    # A change in the 30th fraction digit is lost in a double; read exactly,
+    # it changes the leaf.
+    changed = LONG_DECIMAL[:31] + "9" + LONG_DECIMAL[32:]
+    execute(
+        env,
+        f"UPDATE {activity} SET data = jsonb_set(data, '{{exact,0}}', "
+        f"CAST(:changed AS jsonb)) WHERE id = (SELECT max(id) FROM {activity})",
+        changed=changed,
+    )
+    assert failed(run(env)) == {FailureKind.ROOT_MISMATCH}
 
 
 def test_a_changed_sealed_column_is_root_mismatch(env: Env) -> None:
