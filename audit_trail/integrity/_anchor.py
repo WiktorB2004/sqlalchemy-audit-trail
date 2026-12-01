@@ -580,16 +580,29 @@ async def arecord_checkpoint(
 
 
 def recorded_notes(
-    connection: Connection, block: Table, after: int
+    connection: Connection,
+    block: Table,
+    after: int,
+    *,
+    own_transactions: bool = False,
 ) -> Iterator[tuple[int, str]]:
     """``(seq, note)`` of each checkpoint block after ``after`` holding a note.
 
-    In the caller's transaction.
+    In the caller's transaction, or in short ``READ ONLY`` ones of its own
+    with ``own_transactions``. A body that does not parse holds no note:
+    ``verify()`` reports it, and it records no checkpoint.
     """
     for stored in read_blocks(
-        connection, block, after=after, kinds=("checkpoint",), own_transactions=False
+        connection,
+        block,
+        after=after,
+        kinds=("checkpoint",),
+        own_transactions=own_transactions,
     ):
-        note = parse_body(stored.body).get("note")
+        try:
+            note = parse_body(stored.body).get("note")
+        except (UnicodeDecodeError, ValueError):
+            continue
         if isinstance(note, str):
             yield stored.seq, note
 

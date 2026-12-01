@@ -591,3 +591,14 @@ def test_rows_of_one_block_are_paged(env: Env, tmp_path: Path) -> None:
     paged = export(env, tmp_path, BlockRange(1, head(env)), chunk_rows=1)
     assert paged.files["rows.jsonl"] == whole.files["rows.jsonl"]
     assert paged.files["scrubs.jsonl"] == whole.files["scrubs.jsonl"]
+
+
+@pytest.mark.parametrize("body", [b'{"v":1,"kind":"genesis"}', b"\xff"])
+def test_a_genesis_block_without_a_chain_is_refused(
+    env: Env, tmp_path: Path, body: bytes
+) -> None:
+    block = block_table(env.trail.tables)
+    with env.engine.begin() as conn:
+        conn.execute(update(block).where(block.c.seq == 1).values(body=body))
+    with pytest.raises(ValueError, match="the genesis block names no chain"):
+        export_bundle(env.engine, env.trail.tables, io.BytesIO(), BlockRange(1, 1))

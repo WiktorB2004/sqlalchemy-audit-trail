@@ -134,13 +134,12 @@ from sqlalchemy import (
 
 from audit_trail import _pg
 from audit_trail.integrity import _schema
+from audit_trail.integrity._anchor import recorded_notes
 from audit_trail.integrity._block import (
     TRANSACTION_STREAM,
-    activity_leaf_row,
     activity_stream,
     parse_body,
     parse_segments,
-    transaction_leaf_row,
 )
 from audit_trail.integrity._canonical import CanonicalEncodingError, canonical
 from audit_trail.integrity._checkpoint import Checkpoint
@@ -149,6 +148,7 @@ from audit_trail.integrity._commit import activity_groups, transaction_groups
 from audit_trail.integrity._history import KeyHistory
 from audit_trail.integrity._note import sign_note
 from audit_trail.integrity._read import keyset_rows, read_blocks
+from audit_trail.integrity._schema import DEFAULT_CHUNK_ROWS
 from audit_trail.integrity._seal import block_table, leaf_partitions, window_clause
 from audit_trail.integrity._sign import Signer
 from audit_trail.integrity._types import Xid8
@@ -160,6 +160,7 @@ from audit_trail.integrity._verify import (
     Seal,
     StoredBlock,
     Verifier,
+    leaf_text,
     stamp_xid,
 )
 from audit_trail.tables import AuditTables
@@ -176,8 +177,6 @@ STREAM_TYPE = "audit"
 MANIFEST_HEADER = "sqlalchemy-audit-trail/bundle-manifest/v1"
 """First line of the manifest note."""
 
-DEFAULT_CHUNK_ROWS = _schema.DEFAULT_CHUNK_ROWS
-"""Rows read per ``READ ONLY`` transaction."""
 
 HEADER = "header.json"
 BLOCKS = "blocks.jsonl"
@@ -634,18 +633,15 @@ def _checkpoints(
             "note": checkpoint.to_note(),
         }
         yield record, [s.key_id for s in checkpoint.signatures]
-    for stored in read_blocks(conn, job.block, after=low, kinds=("checkpoint",)):
+    for seq, note in recorded_notes(conn, job.block, low, own_transactions=True):
         try:
-            note = parse_body(stored.body).get("note")
-            if not isinstance(note, str):
-                continue
             recorded = Checkpoint.from_note(note)
-        except (UnicodeDecodeError, ValueError):
+        except ValueError:
             continue
         if low <= recorded.seq <= last:
             chained: dict[str, object] = {
                 "source": "chain",
-                "block": stored.seq,
+                "block": seq,
                 "note": note,
             }
             yield chained, [s.key_id for s in recorded.signatures]
@@ -712,8 +708,14 @@ class _Chain:
                 f"{block.fullname} has no genesis block; run "
                 "migrations.write_genesis() first"
             )
+        try:
+            chain_id = parse_body(bytes(genesis.body)).get("chain")
+        except (UnicodeDecodeError, ValueError):
+            chain_id = None
+        if not isinstance(chain_id, str):
+            raise ValueError("the genesis block names no chain")
         verifier = Verifier(read_blocks(conn, block))
-        return cls(str(parse_body(bytes(genesis.body))["chain"]), verifier)
+        return cls(chain_id, verifier)
 
     def resolve(
         self, conn: Connection, block: Table, scope: BlockRange | TimeRange
@@ -845,12 +847,8 @@ class _RowReader:
 
 
 def _leaf_text(table_name: str, row: Mapping[str, Any]) -> str | None:
-    try:
-        if table_name == TRANSACTION:
-            return canonical(transaction_leaf_row(row)).decode()
-        return canonical(activity_leaf_row(row)).decode()
-    except (CanonicalEncodingError, KeyError, TypeError, AttributeError):
-        return None
+    text = leaf_text(table_name, row)
+    return None if text is None else text.decode()
 
 
 def _group_texts(table_name: str, row: Mapping[str, Any]) -> dict[str, str] | None:
