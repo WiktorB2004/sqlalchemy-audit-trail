@@ -1,0 +1,31 @@
+{
+  "comment": "C2SP signed-note type 0x02 (ECDSA P-256) vectors; a change to one is a format change. Cross-checked with github.com/transparency-dev/formats/note (NewECDSAVerifier, commit 4a88a62d) and Go's crypto/ecdsa by tests/fixtures/integrity/crosscheck/ecdsa_p256.go: the python_* signatures verify there, and the go_* ones were made there.",
+  "witness_example": {
+    "source": "transparency-dev/witness internal/note/note_verifier_test.go (before commit b65680d): the Sigstore Rekor log key",
+    "vkey": "rekor.sigstore.dev+c0d23d6a+AjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNhtmPtrWm3U1eQXBogSMdGvXwBcK5AW5i0hrZLOC96l+smGNM7nwZ4QvFK/4sueRoVj//QP22Ni4Qt9DPfkWLc=",
+    "key_id": "rekor.sigstore.dev+c0d23d6a"
+  },
+  "key": {
+    "name": "audit.example/sealer-p256",
+    "private_scalar": "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721",
+    "spki": "3059301306072a8648ce3d020106082a8648ce3d0301070342000460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
+    "key_id": "audit.example/sealer-p256+5a7a78cc",
+    "vkey": "audit.example/sealer-p256+5a7a78cc+AjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGD+1LolWp0xyWHrdMY1bWjASbiSO2H6bOZpYi5g8p+2eQP+EAi4vJmkGunpVii8ZPLxsgwtfp9Rd6PClNRGIpk=",
+    "source": "private_scalar is the P-256 key of RFC 6979, appendix A.2.5"
+  },
+  "ed25519_vkey": "audit.example/sealer-2026+22822d98+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+  "block_signature": {
+    "block_hash": "a649df6f813455d9c86fc24e574b21b86812491b68914c9405b6ed11d4163347",
+    "message": "73716c616c6368656d792d61756469742d747261696c2f626c6f636b2d7369676e61747572652f763100a649df6f813455d9c86fc24e574b21b86812491b68914c9405b6ed11d4163347",
+    "key_id": "audit.example/sealer-p256+5a7a78cc",
+    "alg": "ecdsa-p256",
+    "python_signature": "MEQCIAqSXg86VQZpCcD6AFPXRAwqmhPfYAq5R8bLApS+cqRsAiBAqYs4xlOm2OZRNWFra1Ik1CZbTW4cEoCUyzbPbxv1jw==",
+    "go_signature": "MEUCIQDpfp+sEuUHr1m7+DHd2K83ryspOC5mh+jKthpv8HXNxAIgcHbhHwiSHkBhMvm/KF9Bel6mrCPZemZ4dmspA6xwNDE="
+  },
+  "checkpoint": {
+    "text": "sqlalchemy-audit-trail/checkpoint/v1\n{\"block_hash\":\"Cbby0TJQ3opmp0Z3tYfKZISnBb9XvqKv13LsF/XZbVA=\",\"chain\":\"3f2b8c1e-6a4d-4e2f-9c1b-7d5e3a2f1b0c\",\"incarnation\":2,\"sealed_at\":\"2026-11-27T10:30:00.123456Z\",\"seq\":3,\"v\":1,\"xid_to\":4294968100}\n",
+    "python_signed_note": "sqlalchemy-audit-trail/checkpoint/v1\n{\"block_hash\":\"Cbby0TJQ3opmp0Z3tYfKZISnBb9XvqKv13LsF/XZbVA=\",\"chain\":\"3f2b8c1e-6a4d-4e2f-9c1b-7d5e3a2f1b0c\",\"incarnation\":2,\"sealed_at\":\"2026-11-27T10:30:00.123456Z\",\"seq\":3,\"v\":1,\"xid_to\":4294968100}\n\n— audit.example/sealer-p256 Wnp4zDBGAiEA67szfcyhS7b3lc4cN2xpu01zS2fNbuIObefVmNlvc0gCIQCiyqK6g05X4baG5bJWEWx6obrSNSs1Z2xxowfNm8Tklw==\n",
+    "python_mixed_note": "sqlalchemy-audit-trail/checkpoint/v1\n{\"block_hash\":\"Cbby0TJQ3opmp0Z3tYfKZISnBb9XvqKv13LsF/XZbVA=\",\"chain\":\"3f2b8c1e-6a4d-4e2f-9c1b-7d5e3a2f1b0c\",\"incarnation\":2,\"sealed_at\":\"2026-11-27T10:30:00.123456Z\",\"seq\":3,\"v\":1,\"xid_to\":4294968100}\n\n— audit.example/sealer-2026 IoItmG6XfpffKmI6v85EiUGryTBmrXqFJlOqZyfo86us3Wqcc5slNK9Lq/YkJSovPOAb+y2/m7NLXXpZ9mh9OGKb0gE=\n— audit.example/sealer-p256 Wnp4zDBEAiBtWFzHCPTGR9g4K00YVu9P8yGe8QL+CSXiszGjO35Q9AIgdAIzPmnHQLPVJVrZbUXtcSW58DivLzp52hugAd6lEmo=\n",
+    "go_signed_note": "sqlalchemy-audit-trail/checkpoint/v1\n{\"block_hash\":\"Cbby0TJQ3opmp0Z3tYfKZISnBb9XvqKv13LsF/XZbVA=\",\"chain\":\"3f2b8c1e-6a4d-4e2f-9c1b-7d5e3a2f1b0c\",\"incarnation\":2,\"sealed_at\":\"2026-11-27T10:30:00.123456Z\",\"seq\":3,\"v\":1,\"xid_to\":4294968100}\n\n— audit.example/sealer-p256 Wnp4zDBGAiEAxymL5dYN7xcepAhUsxJ3C8bzhQnTnyxfRzQUzgvNUkQCIQCkfsBnXzLOxEetqpb4ByVP1k9b79sGaNp/msR4P8sWkw==\n"
+  }
+}

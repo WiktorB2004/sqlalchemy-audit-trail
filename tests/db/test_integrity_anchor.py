@@ -25,9 +25,12 @@ from audit_trail.integrity._anchor import (
 )
 from audit_trail.integrity._block import checkpoint_body, parse_body
 from audit_trail.integrity._checkpoint import Checkpoint
+from audit_trail.integrity._ecdsa import EcdsaP256Signer
 from audit_trail.integrity._ed25519 import Ed25519Signer, Ed25519Verifier
+from audit_trail.integrity._keys import KeyVerifier
 from audit_trail.integrity._options import Integrity
 from audit_trail.integrity._seal import SealRefusedError
+from audit_trail.integrity._sign import Signer
 from audit_trail.integrity._verify import (
     Anchor,
     FailureKind,
@@ -70,7 +73,7 @@ def write(env: Env, count: int) -> None:
             session.commit()
 
 
-def seal(env: Env, signer: Ed25519Signer | None = None) -> None:
+def seal(env: Env, signer: Signer | None = None) -> None:
     result = env.trail.maintenance.seal(signer=signer)
     assert result.skipped is None
     assert result.blocks == 1
@@ -88,7 +91,7 @@ def noted(report: VerificationReport) -> set[NoteKind]:
     return {NoteKind(finding.kind) for finding in report.notes}
 
 
-def checkpoint(env: Env, signer: Ed25519Signer | None = OLD, **options: Any) -> str:
+def checkpoint(env: Env, signer: Signer | None = OLD, **options: Any) -> str:
     with env.engine.connect() as conn:
         return export_checkpoint(
             conn, env.trail.tables, signer=signer, **options
@@ -140,6 +143,28 @@ def test_key_rotation_with_several_keys(env: Env) -> None:
     only_new = run(env, verifier=Ed25519Verifier([NEW.vkey]))
     assert failed(only_new) == {FailureKind.UNKNOWN_KEY}
     assert sorted(f.seq or 0 for f in only_new.failures) == [1, 2]
+
+
+def test_p256_blocks_and_checkpoints_verify_with_ed25519_ones(env: Env) -> None:
+    p256 = EcdsaP256Signer.generate("audit.example/sealer-p256")
+    write(env, 2)
+    seal(env, p256)
+    note = checkpoint(env, signer=p256)
+    assert [r.alg for r in blocks(env)] == ["ed25519"] * 2 + ["ecdsa-p256"] * 2
+    mixed = KeyVerifier([OLD.vkey, p256.vkey])
+    report = run(env, checkpoints=[note], verifier=mixed, require_signatures=True)
+    assert (report.status, report.anchor) == (Status.VALID, Anchor.ANCHORED)
+    only_ed25519 = run(env, verifier=KeyVerifier([OLD.vkey]))
+    assert failed(only_ed25519) == {FailureKind.UNKNOWN_KEY}
+    assert sorted(f.seq or 0 for f in only_ed25519.failures) == [3, 4]
+    block = _seal.block_table(env.trail.tables)
+    with env.engine.begin() as conn:
+        signature = conn.execute(
+            select(block.c.signature).where(block.c.seq == 3)
+        ).scalar_one()
+        tampered = bytes(signature[:-1]) + bytes([signature[-1] ^ 1])
+        conn.execute(block.update().where(block.c.seq == 3).values(signature=tampered))
+    assert failed(run(env, verifier=mixed)) == {FailureKind.BAD_SIGNATURE}
 
 
 def test_an_unsigned_block_fails_when_signatures_are_required(env: Env) -> None:

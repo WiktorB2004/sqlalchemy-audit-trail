@@ -2,8 +2,9 @@
 
 The core never imports a crypto library: it calls a
 ``Signer`` and a ``SignatureVerifier`` given by the caller. The reference
-implementation, Ed25519 with ``cryptography``, is in
-``audit_trail.integrity.ed25519`` behind the
+implementations, with ``cryptography``, are Ed25519 in
+``audit_trail.integrity.ed25519`` and ECDSA P-256 in
+``audit_trail.integrity.ecdsa``, behind the
 ``sqlalchemy-audit-trail[integrity]`` extra; a KMS, an HSM or a sealer on
 another machine implement the same two protocols.
 
@@ -18,14 +19,17 @@ Signing comes in tiers:
 A key is named the way a C2SP signed note names it (c2sp.org/signed-note):
 ``key_id`` is ``<key name>+<key hash>``, the key name and the 4-byte key ID
 as 8 lowercase hex digits; that is a verifier key without its last part, so
-one name serves block signatures and checkpoint notes. For an Ed25519 key
-the key hash is ``SHA-256(key name || 0x0A || 0x01 || public key)[:4]``.
+one name serves block signatures and checkpoint notes. Each signature type
+has its own key hash rule (``note_key_hash``): for an Ed25519 key it is
+``SHA-256(key name || 0x0A || 0x01 || public key)[:4]``, for an ECDSA key
+``SHA-256(DER SubjectPublicKeyInfo)[:4]``, as the spec assigns type 0x02.
 """
 
 from __future__ import annotations
 
 import hashlib
 import unicodedata
+from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
 from audit_trail.integrity._codec import context
@@ -33,7 +37,10 @@ from audit_trail.integrity._codec import context
 ED25519 = "ed25519"
 """``algorithm`` of an Ed25519 key."""
 
-NOTE_SIGNATURE_TYPES: dict[str, int] = {ED25519: 0x01}
+ECDSA_P256 = "ecdsa-p256"
+"""``algorithm`` of an ECDSA key on NIST P-256, signing SHA-256 digests."""
+
+NOTE_SIGNATURE_TYPES: dict[str, int] = {ED25519: 0x01, ECDSA_P256: 0x02}
 """C2SP signature type bytes by algorithm (c2sp.org/signed-note)."""
 
 BLOCK_SIGNATURE_CONTEXT = context("block-signature")
@@ -77,16 +84,37 @@ class SignatureVerifier(Protocol):
 
 
 def note_key_hash(name: str, signature_type: int, public_key: bytes) -> bytes:
-    """The C2SP key ID of a key, 4 bytes.
+    """The C2SP key ID of a key, 4 bytes, by the rule of its signature type.
 
-    ``SHA-256(key name || 0x0A || signature type || public key)[:4]``, as
-    c2sp.org/signed-note recommends.
+    - ``0x02``, ECDSA (``public_key`` is the DER SubjectPublicKeyInfo):
+      ``SHA-256(public key)[:4]``, as c2sp.org/signed-note assigns it, after
+      transparency-dev/witness. The name is not hashed.
+    - Any other type, Ed25519 among them: ``SHA-256(key name || 0x0A ||
+      signature type || public key)[:4]``, as the spec recommends.
+
+    Raises:
+        ValueError: The key name is not one ``check_key_name`` allows.
     """
     check_key_name(name)
+    rule = _KEY_HASH_RULES.get(signature_type, _named_key_hash)
+    return rule(name, signature_type, public_key)
+
+
+def _named_key_hash(name: str, signature_type: int, public_key: bytes) -> bytes:
     digest = hashlib.sha256(
         name.encode() + b"\n" + bytes([signature_type]) + public_key
     ).digest()
     return digest[:4]
+
+
+def _spki_key_hash(name: str, signature_type: int, public_key: bytes) -> bytes:
+    return hashlib.sha256(public_key).digest()[:4]
+
+
+_KEY_HASH_RULES: dict[int, Callable[[str, int, bytes], bytes]] = {
+    NOTE_SIGNATURE_TYPES[ED25519]: _named_key_hash,
+    NOTE_SIGNATURE_TYPES[ECDSA_P256]: _spki_key_hash,
+}
 
 
 def make_key_id(name: str, key_hash: bytes) -> str:

@@ -15,9 +15,10 @@ This makes the log tamper-evident, not tamper-proof: a change is detected,
 not prevented, and what verification can detect depends on where the
 checkpoints and signing keys are kept. See the integrity guide.
 
-The reference Ed25519 signer is in ``audit_trail.integrity.ed25519`` and
-needs the ``sqlalchemy-audit-trail[integrity]`` extra; nothing else here
-does.
+The reference signers are in ``audit_trail.integrity.ed25519`` (Ed25519)
+and ``audit_trail.integrity.ecdsa`` (ECDSA P-256), and
+``audit_trail.integrity.keys`` checks keys of both; they need the
+``sqlalchemy-audit-trail[integrity]`` extra, and nothing else here does.
 """
 
 from __future__ import annotations

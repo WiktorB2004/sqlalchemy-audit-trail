@@ -120,6 +120,17 @@ def test_the_ed25519_reference_needs_the_extra() -> None:
     assert "sqlalchemy-audit-trail[integrity]" in result.stderr
 
 
+def test_the_ecdsa_reference_and_the_key_verifier_are_public() -> None:
+    from audit_trail.integrity import _ecdsa, _keys, ecdsa, keys
+
+    assert ecdsa.__all__ == ["EcdsaP256Signer", "EcdsaP256Verifier"]
+    assert ecdsa.EcdsaP256Signer is _ecdsa.EcdsaP256Signer
+    assert ecdsa.EcdsaP256Verifier is _ecdsa.EcdsaP256Verifier
+    assert keys.__all__ == ["KeyVerifier"]
+    assert keys.KeyVerifier is _keys.KeyVerifier
+    assert not {"ecdsa", "keys"} & set(integrity.__all__)
+
+
 def test_the_reference_implements_the_protocols() -> None:
     from audit_trail.integrity.ed25519 import Ed25519Signer, Ed25519Verifier
 
