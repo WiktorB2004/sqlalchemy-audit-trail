@@ -1,7 +1,7 @@
 """ECDSA P-256 keys and signatures (C2SP signed-note type 0x02), and KeyVerifier.
 
 The vectors in ``ecdsa.json`` were cross-checked with the Go implementation
-the spec points to (see ``tests/fixtures/integrity/crosscheck``): the
+the spec points to (see ``tools/crosscheck``): the
 ``python_*`` signatures verify there, the ``go_*`` ones were made there.
 """
 
@@ -72,10 +72,10 @@ def test_key_vector() -> None:
     assert made.public_key.hex() == KEY["spki"]
     assert made.key_id == KEY["key_id"]
     assert made.vkey == KEY["vkey"]
-    assert made.algorithm == "ecdsa-p256"
+    assert made.algorithm == "ecdsa-p256-sha256"
     name, key_hash = split_key_id(made.key_id)
     assert name == KEY["name"]
-    assert NOTE_SIGNATURE_TYPES["ecdsa-p256"] == 0x02
+    assert NOTE_SIGNATURE_TYPES["ecdsa-p256-sha256"] == 0x02
     assert key_hash == note_key_hash(name, 0x02, made.public_key)
 
 
@@ -94,7 +94,7 @@ def test_the_key_hash_is_of_the_spki_alone() -> None:
 def test_the_witness_example_key_is_read() -> None:
     example = VECTORS["witness_example"]
     found = EcdsaP256Verifier([example["vkey"]])
-    assert found.key_algorithm(example["key_id"]) == "ecdsa-p256"
+    assert found.key_algorithm(example["key_id"]) == "ecdsa-p256-sha256"
 
 
 def test_the_reference_meets_the_protocols() -> None:
@@ -184,7 +184,7 @@ def test_two_keys_with_one_key_id_are_refused() -> None:
     renamed = EcdsaP256Signer("audit.example/other", signer()._key)
     assert renamed.key_id.rpartition("+")[2] == KEY["key_id"].rpartition("+")[2]
     both = EcdsaP256Verifier([KEY["vkey"], renamed.vkey])
-    assert both.key_algorithm(renamed.key_id) == "ecdsa-p256"
+    assert both.key_algorithm(renamed.key_id) == "ecdsa-p256-sha256"
 
 
 # -- block signatures ----------------------------------------------------------
@@ -196,9 +196,9 @@ def test_block_signature_vectors() -> None:
     assert message.hex() == BLOCK["message"]
     for name in ("python_signature", "go_signature"):
         signature = base64.b64decode(BLOCK[name])
-        assert verifier().verify(KEY["key_id"], "ecdsa-p256", message, signature)
+        assert verifier().verify(KEY["key_id"], "ecdsa-p256-sha256", message, signature)
         assert not verifier().verify(
-            KEY["key_id"], "ecdsa-p256", message + b"x", signature
+            KEY["key_id"], "ecdsa-p256-sha256", message + b"x", signature
         )
         assert not verifier().verify(KEY["key_id"], "ed25519", message, signature)
 
@@ -206,7 +206,7 @@ def test_block_signature_vectors() -> None:
 def test_a_block_signed_here_verifies_and_a_tampered_one_fails() -> None:
     block_hash = bytes.fromhex(BLOCK["block_hash"])
     signature, key_id, alg = sign_block(signer(), block_hash)
-    assert (key_id, alg) == (KEY["key_id"], "ecdsa-p256")
+    assert (key_id, alg) == (KEY["key_id"], "ecdsa-p256-sha256")
     message = block_signature_message(block_hash)
     assert verifier().verify(key_id, alg, message, signature)
     other = block_signature_message(bytes(32))
@@ -222,11 +222,11 @@ def test_a_signature_not_in_der_is_refused() -> None:
     r, s = decode_dss_signature(signature)
     assert encode_dss_signature(r, s) == signature
     raw = r.to_bytes(32, "big") + s.to_bytes(32, "big")
-    assert not verifier().verify(KEY["key_id"], "ecdsa-p256", message, raw)
+    assert not verifier().verify(KEY["key_id"], "ecdsa-p256-sha256", message, raw)
     # The same (r, s) with a long-form length is BER, not DER.
     body = signature[2:]
     ber = b"\x30\x81" + bytes([len(body)]) + body
-    assert not verifier().verify(KEY["key_id"], "ecdsa-p256", message, ber)
+    assert not verifier().verify(KEY["key_id"], "ecdsa-p256-sha256", message, ber)
 
 
 def test_signatures_are_of_the_sha256_digest() -> None:

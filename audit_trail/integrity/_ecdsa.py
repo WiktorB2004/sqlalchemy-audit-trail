@@ -67,7 +67,7 @@ class EcdsaP256Signer:
         name: The key name.
         public_key: The DER SubjectPublicKeyInfo of the public key.
         key_id: ``<name>+<key hash>``.
-        algorithm: ``"ecdsa-p256"``.
+        algorithm: ``"ecdsa-p256-sha256"``.
 
     Raises:
         ValueError: The key is not an ECDSA key on P-256.
@@ -142,7 +142,7 @@ class EcdsaP256Verifier:
             self._keys[key_id] = _public_key(material)
 
     def key_algorithm(self, key_id: str) -> str | None:
-        """``"ecdsa-p256"`` for a known key, else ``None``."""
+        """``"ecdsa-p256-sha256"`` for a known key, else ``None``."""
         return ECDSA_P256 if key_id in self._keys else None
 
     def verify(

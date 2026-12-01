@@ -10,7 +10,7 @@
 //
 //	cp ecdsa_p256.go main.go && go mod init crosscheck
 //	go get github.com/transparency-dev/formats/note golang.org/x/mod/sumdb/note
-//	go run . < path/to/vectors/ecdsa.json
+//	go run . < path/to/tests/fixtures/integrity/vectors/ecdsa.json
 package main
 
 import (

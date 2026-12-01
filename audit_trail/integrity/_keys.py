@@ -51,7 +51,7 @@ class KeyVerifier:
                 raise ValueError(f"two different keys have the key id {key_id}")
 
     def key_algorithm(self, key_id: str) -> str | None:
-        """``"ed25519"`` or ``"ecdsa-p256"`` for a known key, else ``None``."""
+        """``"ed25519"`` or ``"ecdsa-p256-sha256"`` for a known key, else ``None``."""
         return self._ed25519.key_algorithm(key_id) or self._ecdsa.key_algorithm(key_id)
 
     def verify(

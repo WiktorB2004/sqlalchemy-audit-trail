@@ -150,7 +150,7 @@ def test_p256_blocks_and_checkpoints_verify_with_ed25519_ones(env: Env) -> None:
     write(env, 2)
     seal(env, p256)
     note = checkpoint(env, signer=p256)
-    assert [r.alg for r in blocks(env)] == ["ed25519"] * 2 + ["ecdsa-p256"] * 2
+    assert [r.alg for r in blocks(env)] == ["ed25519"] * 2 + ["ecdsa-p256-sha256"] * 2
     mixed = KeyVerifier([OLD.vkey, p256.vkey])
     report = run(env, checkpoints=[note], verifier=mixed, require_signatures=True)
     assert (report.status, report.anchor) == (Status.VALID, Anchor.ANCHORED)

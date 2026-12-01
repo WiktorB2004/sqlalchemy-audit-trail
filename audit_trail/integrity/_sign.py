@@ -37,7 +37,7 @@ from audit_trail.integrity._codec import context
 ED25519 = "ed25519"
 """``algorithm`` of an Ed25519 key."""
 
-ECDSA_P256 = "ecdsa-p256"
+ECDSA_P256 = "ecdsa-p256-sha256"
 """``algorithm`` of an ECDSA key on NIST P-256, signing SHA-256 digests."""
 
 NOTE_SIGNATURE_TYPES: dict[str, int] = {ED25519: 0x01, ECDSA_P256: 0x02}

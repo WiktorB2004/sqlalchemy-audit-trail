@@ -1,5 +1,5 @@
 {
-  "comment": "C2SP signed-note type 0x02 (ECDSA P-256) vectors; a change to one is a format change. Cross-checked with github.com/transparency-dev/formats/note (NewECDSAVerifier, commit 4a88a62d) and Go's crypto/ecdsa by tests/fixtures/integrity/crosscheck/ecdsa_p256.go: the python_* signatures verify there, and the go_* ones were made there.",
+  "comment": "C2SP signed-note type 0x02 (ECDSA P-256) vectors; a change to one is a format change. Cross-checked with github.com/transparency-dev/formats/note (NewECDSAVerifier, commit 4a88a62d) and Go's crypto/ecdsa by tools/crosscheck/ecdsa_p256.go: the python_* signatures verify there, and the go_* ones were made there.",
   "witness_example": {
     "source": "transparency-dev/witness internal/note/note_verifier_test.go (before commit b65680d): the Sigstore Rekor log key",
     "vkey": "rekor.sigstore.dev+c0d23d6a+AjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNhtmPtrWm3U1eQXBogSMdGvXwBcK5AW5i0hrZLOC96l+smGNM7nwZ4QvFK/4sueRoVj//QP22Ni4Qt9DPfkWLc=",
@@ -18,7 +18,7 @@
     "block_hash": "a649df6f813455d9c86fc24e574b21b86812491b68914c9405b6ed11d4163347",
     "message": "73716c616c6368656d792d61756469742d747261696c2f626c6f636b2d7369676e61747572652f763100a649df6f813455d9c86fc24e574b21b86812491b68914c9405b6ed11d4163347",
     "key_id": "audit.example/sealer-p256+5a7a78cc",
-    "alg": "ecdsa-p256",
+    "alg": "ecdsa-p256-sha256",
     "python_signature": "MEQCIAqSXg86VQZpCcD6AFPXRAwqmhPfYAq5R8bLApS+cqRsAiBAqYs4xlOm2OZRNWFra1Ik1CZbTW4cEoCUyzbPbxv1jw==",
     "go_signature": "MEUCIQDpfp+sEuUHr1m7+DHd2K83ryspOC5mh+jKthpv8HXNxAIgcHbhHwiSHkBhMvm/KF9Bel6mrCPZemZ4dmspA6xwNDE="
   },
