@@ -11,8 +11,8 @@ A bundle is a zip file. Every entry below is always present, in this
 order. ``rows.jsonl`` is ordered so that a reader holds one block's segment
 trees at a time; a reader needs random access to the zip, as
 ``verify_bundle`` reads ``manifest.note``, ``header.json`` and
-``checkpoints.jsonl`` before ``blocks.jsonl``. Each ``.jsonl`` entry holds one JSON object
-per line, each line the ``canonical`` encoding of its object followed by
+``checkpoints.jsonl`` before ``blocks.jsonl``. Each ``.jsonl`` entry holds
+one JSON object per line, each line the ``canonical`` encoding of its object followed by
 ``\\n``; ``.json`` entries hold one canonical object. Hashes, signatures,
 salts and block bodies are standard base64; timestamps are RFC 3339 UTC
 text with six fraction digits and ``Z``.
