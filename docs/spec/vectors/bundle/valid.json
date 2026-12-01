@@ -1,0 +1,24 @@
+{
+  "description": "A bundle from the genesis block, every block signed, a trusted checkpoint of the last block in checkpoints.jsonl, a host file and a manifest signed by a trusted key.",
+  "bundle": "valid.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [],
+    "key_history": null,
+    "retention": null,
+    "transaction_retention": null,
+    "system_severity": null,
+    "require_signatures": true,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "VALID",
+    "anchor": "ANCHORED",
+    "verified_to": 3,
+    "failures": [],
+    "notes": []
+  }
+}
