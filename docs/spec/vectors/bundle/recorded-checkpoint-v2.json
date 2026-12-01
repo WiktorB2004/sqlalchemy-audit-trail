@@ -1,0 +1,30 @@
+{
+  "description": "Block 4, a checkpoint block, records a version 2 checkpoint of block 3, signed by a trusted key, that commits to an erasure journal the bundle does not hold; the note is also in checkpoints.jsonl and anchors the bundle at block 3.",
+  "bundle": "recorded-checkpoint-v2.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [],
+    "key_history": null,
+    "retention": null,
+    "transaction_retention": null,
+    "system_severity": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "VALID_WITH_NOTES",
+    "anchor": "ANCHORED",
+    "verified_to": 4,
+    "failures": [],
+    "notes": [
+      {
+        "kind": "UNANCHORED_TAIL",
+        "seq": 4,
+        "count": 1
+      }
+    ]
+  }
+}

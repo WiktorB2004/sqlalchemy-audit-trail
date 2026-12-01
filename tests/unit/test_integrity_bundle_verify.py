@@ -15,6 +15,8 @@ import subprocess
 import sys
 import textwrap
 import zipfile
+from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -179,6 +181,59 @@ def test_the_nulls_tell_a_null_key_from_an_absent_one() -> None:
     assert FailureKind.ERASURE_UNEXPLAINED not in kinds(clean.failures)
     nulled = check(pack(found_null))
     assert FailureKind.ERASURE_UNEXPLAINED in kinds(nulled.failures)
+
+
+LONG_DECIMAL = "0.1234567890123456789012345678901234567891"
+LONG_INT = "7" * 700
+
+
+@pytest.fixture
+def low_int_limit() -> Iterator[None]:
+    # The lowest limit Python allows, as a host may set it.
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(640)
+    yield
+    sys.set_int_max_str_digits(previous)
+
+
+def exact_numbers() -> dict[str, bytes]:
+    """A bundle of a row holding numbers a double cannot hold, and integers
+    longer than the lowest digit limit, in its leaf and in a group."""
+    numbers = [Decimal(LONG_DECIMAL), Decimal(LONG_INT), Decimal("-" + LONG_INT)]
+    data = {**support.DATA, "exact": numbers, "payload": {"exact": numbers}}
+    built = support.Chain()
+    built.append("genesis", genesis_body(CHAIN, 100), SEALER)
+    built.seal(100, 110, [], [support.activity(1, 101, data)], SEALER)
+    found = entries(built)
+    (row,) = jsonl(found["rows.jsonl"])
+    assert f"[{LONG_DECIMAL},{LONG_INT},-{LONG_INT}]" in row["leaf"]
+    assert (
+        row["groups"]["payload"]
+        == f'{{"exact":[{LONG_DECIMAL},{LONG_INT},-{LONG_INT}]}}'
+    )
+    return found
+
+
+def test_numbers_are_read_exactly(low_int_limit: None) -> None:
+    report = check(pack(exact_numbers()))
+    assert report.status is Status.VALID
+    assert report.failures == []
+
+
+def test_a_digit_changed_past_a_double_is_commitment_mismatch(
+    low_int_limit: None,
+) -> None:
+    found = exact_numbers()
+    rows = jsonl(found["rows.jsonl"])
+    # A change in the 30th fraction digit, lost in a double.
+    changed = LONG_DECIMAL[:31] + "9" + LONG_DECIMAL[32:]
+    rows[0]["groups"]["payload"] = rows[0]["groups"]["payload"].replace(
+        LONG_DECIMAL, changed
+    )
+    found["rows.jsonl"] = lines(rows)
+    report = check(pack(found))
+    assert kinds(report.failures) == {FailureKind.COMMITMENT_MISMATCH}
+    assert {f.group for f in report.failures} == {"payload"}
 
 
 # -- checkpoints -----------------------------------------------------------------
