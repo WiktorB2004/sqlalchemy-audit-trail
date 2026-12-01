@@ -43,7 +43,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -79,9 +79,9 @@ from audit_trail.integrity._verify import (
     TRANSACTION,
     StoredBlock,
     Verifier,
-    _leaf,
-    _stamp,
     check_groups,
+    row_leaf,
+    stamp_xid,
 )
 from audit_trail.tables import AuditTables
 
@@ -96,8 +96,6 @@ JOURNAL_VERSION = 1
 
 JOURNAL_CONTEXT = context("erasure-journal")
 """Domain separation string of a journal commitment."""
-
-_ACTOR = ("actor",)
 
 
 class JournalRefusedError(ValueError):
@@ -219,11 +217,23 @@ class ErasureJournal:
 
     chain: str
     since: datetime | None
-    blocks: tuple[tuple[int, bytes], ...] = ()
-    erasures: tuple[Erasure, ...] = field(default=())
+    blocks: tuple[tuple[int, bytes], ...]
+    erasures: tuple[Erasure, ...]
 
     def __post_init__(self) -> None:
-        blocks = tuple(sorted(self.blocks))
+        blocks = tuple(self.blocks)
+        if any(
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or not is_int(item[0])
+            or not isinstance(item[1], bytes)
+            or len(item[1]) != 32
+            for item in blocks
+        ):
+            raise ValueError("blocks are distinct (seq, 32-byte hash) pairs")
+        if any(not isinstance(e, Erasure) for e in self.erasures):
+            raise ValueError("erasures are Erasure values")
+        blocks = tuple(sorted(blocks))
         object.__setattr__(self, "blocks", blocks)
         object.__setattr__(
             self, "erasures", tuple(sorted(self.erasures, key=lambda e: e.xid))
@@ -233,10 +243,7 @@ class ErasureJournal:
         if self.since is not None and self.since.utcoffset() is None:
             raise ValueError("since must be timezone-aware")
         stated = {seq for seq, _ in blocks}
-        if len(stated) != len(blocks) or any(
-            not is_int(seq) or not isinstance(h, bytes) or len(h) != 32
-            for seq, h in blocks
-        ):
+        if len(stated) != len(blocks):
             raise ValueError("blocks are distinct (seq, 32-byte hash) pairs")
         xids = [e.xid for e in self.erasures]
         if len(set(xids)) != len(xids):
@@ -390,7 +397,7 @@ def erasure_journal(
     if since is not None and since.utcoffset() is None:
         raise ValueError("since must be timezone-aware")
     block = block_table(tables)
-    _check_idle(connection, "erasure_journal")
+    check_idle(connection, "erasure_journal")
     transaction = connection.begin()
     try:
         connection.execute(
@@ -467,7 +474,7 @@ def _build(
                 continue
             by_scrub: dict[int, list[str]] = {}
             for group, value in stamps.items():
-                stamp = _stamp(value)
+                stamp = stamp_xid(value)
                 if stamp is not None and stamp in scrubs:
                     by_scrub.setdefault(stamp, []).append(str(group))
             if not by_scrub:
@@ -483,7 +490,7 @@ def _build(
             seq = None if sealed is None else sealed.seq
             if seq is not None:
                 used.add(seq)
-            leaf = _leaf(name, dict(row))
+            leaf = row_leaf(name, dict(row))
             for stamp, groups in by_scrub.items():
                 scrubs[stamp]["rows"].append(
                     ErasedRow(name, row_id, row_xid, tuple(groups), seq, leaf)
@@ -570,8 +577,7 @@ def _stored_hashes(
     connection: Connection, block: Table, seqs: list[int]
 ) -> dict[int, bytes]:
     found: dict[int, bytes] = {}
-    for start in range(0, len(seqs), 1000):
-        chunk = seqs[start : start + 1000]
+    for chunk in _chunks(seqs):
         for row in connection.execute(
             select(block.c.seq, block.c.block_hash).where(block.c.seq.in_(chunk))
         ):
@@ -603,8 +609,10 @@ class ReappliedErasures:
             value that no longer matches its commitment. Within the shared
             prefix ``verify`` reports them too.
         unproven: Rows outside the shared prefix that ``include_unproven``
-            erased again, after checking them; also counted in
-            ``activity_rows`` and ``transaction_rows``.
+            selected for re-erasure after the checks. The counts are what
+            the updates changed; the two agree when one run goes at a time,
+            as the restore procedure has it, but a run that overlaps another
+            can list a row here that the other one erased first.
     """
 
     shared_to: int
@@ -701,7 +709,7 @@ def reapply_erasures(
     _trust(journal, checkpoint, verifier, key_history)
     block = block_table(tables)
     _pg.check_transactional(connection, "reapply_erasures")
-    _check_idle(connection, "reapply_erasures")
+    check_idle(connection, "reapply_erasures")
     record_context = privacy.scrub_context(None) if context is None else context
     with connection.begin():
         connection.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
@@ -783,7 +791,7 @@ def _same_row(row: ErasedRow, found: Mapping[str, Any], *, check_values: bool) -
     stamp: what ``verify`` checks for a sealed row.
     """
     if int(found[_schema.XID]) != row.xid or not hmac.compare_digest(
-        _leaf(row.table, found), row.leaf
+        row_leaf(row.table, found), row.leaf
     ):
         return False
     if not check_values:
@@ -921,8 +929,7 @@ def _current_rows(
     found: dict[tuple[str, int], dict[str, Any]] = {}
     for name, table in ((ACTIVITY, tables.activity), (TRANSACTION, tables.transaction)):
         ids = sorted({row.id for row in rows if row.table == name})
-        for start in range(0, len(ids), 1000):
-            chunk = ids[start : start + 1000]
+        for chunk in _chunks(ids):
             for stored in connection.execute(
                 select(table).where(table.c.id.in_(chunk))
             ).mappings():
@@ -930,7 +937,22 @@ def _current_rows(
     return found
 
 
-def _check_idle(connection: Connection, name: str) -> None:
+_IN_CHUNK = 1000
+"""Most values in one ``IN`` list of the journal's queries."""
+
+
+def _chunks(values: list[int]) -> Iterator[list[int]]:
+    """``values`` in slices of at most ``_IN_CHUNK``."""
+    for start in range(0, len(values), _IN_CHUNK):
+        yield values[start : start + _IN_CHUNK]
+
+
+def check_idle(connection: Connection, name: str) -> None:
+    """Refuse a connection in a transaction for a call that runs its own.
+
+    Raises:
+        ValueError: It is in one; the message names the caller, ``name``.
+    """
     if connection.in_transaction():
         raise ValueError(
             f"{name} runs its own transaction; pass a connection that is not "

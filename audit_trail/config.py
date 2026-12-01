@@ -684,7 +684,6 @@ class AuditTrail:
             raise TypeError("the engine is async; use ascrub")
         privacy.check_since(since)
         privacy.check_scope_ids(scope_ids)
-        privacy.check_reason(reason)
         record = self._scrubbed_record()
         if self.auto_create_partitions:
             self.maintenance.ensure_partitions(months_ahead=0)
@@ -739,7 +738,6 @@ class AuditTrail:
             raise TypeError("the engine is sync; use scrub")
         privacy.check_since(since)
         privacy.check_scope_ids(scope_ids)
-        privacy.check_reason(reason)
         record = self._scrubbed_record()
         if self.auto_create_partitions:
             await self.maintenance.aensure_partitions(months_ahead=0)
@@ -810,7 +808,6 @@ class AuditTrail:
         if not isinstance(engine, Engine):
             raise TypeError("the engine is async; use ascrub_actor")
         privacy.check_scope_ids(scope_ids)
-        privacy.check_reason(reason)
         record = self._scrubbed_record()
         if self.auto_create_partitions:
             self.maintenance.ensure_partitions(months_ahead=0)
@@ -857,7 +854,6 @@ class AuditTrail:
         if isinstance(engine, Engine):
             raise TypeError("the engine is sync; use scrub_actor")
         privacy.check_scope_ids(scope_ids)
-        privacy.check_reason(reason)
         record = self._scrubbed_record()
         if self.auto_create_partitions:
             await self.maintenance.aensure_partitions(months_ahead=0)

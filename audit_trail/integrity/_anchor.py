@@ -63,7 +63,11 @@ from audit_trail.integrity._block import (
 )
 from audit_trail.integrity._checkpoint import Checkpoint, check_extensions
 from audit_trail.integrity._history import KeyHistory
-from audit_trail.integrity._journal import ErasureJournal, check_journal
+from audit_trail.integrity._journal import (
+    ErasureJournal,
+    check_idle,
+    check_journal,
+)
 from audit_trail.integrity._seal import (
     SealRefusedError,
     block_table,
@@ -212,7 +216,7 @@ def export_checkpoint(
     lines = check_extensions(extensions)
     block = block_table(tables)
     _pg.check_transactional(connection, "export_checkpoint")
-    _check_idle(connection, "export_checkpoint")
+    check_idle(connection, "export_checkpoint")
     committing = False
     try:
         with connection.begin():
@@ -392,7 +396,7 @@ def prepare_checkpoint(
     lines = check_extensions(extensions)
     if (verify is None) == (verified is None):
         raise ValueError("give either verify or verified")
-    _check_idle(connection, "prepare_checkpoint")
+    check_idle(connection, "prepare_checkpoint")
     block = block_table(tables)
     if verify is not None:
         allowed = inspect.signature(verify_options).parameters
@@ -530,7 +534,7 @@ def record_checkpoint(
     statement = replace(checkpoint, signatures=(), extensions=(), journal=None).text
     block = block_table(tables)
     _pg.check_transactional(connection, "record_checkpoint")
-    _check_idle(connection, "record_checkpoint")
+    check_idle(connection, "record_checkpoint")
     with connection.begin():
         _lock(connection, block)
         current = head_at(connection, block, checkpoint.seq)
@@ -871,7 +875,7 @@ def declare_fork(
         else last_good_checkpoint
     )
     _pg.check_transactional(connection, "declare_fork")
-    _check_idle(connection, "declare_fork")
+    check_idle(connection, "declare_fork")
     with connection.begin():
         horizon = _lock(connection, block)
         head = sealed_horizon(connection, block)
@@ -954,14 +958,6 @@ async def adeclare_fork(
             id_window=id_window,
         )
     )
-
-
-def _check_idle(connection: Connection, name: str) -> None:
-    if connection.in_transaction():
-        raise ValueError(
-            f"{name} runs its own transaction; pass a connection that is not "
-            "in a transaction"
-        )
 
 
 def _lock(connection: Connection, block: Table) -> int:

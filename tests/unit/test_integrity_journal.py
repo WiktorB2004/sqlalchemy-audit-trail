@@ -226,3 +226,17 @@ def test_a_reason_code_is_accepted(reason: str) -> None:
 def test_a_reason_that_is_not_a_code_is_refused(reason: str) -> None:
     with pytest.raises(ValueError, match="reason"):
         privacy.check_reason(reason)
+
+
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        (("2", BLOCK), (1, GENESIS)),
+        ((1, GENESIS), (4, "not bytes")),
+        ((1, GENESIS, 0),),
+        ((1, GENESIS), (1, GENESIS)),
+    ],
+)
+def test_invalid_blocks_are_a_value_error(blocks: Any) -> None:
+    with pytest.raises(ValueError, match="distinct"):
+        replace(journal(), blocks=blocks)

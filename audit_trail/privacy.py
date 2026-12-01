@@ -287,11 +287,7 @@ def scrub_statement(
     return (
         update(tables.activity)
         .where(*conditions)
-        .values(
-            object_label=null(),
-            data=erased,
-            **_seal_erased(tables.activity, SCRUB_GROUPS),
-        )
+        .values(_erase_values(tables.activity))
     )
 
 
@@ -444,31 +440,16 @@ def scrub_actor(
         transaction,
         update(transaction)
         .where(*tx_conditions)
-        .values(
-            {
-                **{name: null() for name in ACTOR_FIELDS},
-                **_seal_erased(transaction, _ACTOR_GROUPS),
-            }
-        ),
+        .values(_clear_actor_values(transaction)),
     )
 
     keys = literal_column(_ACTOR_KEYS, ARRAY(Text))
-    context = activity.c.data["context"]
     stripped, stripped_stamped = _count_stamped(
         connection,
         activity,
         update(activity)
-        .where(*activity_conditions, context.has_any(keys))
-        .values(
-            data=func.jsonb_set(
-                activity.c.data,
-                literal_column("'{context}'"),
-                context.op("-", return_type=JSONB)(keys),
-                false(),
-                type_=JSONB,
-            ),
-            **_seal_erased(activity, _ACTOR_GROUPS),
-        ),
+        .where(*activity_conditions, activity.c.data["context"].has_any(keys))
+        .values(_strip_actor_values(activity)),
     )
 
     ctx = record.context
@@ -537,7 +518,6 @@ def reapply(
     activity, transaction = tables.activity, tables.transaction
     erased = erased_stamped = 0
     if scrub_ids:
-        erased_data = literal_column(_ERASED_DATA, JSONB)
         erased, erased_stamped = _count_stamped(
             connection,
             activity,
@@ -546,16 +526,10 @@ def reapply(
                 activity.c.id.in_(sorted(scrub_ids)),
                 _unstamped(activity, SCRUB_GROUPS),
             )
-            .values(
-                object_label=null(),
-                data=erased_data,
-                **_seal_erased(activity, SCRUB_GROUPS),
-            ),
+            .values(_erase_values(activity)),
         )
     stripped = cleared = stripped_stamped = cleared_stamped = 0
     if actor_ids:
-        keys = literal_column(_ACTOR_KEYS, ARRAY(Text))
-        context = activity.c.data["context"]
         stripped, stripped_stamped = _count_stamped(
             connection,
             activity,
@@ -564,16 +538,7 @@ def reapply(
                 activity.c.id.in_(sorted(actor_ids)),
                 _unstamped(activity, _ACTOR_GROUPS),
             )
-            .values(
-                data=func.jsonb_set(
-                    activity.c.data,
-                    literal_column("'{context}'"),
-                    context.op("-", return_type=JSONB)(keys),
-                    false(),
-                    type_=JSONB,
-                ),
-                **_seal_erased(activity, _ACTOR_GROUPS),
-            ),
+            .values(_strip_actor_values(activity)),
         )
     if transaction_ids:
         cleared, cleared_stamped = _count_stamped(
@@ -584,12 +549,7 @@ def reapply(
                 transaction.c.id.in_(sorted(transaction_ids)),
                 _unstamped(transaction, _ACTOR_GROUPS),
             )
-            .values(
-                {
-                    **{name: null() for name in ACTOR_FIELDS},
-                    **_seal_erased(transaction, _ACTOR_GROUPS),
-                }
-            ),
+            .values(_clear_actor_values(transaction)),
         )
     common: dict[str, JSONValue] = {
         "reason": REAPPLY_REASON,
@@ -645,6 +605,39 @@ def _unstamped(table: Table, groups: Sequence[str]) -> ColumnElement[bool]:
 
 def _reason(reason: str | None) -> dict[str, JSONValue]:
     return {} if reason is None else {"reason": reason}
+
+
+def _erase_values(activity: Table) -> dict[str, Any]:
+    """The ``SET`` of a scrub: label, changes and payload erased, stamped."""
+    return {
+        "object_label": null(),
+        "data": literal_column(_ERASED_DATA, JSONB),
+        **_seal_erased(activity, SCRUB_GROUPS),
+    }
+
+
+def _strip_actor_values(activity: Table) -> dict[str, Any]:
+    """The ``SET`` of ``scrub_actor`` on an entry: context keys removed, stamped."""
+    keys = literal_column(_ACTOR_KEYS, ARRAY(Text))
+    return {
+        "data": func.jsonb_set(
+            activity.c.data,
+            literal_column("'{context}'"),
+            activity.c.data["context"].op("-", return_type=JSONB)(keys),
+            false(),
+            type_=JSONB,
+        ),
+        **_seal_erased(activity, _ACTOR_GROUPS),
+    }
+
+
+def _clear_actor_values(transaction: Table) -> dict[str, Any]:
+    """The ``SET`` of ``scrub_actor`` on a transaction row: actor fields
+    ``NULL``, stamped."""
+    return {
+        **{name: null() for name in ACTOR_FIELDS},
+        **_seal_erased(transaction, _ACTOR_GROUPS),
+    }
 
 
 def _all_entries_match(

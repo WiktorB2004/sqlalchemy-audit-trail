@@ -427,11 +427,11 @@ def add_integrity_indexes(
     read by, and a partial index on ``id`` of the rows a scrub stamped
     (``WHERE seal_erased IS NOT NULL``), which ``erasure_journal`` reads.
     The second step after ``add_integrity``; a fresh install made with
-    integrity on already has the indexes, and this does nothing there. An
-    install upgraded before the partial index existed gets it by running
-    this again. The
-    index of a partitioned table cannot be built ``CONCURRENTLY``, so it is
-    built the way PostgreSQL documents for partitioned tables, from the top:
+    integrity on already has the indexes, and this does nothing there.
+    Running it again on an existing install adds any index it lacks, such
+    as the partial index. The index of a partitioned table cannot be built
+    ``CONCURRENTLY``, so it is built the way PostgreSQL documents for
+    partitioned tables, from the top:
 
     1. ``CREATE INDEX IF NOT EXISTS ... ON ONLY`` the parent (and each
        severity partition, which is partitioned by month) creates an empty,
