@@ -114,3 +114,9 @@ The EDPB's guidelines on blockchains ([Guidelines 02/2025](https://www.edpb.euro
 **Restores undo erasures.** A restore brings the database back as it was: a scrub run after the backup is undone, its values and salts are back, and its `audit.scrubbed` entry and stamps are gone with it, so nothing in the restored database shows that it ever ran. To erase them again, keep an [erasure journal](integrity.md#erasures-across-restores) with your checkpoints, and run `reapply_erasures()` after every restore, before the database is used again.
 
 **Backups, WAL and replicas.** A scrub deletes the salt from the live database only. Base backups, archived WAL, dumps and replicas taken before the scrub still hold the value **and** its salt, until they age out. The erasure is complete only once the oldest backup from before it has expired, so keep backup retention in step with what you promise data subjects. The same holds for logs of failed audit writes, which contain the values and their salts (see [limitations](../limitations.md#tamper-evidence)).
+
+## Bundles
+
+A bundle from `integrity.export_bundle()` is a copy of the audit rows in its range, as stored: labels, changes, payloads, actor context, and the salt of every part not yet scrubbed, so each of those parts can still be linked to its commitment. Treat a bundle as you treat the audit tables, and keep a list of where bundles went.
+
+A scrub after the export does not reach a bundle already written. It holds the values the scrub erases from the database, like a backup taken before it; a bundle exported after the scrub holds only the commitment and the stamp of each erased part, and still verifies. To honour an erasure in a bundle given out earlier, export the range again and replace it.

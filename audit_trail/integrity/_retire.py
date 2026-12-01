@@ -75,6 +75,7 @@ from audit_trail.integrity._block import (
     retire_coverage,
 )
 from audit_trail.integrity._codec import rfc3339
+from audit_trail.integrity._read import read_blocks
 from audit_trail.integrity._seal import (
     block_table,
     current_window,
@@ -470,47 +471,35 @@ class Retirer:
         is not a seal block has no segments. Malformed seal bodies have no
         segments either; ``verify`` reports them.
         """
-        block = self._block
-        while True:
-            statement = (
-                select(
-                    block.c.seq, block.c.kind, block.c.body, block.c.retired_partition
-                )
-                .where(block.c.seq > after)
-                .order_by(block.c.seq)
-                .limit(_schema.BLOCK_CHUNK_ROWS)
-            )
-            if conn is None:
-                with _pg.read_only(self.conn):
-                    rows = self.conn.execute(statement).all()
-            else:
-                rows = conn.execute(statement).all()
-            for row in rows:
-                seq = int(row.seq)
-                after = seq
-                if row.kind == "retire" and row.retired_partition is not None:
-                    yield (
-                        seq,
-                        _RetireBlock(seq, str(row.retired_partition), bytes(row.body)),
-                        [],
-                    )
-                    continue
-                if row.kind != "seal":
-                    yield seq, None, []
-                    continue
-                try:
-                    body = parse_body(bytes(row.body))
-                except (UnicodeDecodeError, ValueError):
-                    yield seq, None, []
-                    continue
-                parsed = parse_segments(seq, body.get("segments")) or []
+        reader = read_blocks(
+            self.conn if conn is None else conn,
+            self._block,
+            after=after,
+            own_transactions=conn is None,
+        )
+        for stored in reader:
+            seq = stored.seq
+            if stored.kind == "retire" and stored.retired_partition is not None:
                 yield (
                     seq,
-                    None,
-                    [Segment(s.stream, s.partition, s.rows, s.root) for s in parsed],
+                    _RetireBlock(seq, stored.retired_partition, stored.body),
+                    [],
                 )
-            if len(rows) < _schema.BLOCK_CHUNK_ROWS:
-                return
+                continue
+            if stored.kind != "seal":
+                yield seq, None, []
+                continue
+            try:
+                body = parse_body(stored.body)
+            except (UnicodeDecodeError, ValueError):
+                yield seq, None, []
+                continue
+            parsed = parse_segments(seq, body.get("segments")) or []
+            yield (
+                seq,
+                None,
+                [Segment(s.stream, s.partition, s.rows, s.root) for s in parsed],
+            )
 
 
 def _table_streams(target: _RetentionTarget) -> tuple[str, list[str]]:

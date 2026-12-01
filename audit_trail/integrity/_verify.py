@@ -87,6 +87,7 @@ collected, never only the first. Findings name rows by table, ``id``,
 from __future__ import annotations
 
 import bisect
+import hashlib
 import hmac
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -110,17 +111,17 @@ from audit_trail.integrity._block import (
     retire_coverage,
     transaction_leaf_row,
 )
-from audit_trail.integrity._canonical import CanonicalEncodingError
+from audit_trail.integrity._canonical import CanonicalEncodingError, canonical
 from audit_trail.integrity._checkpoint import Checkpoint
 from audit_trail.integrity._codec import b64, decode_strict, is_int, parse_rfc3339
 from audit_trail.integrity._commit import (
     ACTIVITY_GROUPS,
     ACTOR_FIELDS,
+    LEAF_CONTEXT,
     SCRUB_GROUPS,
     TRANSACTION_GROUPS,
     activity_groups,
     commitment,
-    leaf_hash,
     transaction_groups,
 )
 from audit_trail.integrity._history import KeyHistory, KeyProblem
@@ -337,6 +338,8 @@ class StoredBlock:
         signature: The stored ``signature``; ``None`` unsigned.
         key_id: The stored ``key_id``.
         alg: The stored ``alg``.
+        retired_partition: The stored ``retired_partition`` of a retire
+            block; not hashed, and not read by the verifier.
     """
 
     seq: int
@@ -348,6 +351,7 @@ class StoredBlock:
     signature: bytes | None = None
     key_id: str | None = None
     alg: str | None = None
+    retired_partition: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2102,16 +2106,28 @@ def _record_counts(payload: object) -> dict[tuple[str, str], int] | None:
     return None
 
 
+def leaf_text(table: str, row: Mapping[str, Any]) -> bytes | None:
+    """The canonical text a row's Merkle leaf hashes; ``None`` if it has none.
+
+    The one encoder of a stored row's sealed fields, for ``verify()`` and
+    for the bundles it must agree with byte for byte.
+    """
+    try:
+        if table == TRANSACTION:
+            return canonical(transaction_leaf_row(row))
+        return canonical(activity_leaf_row(row))
+    except (CanonicalEncodingError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def row_leaf(table: str, row: Mapping[str, Any]) -> bytes:
     """The leaf hash of a stored row of ``table``; 32 zero bytes when it
     cannot be encoded, which matches no sealed leaf."""
-    try:
-        if table == TRANSACTION:
-            return leaf_hash(transaction_leaf_row(row))
-        return leaf_hash(activity_leaf_row(row))
-    except (CanonicalEncodingError, KeyError, TypeError, AttributeError):
+    text = leaf_text(table, row)
+    if text is None:
         # A row that cannot be encoded matches no sealed leaf.
         return bytes(32)
+    return hashlib.sha256(b"\x00" + LEAF_CONTEXT + text).digest()
 
 
 def _id_window(floors: object, counts: object) -> dict[str, int] | None:

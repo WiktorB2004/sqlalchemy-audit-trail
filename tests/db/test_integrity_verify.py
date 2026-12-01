@@ -40,7 +40,7 @@ from audit_trail import (
     migrations,
     privacy,
 )
-from audit_trail.integrity import _seal, _verify_db
+from audit_trail.integrity import _read, _seal, _verify_db
 from audit_trail.integrity._block import (
     SealedSegment,
     Segment,
@@ -638,13 +638,13 @@ def test_a_seal_between_the_reads_is_no_rewind(
             session.commit()
         seal(env)
 
-    read = _verify_db._blocks
+    read = _read.read_blocks
 
-    def blocks(conn: Any, block: Any) -> Any:
+    def blocks(conn: Any, block: Any, **options: Any) -> Any:
         seal_more()
-        yield from read(conn, block)
+        yield from read(conn, block, **options)
 
-    monkeypatch.setattr(_verify_db, "_blocks", blocks)
+    monkeypatch.setattr(_verify_db, "read_blocks", blocks)
     report = run(env)
     assert report.failures == []
     assert report.status is Status.VALID
