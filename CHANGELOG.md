@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-01
+
 ### Changed
 
 - `import audit_trail` loads the names it exports on first use, so that the offline verifier runs without SQLAlchemy. `from audit_trail import X` and `audit_trail.X` work as before, submodules included
