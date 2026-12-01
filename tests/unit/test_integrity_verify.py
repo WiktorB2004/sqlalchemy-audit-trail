@@ -247,6 +247,7 @@ def test_the_core_imports_no_sqlalchemy() -> None:
         "audit_trail.integrity._codec",
         "audit_trail.integrity._merkle",
         "audit_trail.integrity._checkpoint",
+        "audit_trail.integrity._history",
         "audit_trail.integrity._note",
         "audit_trail.integrity._sign",
     }
@@ -276,6 +277,8 @@ def test_the_kinds_are_the_closed_sets() -> None:
         "UNKNOWN_KEY",
         "MALFORMED_BLOCK",
         "XID_REWIND",
+        "KEY_NOT_VALID",
+        "KEY_COMPROMISED",
     ]
     assert [kind.value for kind in NoteKind] == [
         "ERASED",

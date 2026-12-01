@@ -11,7 +11,7 @@ from typing import TypeVar
 
 import pytest
 
-from audit_trail.integrity._verify_db import _options
+from audit_trail.integrity._verify_db import verify_options
 from audit_trail.maintenance import KEEP, _retention_limits
 
 DAY = timedelta(days=1)
@@ -119,7 +119,7 @@ def test_transaction_retention_cannot_be_keep() -> None:
 
 
 def test_verify_reads_keep_as_keep_forever() -> None:
-    options = _options({20: KEEP, 10: DAY}, None, None, 100)
+    options = verify_options({20: KEEP, 10: DAY}, None, None, 100)
     assert options.streams == {
         "activity.20": None,
         "activity.10": DAY,
@@ -128,6 +128,6 @@ def test_verify_reads_keep_as_keep_forever() -> None:
     overrides: dict[int, timedelta | None] = {20: DAY}
     policy: dict[int, timedelta | None] = {20: KEEP}
     with pytest.raises(ValueError, match="severity 20 is KEEP"):
-        _options(ChainMap(overrides, policy), None, None, 100)
+        verify_options(ChainMap(overrides, policy), None, None, 100)
     with pytest.raises(ValueError, match="transaction_retention"):
-        _options({20: DAY}, KEEP, None, 100)
+        verify_options({20: DAY}, KEEP, None, 100)

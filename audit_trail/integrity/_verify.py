@@ -44,7 +44,10 @@ What it checks:
 
 - Signatures, given a ``SignatureVerifier``: a signed block by an unknown
   key is ``UNKNOWN_KEY``, one that does not verify ``BAD_SIGNATURE``, and
-  with ``require_signatures`` so is an unsigned one.
+  with ``require_signatures`` so is an unsigned one. Given a ``KeyHistory``
+  as well, a signature that verifies by a key outside its window at that
+  position is ``KEY_NOT_VALID``, or ``KEY_COMPROMISED`` from where the key
+  was compromised; such a signature counts as none.
 - Trusted checkpoints (``_checkpoint``): ``TRUNCATED`` when the chain ends
   below one, ``CHAIN_MISMATCH`` when its block has another hash or is of
   another incarnation, a ``FORKED`` note instead when a signed fork block
@@ -53,6 +56,14 @@ What it checks:
   ``FORKED_UNSIGNED`` note: it explains no checkpoint. A match
   makes the report ``ANCHORED``; the blocks after the newest match are an
   ``UNANCHORED_TAIL`` note.
+- A ``checkpoint`` block that records a signed note (``record_checkpoint``)
+  must name a block before it, with its hash (``MALFORMED_BLOCK``); that
+  block may then be a fork's prior checkpoint.
+- Given an earlier clean report (``since``), its head must still be in the
+  chain (``TRUNCATED`` or ``CHAIN_MISMATCH``). When the chain is still in
+  the head's incarnation, only the segments of the seal blocks after it are
+  compared with rows (``rows_from``), and the scrub counts, which need every
+  row, are left to the next full run.
 
 Rows are judged per *incarnation* of the chain: an ``xid`` below its
 ``enforce_from`` is ``PRE_GENESIS``, one at or above its sealed horizon is
@@ -112,6 +123,7 @@ from audit_trail.integrity._commit import (
     leaf_hash,
     transaction_groups,
 )
+from audit_trail.integrity._history import KeyHistory, KeyProblem
 from audit_trail.integrity._merkle import MerkleTree
 from audit_trail.integrity._note import NoteError
 from audit_trail.integrity._sign import (
@@ -152,6 +164,8 @@ class FailureKind(StrEnum):
     UNKNOWN_KEY = "UNKNOWN_KEY"
     MALFORMED_BLOCK = "MALFORMED_BLOCK"
     XID_REWIND = "XID_REWIND"
+    KEY_NOT_VALID = "KEY_NOT_VALID"
+    KEY_COMPROMISED = "KEY_COMPROMISED"
 
 
 class NoteKind(StrEnum):
@@ -287,6 +301,13 @@ class VerificationReport:
         verified_to: ``seq`` of the last block checked.
         failures: Every failure, in the order found.
         notes: Every note, acknowledged failures included.
+        head: The last block checked, as an unsigned checkpoint statement:
+            the chain, its ``seq`` and hash, and the sealed horizon, time
+            and incarnation then. Keep the report to pass it to
+            ``prepare_checkpoint(verified=...)`` or ``verify(since=...)``.
+        since: The ``seq`` of the earlier report's head when this run
+            compared only the rows after it (``verify(since=...)``);
+            ``None`` for a full run.
     """
 
     status: Status
@@ -294,6 +315,8 @@ class VerificationReport:
     verified_to: int | None
     failures: list[Finding]
     notes: list[Finding]
+    head: Checkpoint | None = None
+    since: int | None = None
 
     def kinds(self) -> set[FailureKind | NoteKind]:
         """The kinds of every failure and note."""
@@ -788,6 +811,15 @@ class Verifier:
             writers all sign.
         checkpoints: Trusted checkpoints to check the chain against; see
             ``report``.
+        key_history: The window of each key: a signature that verifies by
+            a key outside it at its position (a block's ``seq``, or the
+            ``seq`` a checkpoint names) is ``KEY_NOT_VALID`` or
+            ``KEY_COMPROMISED``, and counts as unsigned. Needs
+            ``signatures``.
+        since: The head of an earlier clean report. It must be in the
+            chain; while the chain is in its incarnation, ``rows_from``
+            says which rows to give, and only the seal blocks after it are
+            compared with them.
     """
 
     def __init__(
@@ -802,18 +834,26 @@ class Verifier:
         signatures: SignatureVerifier | None = None,
         require_signatures: bool = False,
         checkpoints: Sequence[Checkpoint] = (),
+        key_history: KeyHistory | None = None,
+        since: Checkpoint | None = None,
     ) -> None:
         if require_signatures and signatures is None:
             raise ValueError("require_signatures needs a signature verifier")
+        if key_history is not None and signatures is None:
+            raise ValueError("key_history needs a signature verifier")
         self._signatures = signatures
+        self._history = key_history
+        self._since = since
+        self._partial = False
+        # Every block's stored hash, by seq; the last block read.
+        self._block_hashes: dict[int, bytes] = {}
+        self._last: StoredBlock | None = None
         self._require_signatures = require_signatures
         self.signed: set[int] = set()
         """Blocks whose signature verified with a known key."""
         self._checkpoints = tuple(checkpoints)
         self._chain_id: str | None = None
-        # Stored hashes of the blocks the checkpoints name, and the
-        # incarnation each block is in.
-        self._hashes: dict[int, bytes] = {}
+        # The incarnation of each block the checkpoints name.
         self._incarnation_at: dict[int, int] = {}
         # Hashes of the blocks a fork may name as its prior checkpoint.
         self._anchors: dict[int, bytes] = {}
@@ -852,6 +892,7 @@ class Verifier:
             ACTIVITY: Counter(),
         }
         self._chain(blocks)
+        self._check_since()
 
     # -- blocks --
 
@@ -865,8 +906,12 @@ class Verifier:
         previous: bytes | None = None
         chain: str | None = None
         wanted = {checkpoint.seq for checkpoint in self._checkpoints}
+        if self._since is not None:
+            wanted.add(self._since.seq)
         for number, block in enumerate(blocks, start=1):
             self._last_seq = block.seq
+            self._last = block
+            self._block_hashes[block.seq] = block.block_hash
             expected_prev = ZERO_HASH if previous is None else previous
             if block.prev_hash != expected_prev:
                 self._fail(
@@ -886,7 +931,6 @@ class Verifier:
             self._check_signature(block)
             chain = self._read_block(block, number, chain)
             if block.seq in wanted:
-                self._hashes[block.seq] = block.block_hash
                 # A fork block is the first block of the incarnation it starts.
                 self._incarnation_at[block.seq] = len(self.incarnations)
         if not self.incarnations:
@@ -956,7 +1000,25 @@ class Verifier:
                 seq=block.seq,
             )
             return
+        if self._outside_window(block.key_id, block.seq, "the block"):
+            return
         self.signed.add(block.seq)
+
+    def _outside_window(self, key_id: str, position: int, what: str) -> bool:
+        """Fail a verified signature outside its key's window; whether it was."""
+        if self._history is None:
+            return False
+        found = self._history.check(key_id, position)
+        if found is None:
+            return False
+        problem, detail = found
+        kind = (
+            FailureKind.KEY_COMPROMISED
+            if problem is KeyProblem.COMPROMISED
+            else FailureKind.KEY_NOT_VALID
+        )
+        self._fail(kind, f"{what}: {detail}", seq=position)
+        return True
 
     def _body(
         self, block: StoredBlock, number: int, chain: str | None
@@ -1033,11 +1095,91 @@ class Verifier:
             if not is_int(body.get("xid_to")):
                 malformed("the checkpoint block has no xid_to")
                 return
+            if "note" in body:
+                head = self._recorded_head(block, body["note"])
+                if head is None:
+                    malformed("the recorded checkpoint names no block before it")
+                    return
+                # The head of a recorded checkpoint is a checkpoint too.
+                self._anchors[head.seq] = head.block_hash
             self._anchors[block.seq] = block.block_hash
         elif kind == "fork":
             self._read_fork(block, body, incarnation)
         else:
             malformed(f"{kind!r} blocks are not supported by this verifier")
+
+    def _recorded_head(self, block: StoredBlock, note: object) -> Checkpoint | None:
+        """The checkpoint a checkpoint block records, if it names a block
+        of this chain before it, with its hash.
+
+        Its signatures are not checked here: ``record_checkpoint`` checked
+        them, and the copy kept off the database is the one to trust.
+        """
+        if not isinstance(note, str):
+            return None
+        try:
+            head = Checkpoint.from_note(note)
+        except NoteError:
+            return None
+        stored = self._block_hashes.get(head.seq)
+        if (
+            head.chain != self._chain_id
+            or head.seq >= block.seq
+            or stored is None
+            or not hmac.compare_digest(stored, head.block_hash)
+        ):
+            return None
+        return head
+
+    def _check_since(self) -> None:
+        """Check an earlier report's head against the chain; go partial.
+
+        Rows are compared only after the head when the head is still in the
+        chain, with its hash and incarnation, and the chain is still in that
+        incarnation: a fork since may have moved rows between incarnations.
+        """
+        since = self._since
+        if since is None:
+            return
+        stored = self._block_hashes.get(since.seq)
+        where = {"seq": since.seq}
+        if since.chain != self._chain_id:
+            self._fail(
+                FailureKind.CHAIN_MISMATCH,
+                "the earlier report is of another chain",
+                **where,
+            )
+            return
+        if stored is None:
+            self._fail(
+                FailureKind.TRUNCATED,
+                f"the chain ends below the earlier report's head, at {self._last_seq}",
+                **where,
+            )
+            return
+        if not hmac.compare_digest(stored, since.block_hash) or (
+            self._incarnation_at.get(since.seq) != since.incarnation
+        ):
+            self._fail(
+                FailureKind.CHAIN_MISMATCH,
+                "the block at the earlier report's head has another hash",
+                **where,
+            )
+            return
+        self._partial = self.incarnations[-1].number == since.incarnation
+
+    @property
+    def rows_from(self) -> tuple[int, dict[str, int] | None] | None:
+        """Which rows a run after an earlier report needs; ``None``: all.
+
+        ``(xid, id_floor)``: the rows with an ``xid`` at or above the
+        earlier head's sealed horizon and, after a fork with an id window,
+        an ``id`` above the floor of their stream: the rows of the current
+        incarnation that no seal block up to the head holds.
+        """
+        if not self._partial or self._since is None:
+            return None
+        return self._since.xid_to, self.incarnations[-1].id_floor
 
     def _read_fork(
         self, block: StoredBlock, body: Mapping[str, Any], current: Incarnation
@@ -1509,7 +1651,7 @@ class Verifier:
                 )
         if final:
             for key, segment in expected.items():
-                if key not in state.closed:
+                if key not in state.closed and not self._before_since(key[0]):
                     self._fail(
                         FailureKind.ROW_COUNT_MISMATCH,
                         f"the segment seals {segment.rows} rows, the partition has 0",
@@ -1520,6 +1662,10 @@ class Verifier:
                         count=0,
                         root=b64(MerkleTree().root()),
                     )
+
+    def _before_since(self, seq: int) -> bool:
+        """Whether a run after an earlier report leaves block ``seq`` out."""
+        return self._partial and self._since is not None and seq <= self._since.seq
 
     # -- schema and scrubs --
 
@@ -1719,7 +1865,7 @@ class Verifier:
         """Finish: the scrub counts and the horizon, then the report."""
         if not self._has_horizon:
             raise ValueError("set the horizon before the report")
-        if self._count_scrubs:
+        if self._count_scrubs and not self._partial:
             self._check_scrubs()
         current = self.incarnations[-1]
         if self._horizon < current.sealed_to:
@@ -1747,7 +1893,30 @@ class Verifier:
         else:
             status = Status.VALID
         anchor = Anchor.ANCHORED if anchored else Anchor.UNANCHORED
-        return VerificationReport(status, anchor, self._last_seq, failures, notes)
+        return VerificationReport(
+            status,
+            anchor,
+            self._last_seq,
+            failures,
+            notes,
+            head=self._head(),
+            since=self._since.seq if self._partial and self._since else None,
+        )
+
+    def _head(self) -> Checkpoint | None:
+        """The last block, as the statement of a checkpoint naming it."""
+        last, chain = self._last, self._chain_id
+        if last is None or chain is None:
+            return None
+        current = self.incarnations[-1]
+        return Checkpoint(
+            chain,
+            last.seq,
+            last.block_hash,
+            current.sealed_to,
+            last.sealed_at,
+            current.number,
+        )
 
     def _check_checkpoints(self) -> bool:
         """Match the chain against each trusted checkpoint; whether one matched.
@@ -1779,7 +1948,7 @@ class Verifier:
                 continue
             if self._signatures is not None and checkpoint.signatures:
                 try:
-                    checkpoint.verify(self._signatures)
+                    keys = checkpoint.verify(self._signatures)
                 except NoteError as exc:
                     kind = (
                         FailureKind.UNKNOWN_KEY
@@ -1788,6 +1957,13 @@ class Verifier:
                     )
                     self._fail(kind, f"checkpoint: {exc}", **where)
                     continue
+                outside = [
+                    key_id
+                    for key_id in keys
+                    if self._outside_window(key_id, checkpoint.seq, "checkpoint")
+                ]
+                if outside:
+                    continue
             if checkpoint.chain != self._chain_id:
                 self._fail(
                     FailureKind.CHAIN_MISMATCH,
@@ -1795,7 +1971,7 @@ class Verifier:
                     **where,
                 )
                 continue
-            stored = self._hashes.get(checkpoint.seq)
+            stored = self._block_hashes.get(checkpoint.seq)
             if stored is not None and hmac.compare_digest(
                 stored, checkpoint.block_hash
             ):

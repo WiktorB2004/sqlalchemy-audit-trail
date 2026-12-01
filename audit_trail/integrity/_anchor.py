@@ -8,6 +8,14 @@ mode, an RFC 3161 timestamp, or a printed sheet. With
 flushed the block, so that a failover that loses the newest blocks is not
 mistaken for an attack.
 
+``prepare_checkpoint`` and ``record_checkpoint`` split an export in two,
+so that signing holds no lock and no transaction: a person may take
+seconds to type a PIN. ``prepare_checkpoint`` returns the unsigned
+statement of a head that verified (now, or in a report kept from an earlier
+run) and leaves the connection idle; the caller signs it at its own pace;
+``record_checkpoint`` checks the signatures and the head against the chain,
+and appends a ``checkpoint`` block holding the note, once per note.
+
 ``declare_fork`` starts a new incarnation of the chain after a restore,
 before any writer runs. How it is used depends on how the database came
 back:
@@ -31,12 +39,13 @@ a key it knows. A checkpoint taken after the fork is never explained by it.
 
 from __future__ import annotations
 
+import inspect
 import re
 import time
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import Connection, Table, desc, func, select, text
 from sqlalchemy.exc import OperationalError
@@ -49,9 +58,11 @@ from audit_trail.integrity._block import (
     activity_stream,
     checkpoint_body,
     fork_body,
+    parse_body,
     seal_body,
 )
 from audit_trail.integrity._checkpoint import Checkpoint, check_extensions
+from audit_trail.integrity._history import KeyHistory
 from audit_trail.integrity._seal import (
     SealRefusedError,
     block_table,
@@ -63,14 +74,25 @@ from audit_trail.integrity._seal import (
     sequence_value,
     window_clauses,
 )
-from audit_trail.integrity._sign import Signer
+from audit_trail.integrity._sign import SignatureVerifier, Signer
+from audit_trail.integrity._verify import VerificationReport
+from audit_trail.integrity._verify_db import (
+    clean_head,
+    run_verification,
+    verify_options,
+)
 from audit_trail.tables import AuditTables
+
+if TYPE_CHECKING:
+    # Sync-only hosts lack greenlet; only the async variants need asyncio.
+    from sqlalchemy.ext.asyncio import AsyncConnection
 
 DEFAULT_REPLICATION_TIMEOUT = timedelta(seconds=30)
 """Default wait for the synchronous standbys in ``export_checkpoint``."""
 
 ANCHOR_KINDS = ("genesis", "checkpoint", "fork")
-"""Blocks a fork can name as its last good checkpoint."""
+"""Blocks a fork can name as its last good checkpoint, besides the head of a
+recorded checkpoint (``record_checkpoint``)."""
 
 NO_STANDBY_GRACE = timedelta(seconds=2)
 """How long ``require_replicated`` waits for a configured synchronous standby
@@ -188,26 +210,9 @@ def export_checkpoint(
     try:
         with connection.begin():
             _lock(connection, block)
-            head = sealed_horizon(connection, block)
-            last = last_block(connection, block)
-            if head is None or last is None:
-                raise _no_genesis(block)
-            chain, xid_to = head
-            incarnation = current_window(connection, block).incarnation
-            seq = int(last.seq) + 1
-            body = checkpoint_body(chain, seq, xid_to)
-            digest = insert_block(
-                connection,
-                block,
-                seq,
-                "checkpoint",
-                bytes(last.block_hash),
-                body,
-                signer,
-            )
-            sealed_at = connection.execute(
-                select(block.c.sealed_at).where(block.c.seq == seq)
-            ).scalar_one()
+            seq, digest = _append_checkpoint(connection, block, signer)
+            statement = head_at(connection, block, seq)
+            assert statement is not None  # just written
             committing = True  # only the COMMIT is left
     except OperationalError as exc:
         if not committing:
@@ -218,10 +223,347 @@ def export_checkpoint(
         raise problem from exc
     if require_replicated:
         wait_replicated(connection, seq, replication_timeout)
-    checkpoint = Checkpoint(
-        chain, seq, digest, xid_to, sealed_at, incarnation, extensions=lines
-    )
+    checkpoint = replace(statement, extensions=lines)
     return checkpoint if signer is None else checkpoint.signed([signer])
+
+
+async def aexport_checkpoint(
+    connection: AsyncConnection,
+    tables: AuditTables,
+    *,
+    signer: Signer | None = None,
+    require_replicated: bool = False,
+    replication_timeout: timedelta = DEFAULT_REPLICATION_TIMEOUT,
+    extensions: Iterable[str] = (),
+) -> Checkpoint:
+    """Async ``export_checkpoint``, on an ``AsyncConnection``; the same arguments.
+
+    Runs ``export_checkpoint`` through ``run_sync``, so ``signer`` runs on
+    the event loop: for a signer that waits (a person, a remote service),
+    use ``aprepare_checkpoint`` and ``arecord_checkpoint``.
+
+    Raises:
+        ValueError: As ``export_checkpoint``.
+        SealRefusedError: As ``export_checkpoint``.
+        ReplicationError: As ``export_checkpoint``.
+    """
+    return await connection.run_sync(
+        lambda sync_conn: export_checkpoint(
+            sync_conn,
+            tables,
+            signer=signer,
+            require_replicated=require_replicated,
+            replication_timeout=replication_timeout,
+            extensions=extensions,
+        )
+    )
+
+
+def head_at(connection: Connection, block: Table, seq: int) -> Checkpoint | None:
+    """The unsigned statement of a checkpoint naming block ``seq``.
+
+    Read from the chain in the caller's transaction: the block's hash and
+    time, the sealed horizon of the newest genesis, seal or fork block at or
+    before it, and the incarnation of the newest fork at or before it.
+    ``None`` when there is no such block, or no genesis before it.
+    """
+    found = connection.execute(
+        select(block.c.block_hash, block.c.sealed_at).where(block.c.seq == seq)
+    ).one_or_none()
+    horizon = sealed_horizon(connection, block, upto=seq)
+    if found is None or horizon is None:
+        return None
+    fork = connection.execute(
+        select(block.c.body)
+        .where(block.c.kind == "fork", block.c.seq <= seq)
+        .order_by(block.c.seq.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    incarnation = 1 if fork is None else int(parse_body(bytes(fork))["incarnation"])
+    chain, xid_to = horizon
+    return Checkpoint(
+        chain, seq, bytes(found.block_hash), xid_to, found.sealed_at, incarnation
+    )
+
+
+def _append_checkpoint(
+    connection: Connection, block: Table, signer: Signer | None, note: str | None = None
+) -> tuple[int, bytes]:
+    """Append a ``checkpoint`` block after the last one; its ``seq`` and hash.
+
+    Run under the sealer's lock (``_lock``), in the caller's transaction.
+    """
+    head = sealed_horizon(connection, block)
+    last = last_block(connection, block)
+    if head is None or last is None:
+        raise _no_genesis(block)
+    chain, xid_to = head
+    seq = int(last.seq) + 1
+    body = checkpoint_body(chain, seq, xid_to, note=note)
+    digest = insert_block(
+        connection, block, seq, "checkpoint", bytes(last.block_hash), body, signer
+    )
+    return seq, digest
+
+
+class CheckpointRefusedError(ValueError):
+    """``prepare_checkpoint`` would not prepare a statement.
+
+    Attributes:
+        report: The verification that has failures, or whose head is no
+            longer in the chain.
+    """
+
+    def __init__(self, message: str, report: VerificationReport) -> None:
+        super().__init__(message)
+        self.report = report
+
+
+def prepare_checkpoint(
+    connection: Connection,
+    tables: AuditTables,
+    *,
+    verify: Mapping[str, Any] | None = None,
+    verified: VerificationReport | None = None,
+    extensions: Iterable[str] = (),
+) -> Checkpoint:
+    """The unsigned statement of a checkpoint of a head that verified.
+
+    The first half of a checkpoint whose signer takes its time, such as a
+    person typing a PIN: sign the result (``Checkpoint.signed``, or any C2SP
+    note signer over ``Checkpoint.text``), then give the note to
+    ``record_checkpoint``. Nothing is written and no lock is taken, and the
+    connection is left with no transaction open, so nothing waits for the
+    signer. Blocks written meanwhile are not covered: the checkpoint names
+    the head as it was.
+
+    Give exactly one of:
+
+    - ``verify``: run ``verify`` now on this connection, in short ``READ
+      ONLY`` transactions, with these keyword arguments of it (``{}`` for
+      none), and prepare for the last block it checked;
+    - ``verified``: the report of an earlier ``verify``, for example a long
+      nightly run the host stored. It must have no failures, and its head
+      must still be a block of this chain, with its hash; the statement is
+      for that head, not a newer one. ``verify(since=report)`` brings a
+      report up to the current head quickly.
+
+    Args:
+        connection: A connection that can read the audit tables and the
+            block table, not in a transaction.
+        tables: Audit tables built with integrity.
+        verify: Keyword arguments for ``verify``: ``retention``,
+            ``transaction_retention``,
+            ``system_severity``, ``chunk_rows``, ``checkpoints``,
+            ``verifier``, ``require_signatures``, ``key_history`` and
+            ``since``.
+        verified: The report of an earlier ``verify``.
+        extensions: The application's lines, as ``export_checkpoint`` takes
+            them, signed with the statement.
+
+    Returns:
+        The checkpoint, unsigned, naming the verified head.
+
+    Raises:
+        CheckpointRefusedError: The verification, or the report, has
+            failures (``report`` holds it), or the report's head is not a
+            block of this chain as it is now.
+        ValueError: Both or neither of ``verify`` and ``verified``, an
+            unknown ``verify`` argument, an invalid extension line, a
+            connection in a transaction, or as ``verify``.
+    """
+    lines = check_extensions(extensions)
+    if (verify is None) == (verified is None):
+        raise ValueError("give either verify or verified")
+    _check_idle(connection, "prepare_checkpoint")
+    block = block_table(tables)
+    if verify is not None:
+        allowed = inspect.signature(verify_options).parameters
+        unknown = sorted(set(verify) - set(allowed))
+        if unknown:
+            raise ValueError(f"verify takes no argument {', '.join(unknown)}")
+        options = verify_options(**verify)
+        report = run_verification(connection, tables, block, options)
+        name = "verify"
+    else:
+        assert verified is not None
+        report, name = verified, "verified"
+    head = clean_head(report, name, CheckpointRefusedError)
+    with _pg.read_only(connection):
+        current = head_at(connection, block, head.seq)
+    if current is None or current.text != head.text:
+        raise CheckpointRefusedError(
+            f"the report's head, block {head.seq}, is not a block of this chain "
+            "as it is now",
+            report,
+        )
+    return replace(current, extensions=lines)
+
+
+async def aprepare_checkpoint(
+    connection: AsyncConnection,
+    tables: AuditTables,
+    *,
+    verify: Mapping[str, Any] | None = None,
+    verified: VerificationReport | None = None,
+    extensions: Iterable[str] = (),
+) -> Checkpoint:
+    """Async ``prepare_checkpoint``, on an ``AsyncConnection``; the same arguments.
+
+    Raises:
+        CheckpointRefusedError: As ``prepare_checkpoint``.
+        ValueError: As ``prepare_checkpoint``.
+    """
+    return await connection.run_sync(
+        lambda sync_conn: prepare_checkpoint(
+            sync_conn,
+            tables,
+            verify=verify,
+            verified=verified,
+            extensions=extensions,
+        )
+    )
+
+
+@dataclass(frozen=True)
+class RecordedCheckpoint:
+    """What ``record_checkpoint`` stored.
+
+    Attributes:
+        seq: The ``checkpoint`` block that holds the note.
+        checkpoint: The checkpoint, with its signatures.
+        created: ``False`` when the same note was recorded before, and this
+            is the block that holds it.
+    """
+
+    seq: int
+    checkpoint: Checkpoint
+    created: bool
+
+
+def record_checkpoint(
+    connection: Connection,
+    tables: AuditTables,
+    note: Checkpoint | str,
+    *,
+    verifier: SignatureVerifier,
+    key_history: KeyHistory | None = None,
+    signer: Signer | None = None,
+) -> RecordedCheckpoint:
+    """Store a signed checkpoint in the chain, once.
+
+    The second half of ``prepare_checkpoint``. Before it writes, it checks
+    the note: every signature of a key ``verifier`` knows verifies, at least
+    one does, and with ``key_history`` each of those keys may sign at the
+    ``seq`` the checkpoint names. Then, under the sealer's advisory lock in
+    a ``READ COMMITTED`` transaction of its own, it checks that the
+    statement is the head as the chain holds it (chain, ``seq``, hash,
+    sealed horizon, time and incarnation), appends a ``checkpoint`` block
+    whose body holds the note, and commits.
+
+    The same note, byte for byte, recorded again returns the block that
+    holds it, and writes nothing: retry freely after a lost connection. The
+    same head with other signatures (a cosignature added) is another note.
+
+    Keep the note off the database as well: the copy in the chain lets
+    ``declare_fork`` take its head as the last good checkpoint, but only a
+    copy that the database cannot reach anchors ``verify``.
+
+    Args:
+        connection: A connection that may insert into the block table, not
+            in a transaction and not in ``AUTOCOMMIT`` mode.
+        tables: Audit tables built with integrity.
+        note: The signed checkpoint, or its note text.
+        verifier: Checks the note's signatures.
+        key_history: When each key was valid, by block ``seq``.
+        signer: Signs the ``checkpoint`` block (not the note), for a chain
+            verified with ``require_signatures``. It runs inside the
+            transaction, so give a key that does not wait, such as the
+            sealer's.
+
+    Returns:
+        The block that holds the note, and whether this call wrote it.
+
+    Raises:
+        NoteError: The note is not a checkpoint (``MALFORMED``), a
+            signature does not verify (``BAD_SIGNATURE``), or none is of a
+            key the verifier knows (``UNKNOWN_KEY``).
+        ValueError: The note is unsigned, a key is outside its window, the
+            head is not a block of this chain as it is, the connection is in
+            a transaction or in ``AUTOCOMMIT`` mode, the server is in
+            recovery, or the tables were built without integrity.
+        OperationalError: The connection was lost, also during the
+            ``COMMIT``; whether the block was written, a retry with the
+            same note tells, and writes it at most once.
+    """
+    checkpoint = Checkpoint.from_note(note) if isinstance(note, str) else note
+    if not checkpoint.signatures:
+        raise ValueError("the checkpoint is not signed; sign it first")
+    for key_id in checkpoint.verify(verifier):
+        if key_history is not None and (
+            found := key_history.check(key_id, checkpoint.seq)
+        ):
+            raise ValueError(f"the checkpoint is signed outside a window: {found[1]}")
+    stored = checkpoint.to_note()
+    statement = replace(checkpoint, signatures=(), extensions=()).text
+    block = block_table(tables)
+    _pg.check_transactional(connection, "record_checkpoint")
+    _check_idle(connection, "record_checkpoint")
+    with connection.begin():
+        _lock(connection, block)
+        current = head_at(connection, block, checkpoint.seq)
+        if current is None or current.text != statement:
+            raise ValueError(
+                f"the checkpoint does not name block {checkpoint.seq} of this "
+                "chain as it is"
+            )
+        for seq, recorded in recorded_notes(connection, block, checkpoint.seq):
+            if recorded == stored:
+                return RecordedCheckpoint(seq, checkpoint, False)
+        seq, _digest = _append_checkpoint(connection, block, signer, stored)
+    return RecordedCheckpoint(seq, checkpoint, True)
+
+
+async def arecord_checkpoint(
+    connection: AsyncConnection,
+    tables: AuditTables,
+    note: Checkpoint | str,
+    *,
+    verifier: SignatureVerifier,
+    key_history: KeyHistory | None = None,
+    signer: Signer | None = None,
+) -> RecordedCheckpoint:
+    """Async ``record_checkpoint``, on an ``AsyncConnection``; the same arguments.
+
+    Raises:
+        NoteError: As ``record_checkpoint``.
+        ValueError: As ``record_checkpoint``.
+        OperationalError: As ``record_checkpoint``.
+    """
+    return await connection.run_sync(
+        lambda sync_conn: record_checkpoint(
+            sync_conn,
+            tables,
+            note,
+            verifier=verifier,
+            key_history=key_history,
+            signer=signer,
+        )
+    )
+
+
+def recorded_notes(
+    connection: Connection, block: Table, after: int
+) -> Iterator[tuple[int, str]]:
+    """``(seq, note)`` of each checkpoint block after ``after`` holding a note."""
+    for row in connection.execute(
+        select(block.c.seq, block.c.body)
+        .where(block.c.kind == "checkpoint", block.c.seq > after)
+        .order_by(block.c.seq)
+    ):
+        note = parse_body(bytes(row.body)).get("note")
+        if isinstance(note, str):
+            yield int(row.seq), note
 
 
 def _cut_commit(
@@ -565,6 +907,33 @@ def declare_fork(
     return Fork(seq, incarnation, closing_seq, horizon, floors, counts)
 
 
+async def adeclare_fork(
+    connection: AsyncConnection,
+    tables: AuditTables,
+    last_good_checkpoint: Checkpoint | str,
+    *,
+    reason: str,
+    signer: Signer | None = None,
+    id_window: bool | None = None,
+) -> Fork:
+    """Async ``declare_fork``, on an ``AsyncConnection``; the same arguments.
+
+    Raises:
+        ValueError: As ``declare_fork``.
+        SealRefusedError: As ``declare_fork``.
+    """
+    return await connection.run_sync(
+        lambda sync_conn: declare_fork(
+            sync_conn,
+            tables,
+            last_good_checkpoint,
+            reason=reason,
+            signer=signer,
+            id_window=id_window,
+        )
+    )
+
+
 def _check_idle(connection: Connection, name: str) -> None:
     if connection.in_transaction():
         raise ValueError(
@@ -625,10 +994,21 @@ def _check_checkpoint(
             f"the checkpoint at block {checkpoint.seq} does not match this chain; "
             "give the newest checkpoint the restored database still has"
         )
-    if found.kind not in ANCHOR_KINDS:
-        raise ValueError(
-            f"block {checkpoint.seq} is a {found.kind} block, not a checkpoint"
-        )
+    if found.kind in ANCHOR_KINDS:
+        return
+    for _seq, note in recorded_notes(connection, block, checkpoint.seq):
+        try:
+            recorded = Checkpoint.from_note(note)
+        except ValueError:
+            continue
+        if recorded.seq == checkpoint.seq and (
+            recorded.block_hash == checkpoint.block_hash
+        ):
+            # The head of a recorded checkpoint.
+            return
+    raise ValueError(
+        f"block {checkpoint.seq} is a {found.kind} block, not a checkpoint"
+    )
 
 
 def _floors(
