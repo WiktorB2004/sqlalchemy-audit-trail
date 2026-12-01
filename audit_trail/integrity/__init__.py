@@ -15,7 +15,9 @@ no lock or transaction. A ``KeyHistory`` says from which block on each key
 may no longer sign. ``erasure_journal`` lists the scrubs since a point, for
 a checkpoint to commit to, and ``reapply_erasures`` erases those rows again
 after a restore brought them back. ``export_bundle`` writes a range of the
-chain and the rows it seals to one file, to check without the database.
+chain and the rows it seals to one file, and ``verify_bundle`` checks it
+without the database, also from the command line: ``python -m
+audit_trail.integrity verify-bundle``.
 
 This makes the log tamper-evident, not tamper-proof: a change is detected,
 not prevented, and what verification can detect depends on where the
@@ -56,6 +58,7 @@ if TYPE_CHECKING:
         aexport_bundle,
         export_bundle,
     )
+    from audit_trail.integrity._bundle_verify import BundleError, verify_bundle
     from audit_trail.integrity._canonical import CanonicalEncodingError
     from audit_trail.integrity._checkpoint import Checkpoint
     from audit_trail.integrity._history import KeyHistory, KeyWindow
@@ -103,6 +106,7 @@ _LAZY = {
     "SCOPE_KEYS": "_verify",
     "Anchor": "_verify",
     "BlockRange": "_bundle",
+    "BundleError": "_bundle_verify",
     "BundleResult": "_bundle",
     "CanonicalEncodingError": "_canonical",
     "Checkpoint": "_checkpoint",
@@ -148,6 +152,7 @@ _LAZY = {
     "reapply_erasures": "_journal",
     "record_checkpoint": "_anchor",
     "verify": "_verify_db",
+    "verify_bundle": "_bundle_verify",
 }
 
 
@@ -169,6 +174,7 @@ __all__ = [
     "SCOPE_KEYS",
     "Anchor",
     "BlockRange",
+    "BundleError",
     "BundleResult",
     "CanonicalEncodingError",
     "Checkpoint",
@@ -215,4 +221,5 @@ __all__ = [
     "reapply_erasures",
     "record_checkpoint",
     "verify",
+    "verify_bundle",
 ]

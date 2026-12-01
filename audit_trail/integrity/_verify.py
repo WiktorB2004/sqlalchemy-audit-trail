@@ -82,6 +82,12 @@ observed (``pin``); such a failure is reported as an ``ACKNOWLEDGED`` note
 naming the ack, and a failure that changed since is reported again. Every failure is
 collected, never only the first. Findings name rows by table, ``id``,
 ``xid`` and partition, never by a value or a salt.
+
+A bundle (``_bundle_verify``) is checked by the same ``Verifier``, given a
+range of the chain (``after``, ``bundle=True``) and its rows tagged with
+their seal blocks (``check_sealed``). What the range cannot show is
+``OUT_OF_SCOPE``: a checkpoint naming a block outside it, a block naming one
+before it, and a scrub whose record counts more rows than carry its stamp.
 """
 
 from __future__ import annotations
@@ -167,6 +173,7 @@ class FailureKind(StrEnum):
     XID_REWIND = "XID_REWIND"
     KEY_NOT_VALID = "KEY_NOT_VALID"
     KEY_COMPROMISED = "KEY_COMPROMISED"
+    MANIFEST_MISMATCH = "MANIFEST_MISMATCH"
 
 
 class NoteKind(StrEnum):
@@ -181,6 +188,8 @@ class NoteKind(StrEnum):
     FORKED = "FORKED"
     FORKED_UNSIGNED = "FORKED_UNSIGNED"
     ACKNOWLEDGED = "ACKNOWLEDGED"
+    OUT_OF_SCOPE = "OUT_OF_SCOPE"
+    UNANCHORED = "UNANCHORED"
 
 
 class Status(StrEnum):
@@ -253,6 +262,17 @@ PIN_FIELDS = ("seq", "table", "partition", "stream", "id", "xid", "group", "coun
 _TEXT_PIN_FIELDS = frozenset({"table", "partition", "stream", "group", "root"})
 
 PinKey = tuple[tuple[str, object], ...]
+
+_NO_HORIZON = 1 << 64
+"""Above every ``xid``: the horizon of a run with no live database."""
+
+_HORIZON_FIELDS = {
+    "genesis": "enforce_from",
+    "seal": "xid_to",
+    "checkpoint": "xid_to",
+    "fork": "xid_at_fork",
+}
+"""The body field that names the sealed horizon, by block kind."""
 
 
 @dataclass(frozen=True)
@@ -382,6 +402,12 @@ class Incarnation:
         space: ``number`` of the first incarnation of its xid space. A fork
             with an id window starts a new one (the restored cluster counts
             xids from low again); a fork without one keeps the space.
+        open_start: Where its next seal block starts is not known: a range
+            of the chain (a bundle) began after a block that names no
+            horizon. The first seal block then sets it.
+
+    ``number`` is 0 for the incarnation a range of the chain begins in when
+    the block before the range does not name it.
     """
 
     number: int
@@ -390,6 +416,7 @@ class Incarnation:
     id_floor: dict[str, int] | None = None
     id_ceiling: dict[str, int] | None = None
     space: int = 1
+    open_start: bool = False
 
     @property
     def sealed_to(self) -> int:
@@ -780,6 +807,30 @@ class _Record:
     payload: object
 
 
+@dataclass(frozen=True)
+class SealedRow:
+    """A row of a bundle, with the seal block that holds it.
+
+    Attributes:
+        seq: The seal block.
+        table: ``"transaction"`` or ``"activity"``.
+        partition: Name of its partition, without schema.
+        stream: Its stream.
+        leaf: Its Merkle leaf hash.
+        row: Its columns, as ``check_groups`` reads them.
+        unreadable: Its erasable values had no canonical encoding when the
+            bundle was written (``COMMITMENT_MISMATCH``).
+    """
+
+    seq: int
+    table: str
+    partition: str
+    stream: str
+    leaf: bytes
+    row: Mapping[str, Any]
+    unreadable: bool = False
+
+
 class Verifier:
     """Checks a chain and the rows it seals.
 
@@ -787,7 +838,10 @@ class Verifier:
     the horizon (here or with ``set_horizon``, read after the blocks), call
     ``check_partition`` for every partition that holds rows (its rows in
     ``(xid, id)`` order), ``schema`` once with the detached partitions, and
-    ``report`` last.
+    ``report`` last. For a bundle: build it with ``bundle=True`` (and
+    ``after``, for a range after the genesis block), then
+    ``retired_after``, ``check_sealed``, ``scrub_record`` for each record
+    outside the range, ``schema`` and ``report``.
 
     Args:
         blocks: Every block of the chain, in ``seq`` order; read once, as
@@ -825,6 +879,21 @@ class Verifier:
             chain; while the chain is in its incarnation, ``rows_from``
             says which rows to give, and only the seal blocks after it are
             compared with them.
+        after: For a range of the chain that does not start at the genesis
+            block: the block before the first one given. Its hash is the
+            link the first block is checked against, and its signature is
+            checked; its body, checked against that hash, gives the chain id
+            and, where it names them, the sealed horizon and the
+            incarnation. What came before it is not known, so a fork, retire or
+            checkpoint block that names a block before it is checked only
+            as far as the range allows, with an ``OUT_OF_SCOPE`` note.
+        bundle: The blocks are the range of a bundle (``check_sealed`` gives
+            its rows): a checkpoint naming a block outside them is an
+            ``OUT_OF_SCOPE`` note, not ``TRUNCATED``, and a scrub whose
+            record counts more rows than carry its stamp is an
+            ``OUT_OF_SCOPE`` note, since the others may be outside the
+            range. There is no live horizon: no scrub is still running and
+            no row is from the future.
     """
 
     def __init__(
@@ -841,6 +910,8 @@ class Verifier:
         checkpoints: Sequence[Checkpoint] = (),
         key_history: KeyHistory | None = None,
         since: Checkpoint | None = None,
+        after: StoredBlock | None = None,
+        bundle: bool = False,
     ) -> None:
         if require_signatures and signatures is None:
             raise ValueError("require_signatures needs a signature verifier")
@@ -849,6 +920,14 @@ class Verifier:
         self._signatures = signatures
         self._history = key_history
         self._since = since
+        self._after = after
+        self._bundle = bundle
+        # Retire blocks after a bundle's range (``retired_after``), and those
+        # a trusted checkpoint or a known key's signature vouches for.
+        self._later: dict[int, Retired] = {}
+        self._later_hashes: dict[int, bytes] = {}
+        self._vouched: set[int] = set()
+        self._pending_detached: list[str] | None = None
         self._partial = False
         # Every block's stored hash, by seq; the last block read.
         self._block_hashes: dict[int, bytes] = {}
@@ -859,18 +938,23 @@ class Verifier:
         self._checkpoints = tuple(checkpoints)
         self._chain_id: str | None = None
         # The incarnation of each block the checkpoints name.
-        self._incarnation_at: dict[int, int] = {}
+        self._incarnation_at: dict[int, int | None] = {}
         # Hashes of the blocks a fork may name as its prior checkpoint.
         self._anchors: dict[int, bytes] = {}
         self._forks: list[_Fork] = []
-        # Seal block -> the incarnation it belongs to.
+        # Seal block -> the incarnation it belongs to, and its seal.
         self._seal_owner: dict[int, int] = {}
+        self._seal_at: dict[int, tuple[Incarnation, Seal]] = {}
         self._count_scrubs = count_scrubs
         self._failures: list[Finding] = []
         self._notes: list[Finding] = []
         self._horizon = 0
         self._xmax = 0
         self._has_horizon = False
+        if bundle:
+            # No live horizon: every scrub has finished, no row is from the
+            # future, and the chain's horizon is not compared.
+            horizon, xmax = _NO_HORIZON, _NO_HORIZON
         if horizon is not None:
             self.set_horizon(horizon, xmax)
         self._retention = retention
@@ -913,7 +997,16 @@ class Verifier:
         wanted = {checkpoint.seq for checkpoint in self._checkpoints}
         if self._since is not None:
             wanted.add(self._since.seq)
-        for number, block in enumerate(blocks, start=1):
+        start = 1
+        if self._after is not None:
+            start = self._after.seq + 1
+            previous = self._after.block_hash
+            self._last_seq = self._after.seq
+            chain = self._resume(self._after)
+            if self._after.seq in wanted:
+                self._block_hashes[self._after.seq] = self._after.block_hash
+                self._incarnation_at[self._after.seq] = self._known_number()
+        for number, block in enumerate(blocks, start=start):
             self._last_seq = block.seq
             self._last = block
             self._block_hashes[block.seq] = block.block_hash
@@ -937,9 +1030,81 @@ class Verifier:
             chain = self._read_block(block, number, chain)
             if block.seq in wanted:
                 # A fork block is the first block of the incarnation it starts.
-                self._incarnation_at[block.seq] = len(self.incarnations)
+                self._incarnation_at[block.seq] = self._known_number()
         if not self.incarnations:
             raise ValueError("the chain has no genesis block")
+
+    def _known_number(self) -> int | None:
+        """The number of the current incarnation; ``None`` when not known."""
+        if not self.incarnations or not self.incarnations[-1].number:
+            return None
+        return self.incarnations[-1].number
+
+    def _resume(self, after: StoredBlock) -> str | None:
+        """Start a range of the chain after ``after``; its chain id.
+
+        The block's hash must match its body (``HASH_MISMATCH``), and its
+        body must parse (``MALFORMED_BLOCK``); without a body, the first
+        block of the range gives the chain id.
+        """
+        if len(after.prev_hash) != 32 or after.block_hash != block_hash(
+            after.prev_hash, after.body
+        ):
+            self._fail(
+                FailureKind.HASH_MISMATCH,
+                "block_hash is not the hash of the stored body",
+                seq=after.seq,
+            )
+        try:
+            body = parse_body(after.body)
+        except (UnicodeDecodeError, ValueError):
+            body = {}
+        chain = body.get("chain")
+        if (
+            body.get("v") != FORMAT_VERSION
+            or body.get("kind") != after.kind
+            or body.get("seq") != after.seq
+            or not isinstance(chain, str)
+        ):
+            self._fail(
+                FailureKind.MALFORMED_BLOCK,
+                "the block before the range does not parse",
+                seq=after.seq,
+            )
+            self.incarnations.append(Incarnation(0, 0, space=0, open_start=True))
+            return None
+        self._chain_id = chain
+        horizon = body.get(_HORIZON_FIELDS.get(after.kind, ""))
+        number = 1 if after.kind == "genesis" else 0
+        floors = None
+        if after.kind == "fork" and is_int(body.get("incarnation")):
+            number = int(body["incarnation"])
+            try:
+                floors = _id_window(body.get("id_floor"), body.get("id_count"))
+            except ValueError:
+                floors = None
+        self.incarnations.append(
+            Incarnation(
+                number,
+                int(horizon) if is_int(horizon) else 0,
+                id_floor=floors,
+                space=number,
+                open_start=not is_int(horizon),
+            )
+        )
+        if after.kind in ("genesis", "checkpoint", "fork"):
+            self._anchors[after.seq] = after.block_hash
+        self._check_signature(after)
+        prior = body.get("prior_checkpoint")
+        prior_seq = prior.get("seq") if isinstance(prior, Mapping) else None
+        if after.kind == "fork" and number > 1 and is_int(prior_seq):
+            # It may explain a checkpoint, as when the chain is read whole.
+            self._forks.append(_Fork(after.seq, prior_seq, number))
+        return chain
+
+    def _before_range(self, seq: int) -> bool:
+        """Whether block ``seq`` is before the range of the chain given."""
+        return self._after is not None and seq < self._after.seq
 
     def _read_block(
         self, block: StoredBlock, number: int, chain: str | None
@@ -948,7 +1113,7 @@ class Verifier:
         body = self._body(block, number, chain)
         if body is None:
             return chain
-        if number == 1:
+        if number == 1 and self._after is None:
             chain = self._chain_id = str(body["chain"])
             self.incarnations.append(Incarnation(1, int(body["enforce_from"])))
             self._anchors[block.seq] = block.block_hash
@@ -956,7 +1121,7 @@ class Verifier:
         if self.incarnations:
             # Without them block 1 was malformed: nothing after it is read.
             self._read(block, body, self.incarnations[-1])
-        return chain
+        return chain or self._chain_id
 
     def _check_signature(self, block: StoredBlock) -> None:
         """``UNKNOWN_KEY`` or ``BAD_SIGNATURE`` for a block's signature.
@@ -1045,7 +1210,7 @@ class Verifier:
         if body.get("kind") != block.kind:
             malformed("the kind column does not match the body")
             return None
-        if number == 1:
+        if number == 1 and self._after is None:
             if block.kind != "genesis" or not is_int(body.get("enforce_from")):
                 malformed("block 1 is not a genesis block")
                 return None
@@ -1053,6 +1218,10 @@ class Verifier:
                 malformed("the genesis block names no chain")
                 return None
             return body
+        if chain is None and self._after is not None:
+            # The block before the range did not parse; this one names it.
+            found = body.get("chain")
+            chain = self._chain_id = found if isinstance(found, str) else None
         if body.get("chain") != chain:
             malformed("the body names another chain")
             return None
@@ -1071,6 +1240,10 @@ class Verifier:
             if not (is_int(xid_from) and is_int(xid_to) and xid_from < xid_to):
                 malformed("the seal block has no valid xid range")
                 return
+            if incarnation.open_start and not incarnation.seals:
+                # The range began after a block naming no horizon.
+                incarnation.enforce_from = xid_from
+                incarnation.open_start = False
             if xid_from != incarnation.sealed_to:
                 malformed("the seal block does not start where the last one ended")
                 return
@@ -1078,8 +1251,10 @@ class Verifier:
             if parsed is None:
                 malformed("the seal block has malformed segments")
                 return
-            incarnation.seals.append(Seal(block.seq, xid_from, xid_to))
+            seal = Seal(block.seq, xid_from, xid_to)
+            incarnation.seals.append(seal)
             self._seal_owner[block.seq] = incarnation.number
+            self._seal_at[block.seq] = (incarnation, seal)
             for segment in parsed:
                 self._segments.setdefault(segment.partition, {})[
                     (segment.seq, segment.stream)
@@ -1105,8 +1280,16 @@ class Verifier:
                 if head is None:
                     malformed("the recorded checkpoint names no block before it")
                     return
-                # The head of a recorded checkpoint is a checkpoint too.
-                self._anchors[head.seq] = head.block_hash
+                if self._known_hash(head.seq) is not None:
+                    # The head of a recorded checkpoint is a checkpoint too.
+                    self._anchors[head.seq] = head.block_hash
+                else:
+                    self._note(
+                        NoteKind.OUT_OF_SCOPE,
+                        f"the recorded checkpoint names block {head.seq}, "
+                        "before the range; its hash is not checked",
+                        seq=block.seq,
+                    )
             self._anchors[block.seq] = block.block_hash
         elif kind == "fork":
             self._read_fork(block, body, incarnation)
@@ -1126,15 +1309,23 @@ class Verifier:
             head = Checkpoint.from_note(note)
         except NoteError:
             return None
-        stored = self._block_hashes.get(head.seq)
-        if (
-            head.chain != self._chain_id
-            or head.seq >= block.seq
-            or stored is None
-            or not hmac.compare_digest(stored, head.block_hash)
-        ):
+        if head.chain != self._chain_id or head.seq >= block.seq:
             return None
-        return head
+        stored = self._known_hash(head.seq)
+        if stored is None:
+            return head if self._before_range(head.seq) else None
+        return head if hmac.compare_digest(stored, head.block_hash) else None
+
+    def _known_hash(self, seq: int) -> bytes | None:
+        """The hash of block ``seq`` when it was read, ``after`` included.
+
+        The block before a range is checked against its own body, so its
+        hash is known like that of a block in the range.
+        """
+        stored = self._block_hashes.get(seq)
+        if stored is None and self._after is not None and seq == self._after.seq:
+            return self._after.block_hash
+        return stored
 
     def _check_since(self) -> None:
         """Check an earlier report's head against the chain; go partial.
@@ -1204,7 +1395,14 @@ class Verifier:
 
         number, reason = body.get("incarnation"), body.get("reason")
         prior, xid_at_fork = body.get("prior_checkpoint"), body.get("xid_at_fork")
-        if number != current.number + 1 or not isinstance(reason, str):
+        # A range of the chain may begin in an incarnation it cannot number.
+        expected = current.number + 1 if current.number else None
+        if (
+            not is_int(number)
+            or number < 2
+            or (expected is not None and number != expected)
+            or not isinstance(reason, str)
+        ):
             malformed("the fork block does not start the next incarnation")
             return
         if not is_int(xid_at_fork) or xid_at_fork < 0:
@@ -1216,11 +1414,11 @@ class Verifier:
             if isinstance(prior, Mapping)
             else None
         )
-        if (
-            not is_int(prior_seq)
-            or prior_hash is None
-            or self._anchors.get(prior_seq) != prior_hash
-        ):
+        if not is_int(prior_seq) or prior_hash is None:
+            malformed("the fork block names no checkpoint of this chain before it")
+            return
+        prior_unseen = self._before_range(prior_seq)
+        if not prior_unseen and self._anchors.get(prior_seq) != prior_hash:
             malformed("the fork block names no checkpoint of this chain before it")
             return
         try:
@@ -1228,12 +1426,16 @@ class Verifier:
         except ValueError:
             malformed("the fork block has no valid id_floor and id_count")
             return
-        if floors is None and xid_at_fork < current.sealed_to:
+        if (
+            floors is None
+            and not current.open_start
+            and xid_at_fork < current.sealed_to
+        ):
             malformed("a fork without an id window starts below the sealed horizon")
             return
         if floors is None:
             started = Incarnation(
-                current.number + 1,
+                number,
                 xid_at_fork,
                 id_floor=current.id_floor,
                 space=current.space,
@@ -1243,7 +1445,7 @@ class Verifier:
                 if earlier.space == current.space:
                     earlier.id_ceiling = dict(floors)
             started = Incarnation(
-                current.number + 1, xid_at_fork, id_floor=dict(floors), space=number
+                number, xid_at_fork, id_floor=dict(floors), space=number
             )
         self.incarnations.append(started)
         self._anchors[block.seq] = block.block_hash
@@ -1253,6 +1455,13 @@ class Verifier:
             f"incarnation {number} starts here: {reason}",
             seq=block.seq,
         )
+        if prior_unseen:
+            self._note(
+                NoteKind.OUT_OF_SCOPE,
+                f"the fork's prior checkpoint, block {prior_seq}, is before the "
+                "range; its hash is not checked",
+                seq=block.seq,
+            )
         if self._signatures is not None and block.seq not in self.signed:
             # Anyone who can write the block table can add such a fork.
             self._note(
@@ -1291,14 +1500,26 @@ class Verifier:
             malformed("the partition was retired before")
             return
         sealed = self._segments.get(partition, {})
-        coverage = retire_coverage(
-            SealedSegment(s.seq, Segment(s.stream, s.partition, s.rows, s.root))
-            for s in sealed.values()
-        )
-        found = {name: body.get(name) for name in coverage}
-        if found != coverage or not {stream for _, stream in sealed} <= set(streams):
+        partly = self._reaches_before_range(body)
+        if partly:
+            matches = _covers_part(body, sealed, later=False)
+        else:
+            coverage = retire_coverage(
+                SealedSegment(s.seq, Segment(s.stream, s.partition, s.rows, s.root))
+                for s in sealed.values()
+            )
+            matches = {name: body.get(name) for name in coverage} == coverage
+        if not matches or not {stream for _, stream in sealed} <= set(streams):
             malformed("the retire block does not match the segments sealed before it")
             return
+        if partly:
+            self._note(
+                NoteKind.OUT_OF_SCOPE,
+                "the retire block also covers segments before the range; it is "
+                "checked against those in it",
+                seq=block.seq,
+                partition=partition,
+            )
         retired = Retired(
             block.seq,
             str(table),
@@ -1310,6 +1531,102 @@ class Verifier:
         )
         self._retired[partition] = retired
         self._check_retention(retired)
+
+    def _reaches_before_range(self, body: Mapping[str, Any]) -> bool:
+        """Whether a retire block covers segments sealed before the range."""
+        seals = body.get("seals")
+        first = seals.get("first") if isinstance(seals, Mapping) else None
+        return self._after is not None and is_int(first) and first <= self._after.seq
+
+    def retired_after(self, blocks: Iterable[StoredBlock]) -> None:
+        """Read retire blocks after a bundle's range, which explain gone rows.
+
+        Call it after the constructor. Each must hash to its stored hash,
+        parse as a retire block of the chain after the range, and cover the
+        segments of its partition in the range; otherwise it is
+        ``HASH_MISMATCH`` or ``MALFORMED_BLOCK``. Its signature is checked
+        like a block's in the range. Its link to the chain is outside the
+        range, so it explains the partition's rows only when a key the
+        signature verifier knows signed it or a trusted checkpoint names it;
+        otherwise it is an ``OUT_OF_SCOPE`` note.
+        """
+        for block in blocks:
+            where = {"seq": block.seq}
+            if len(block.prev_hash) != 32 or block.block_hash != block_hash(
+                block.prev_hash, block.body
+            ):
+                self._fail(
+                    FailureKind.HASH_MISMATCH,
+                    "block_hash is not the hash of the stored body",
+                    **where,
+                )
+                continue
+            try:
+                body = parse_body(block.body)
+            except (UnicodeDecodeError, ValueError):
+                body = {}
+            table, partition = body.get("table"), body.get("partition")
+            streams, upper = body.get("streams"), parse_rfc3339(body.get("upper_bound"))
+            if (
+                body.get("v") != FORMAT_VERSION
+                or body.get("kind") != "retire"
+                or block.kind != "retire"
+                or body.get("seq") != block.seq
+                or body.get("chain") != self._chain_id
+                or (self._last_seq is not None and block.seq <= self._last_seq)
+                or block.seq in self._later
+                or table not in (TRANSACTION, ACTIVITY)
+                or not isinstance(partition, str)
+                or partition in self._retired
+                or not isinstance(streams, list)
+                or not streams
+                or not all(_stream_of(table, s) for s in streams)
+                or upper is None
+            ):
+                self._fail(
+                    FailureKind.MALFORMED_BLOCK,
+                    "the retire block after the range is not a retire block of "
+                    "this chain",
+                    **where,
+                )
+                continue
+            sealed = self._segments.get(partition, {})
+            if not _covers_part(body, sealed, later=True) or not {
+                stream for _, stream in sealed
+            } <= set(streams):
+                self._fail(
+                    FailureKind.MALFORMED_BLOCK,
+                    "the retire block does not match the segments sealed before it",
+                    **where,
+                )
+                continue
+            self._check_signature(block)
+            self._later[block.seq] = Retired(
+                block.seq,
+                str(table),
+                partition,
+                tuple(streams),
+                upper,
+                block.sealed_at,
+                frozenset(sealed),
+            )
+            self._later_hashes[block.seq] = block.block_hash
+
+    def _vouch_later(self) -> None:
+        """Take the retire blocks after the range that something vouches for."""
+        for seq, retired in sorted(self._later.items()):
+            if seq not in self._vouched and seq not in self.signed:
+                self._note(
+                    NoteKind.OUT_OF_SCOPE,
+                    "a retire block after the range that no trusted checkpoint "
+                    "names and no known key signed; it explains nothing",
+                    seq=seq,
+                    partition=retired.partition,
+                )
+                continue
+            if retired.partition not in self._retired:
+                self._retired[retired.partition] = retired
+                self._check_retention(retired)
 
     def _check_retention(self, retired: Retired) -> None:
         """``RETIRED_EARLY`` when a stream of the partition still kept it.
@@ -1405,6 +1722,11 @@ class Verifier:
             raise
         self._checked.add(partition.name)
         self._close(state, final=True)
+        self._partition_notes(state)
+
+    def _partition_notes(self, state: _PartitionState) -> None:
+        """The notes on a checked partition's rows."""
+        partition = state.partition
         where = {"table": partition.table, "partition": partition.name}
         if state.erased:
             self._note(
@@ -1478,25 +1800,7 @@ class Verifier:
             )
             return
         pre_genesis = incarnation is None or incarnation.is_pre_genesis(xid)
-        enforce_from = (incarnation or self.incarnations[0]).enforce_from
-        self._count_stamps(table, row, where, pre_genesis, enforce_from, incarnation)
-        if (
-            table == ACTIVITY
-            and row.get("verb") == SCRUBBED_VERB
-            # A record from before the chain began is no receipt.
-            and not pre_genesis
-        ):
-            data = row.get("data")
-            payload = data.get("payload") if isinstance(data, Mapping) else None
-            self._records.append(
-                _Record(
-                    self._space_of(incarnation),
-                    xid,
-                    row_id,
-                    state.partition.name,
-                    payload,
-                )
-            )
+        self._account(state, row, where, pre_genesis, incarnation)
         if incarnation is None or pre_genesis:
             state.pre_genesis += 1
             return
@@ -1515,32 +1819,185 @@ class Verifier:
         sealed = incarnation.seal_of(xid)
         assert sealed is not None  # the ranges are contiguous
         self._close(state, before=sealed.seq, incarnation=incarnation.number)
-        key = (sealed.seq, stream)
+        self._sealed_row(state, sealed.seq, stream, row, where, row_leaf(table, row))
+
+    def _account(
+        self,
+        state: _PartitionState,
+        row: Mapping[str, Any],
+        where: Mapping[str, Any],
+        pre_genesis: bool,
+        incarnation: Incarnation | None,
+    ) -> None:
+        """Count a row's stamps, and keep it if it is a scrub's record."""
+        table = state.partition.table
+        enforce_from = (incarnation or self.incarnations[0]).enforce_from
+        self._count_stamps(table, row, where, pre_genesis, enforce_from, incarnation)
+        if (
+            table == ACTIVITY
+            and row.get("verb") == SCRUBBED_VERB
+            # A record from before the chain began is no receipt.
+            and not pre_genesis
+        ):
+            data = row.get("data")
+            payload = data.get("payload") if isinstance(data, Mapping) else None
+            self._records.append(
+                _Record(
+                    self._space_of(incarnation),
+                    int(where["xid"]),
+                    int(where["id"]),
+                    state.partition.name,
+                    payload,
+                )
+            )
+
+    def _sealed_row(
+        self,
+        state: _PartitionState,
+        seq: int,
+        stream: str,
+        row: Mapping[str, Any],
+        where: Mapping[str, Any],
+        leaf: bytes,
+        unreadable: bool = False,
+    ) -> None:
+        """Hash a row into its segment of seal block ``seq``; check its groups."""
+        table = state.partition.table
+        key = (seq, stream)
         tree = state.trees.get(key)
         if tree is None:
             tree = state.trees[key] = MerkleTree()
-        tree.add(row_leaf(table, row))
+        tree.add(leaf)
         if row.get("seal_commitments") is None:
             self._fail(
                 FailureKind.COMMITMENT_MISSING,
                 "a sealed row has no commitments",
-                seq=sealed.seq,
+                seq=seq,
                 **where,
             )
             return
         erased = False
-        for check in check_groups(table, row):
+        checks = (
+            [
+                GroupCheck(
+                    "", FailureKind.COMMITMENT_MISMATCH, False, "unreadable values"
+                )
+            ]
+            if unreadable
+            else check_groups(table, row)
+        )
+        for check in checks:
             if check.failure is not None:
                 self._fail(
                     check.failure,
                     f"group {check.group or '?'}: {check.detail}",
-                    seq=sealed.seq,
+                    seq=seq,
                     group=check.group or None,
                     **where,
                 )
             erased = erased or check.erased
         if erased:
             state.erased += 1
+
+    def check_sealed(self, rows: Iterable[SealedRow]) -> None:
+        """Check a bundle's rows, each given with the seal block holding it.
+
+        Rows come in ``seq`` order, and in ``(xid, id)`` order within a
+        block and stream. Rows of every partition come in one stream, so
+        memory holds one block's segment trees at a time. Each partition is
+        checked as ``check_partition`` checks one, against the segments of
+        the blocks given, and is then taken as present.
+
+        Raises:
+            ValueError: The rows are not in ``seq`` order, a row names a
+                block that is not a seal block of the range, or a partition
+                holds rows of two tables.
+        """
+        if not self._has_horizon:
+            raise ValueError("set the horizon before checking rows")
+        states: dict[str, _PartitionState] = {}
+        current: int | None = None
+        for item in rows:
+            if item.seq != current:
+                if current is not None and item.seq < current:
+                    raise ValueError("the rows are not in block order")
+                for open_state in states.values():
+                    self._close(open_state, before=item.seq)
+                current = item.seq
+            found = self._seal_at.get(item.seq)
+            if found is None:
+                raise ValueError(f"block {item.seq} is not a seal block of the range")
+            state = states.get(item.partition)
+            if state is None:
+                state = _PartitionState(Partition(item.table, item.partition))
+                states[item.partition] = state
+            elif state.partition.table != item.table:
+                raise ValueError(f"partition {item.partition} holds rows of two tables")
+            where = {
+                "table": item.table,
+                "partition": item.partition,
+                "id": int(item.row["id"]),
+                "xid": int(item.row["xid"]),
+            }
+            self._account(state, item.row, where, False, found[0])
+            self._sealed_row(
+                state,
+                item.seq,
+                item.stream,
+                item.row,
+                where,
+                item.leaf,
+                item.unreadable,
+            )
+        for name, state in sorted(states.items()):
+            self._checked.add(name)
+            self._close(state, final=True)
+            self._partition_notes(state)
+
+    def scrub_record(self, partition: str, row: Mapping[str, Any]) -> None:
+        """Count an ``audit.scrubbed`` record no row given to the verifier holds.
+
+        For a bundle: a record sealed outside its range, or not sealed yet,
+        which only the stamps of its rows point to. It is counted, not
+        checked against a root.
+        """
+        row_id, xid = int(row["id"]), int(row["xid"])
+        incarnation = self.incarnation_of(activity_stream(row["severity"]), row_id, xid)
+        if self._after is None and (
+            incarnation is None or incarnation.is_pre_genesis(xid)
+        ):
+            # A record from before the chain began is no receipt.
+            return
+        data = row.get("data")
+        payload = data.get("payload") if isinstance(data, Mapping) else None
+        self._records.append(
+            _Record(self._space_of(incarnation), xid, row_id, partition, payload)
+        )
+
+    @property
+    def chain(self) -> str | None:
+        """The chain id, as the genesis block (or the block before a range)
+        names it."""
+        return self._chain_id
+
+    @property
+    def last_seq(self) -> int | None:
+        """The ``seq`` of the last block read."""
+        return self._last_seq
+
+    def sealed_partitions(self) -> dict[str, set[str]]:
+        """The partitions the seal blocks read name, with their streams."""
+        return {
+            name: {stream for _seq, stream in segments}
+            for name, segments in self._segments.items()
+        }
+
+    def add(self, finding: Finding) -> None:
+        """Add a finding from outside the chain, such as a bundle's manifest."""
+        if isinstance(finding.kind, FailureKind):
+            self._failures.append(finding)
+        else:
+            self._notes.append(finding)
 
     def _count_stamps(
         self,
@@ -1625,7 +2082,7 @@ class Verifier:
             or (
                 before is not None
                 and key[0] < before
-                and self._seal_owner.get(key[0]) == incarnation
+                and (incarnation is None or self._seal_owner.get(key[0]) == incarnation)
             )
         ]
         for key in done:
@@ -1681,6 +2138,13 @@ class Verifier:
             detached: Names, without schema, of tables that look like
                 detached partitions, and of partitions pending detach.
         """
+        if self._bundle:
+            # After the checkpoints, which may vouch for later retire blocks.
+            self._pending_detached = list(detached)
+            return
+        self._check_schema(detached)
+
+    def _check_schema(self, detached: Iterable[str]) -> None:
         for name in sorted(set(detached)):
             self._detached.add(name)
             self._fail(
@@ -1827,6 +2291,14 @@ class Verifier:
                 **where,
             )
             return
+        if self._bundle and have < want:
+            self._note(
+                NoteKind.OUT_OF_SCOPE,
+                f"scrubs at this xid recorded {want} rows, {have} rows in the "
+                "range carry the stamp; the others may be outside it",
+                **where,
+            )
+            return
         earlier = (
             ""
             if space == self.incarnations[-1].space
@@ -1870,6 +2342,10 @@ class Verifier:
         """Finish: the scrub counts and the horizon, then the report."""
         if not self._has_horizon:
             raise ValueError("set the horizon before the report")
+        if self._bundle:
+            anchored = self._check_checkpoints()
+            self._vouch_later()
+            self._check_schema(self._pending_detached or ())
         if self._count_scrubs and not self._partial:
             self._check_scrubs()
         current = self.incarnations[-1]
@@ -1879,7 +2355,8 @@ class Verifier:
                 "the database's horizon is below the chain's sealed horizon",
                 xid=self._horizon,
             )
-        anchored = self._check_checkpoints()
+        if not self._bundle:
+            anchored = self._check_checkpoints()
         failures: list[Finding] = []
         notes = list(self._notes)
         for finding in self._failures:
@@ -1911,9 +2388,10 @@ class Verifier:
     def _head(self) -> Checkpoint | None:
         """The last block, as the statement of a checkpoint naming it."""
         last, chain = self._last, self._chain_id
-        if last is None or chain is None:
-            return None
         current = self.incarnations[-1]
+        if last is None or chain is None or not current.number:
+            # A range of the chain may not know its incarnation.
+            return None
         return Checkpoint(
             chain,
             last.seq,
@@ -1946,6 +2424,14 @@ class Verifier:
         matched: list[int] = []
         for checkpoint in self._checkpoints:
             where: dict[str, Any] = {"seq": checkpoint.seq}
+            if self._bundle and not self._in_range(checkpoint.seq):
+                self._note(
+                    NoteKind.OUT_OF_SCOPE,
+                    f"the checkpoint names block {checkpoint.seq}, which the "
+                    "bundle does not hold; it is not used",
+                    **where,
+                )
+                continue
             if self._require_signatures and not checkpoint.signatures:
                 self._fail(
                     FailureKind.BAD_SIGNATURE, "the checkpoint is not signed", **where
@@ -1976,11 +2462,26 @@ class Verifier:
                     **where,
                 )
                 continue
+            later = self._later_hashes.get(checkpoint.seq)
+            if later is not None:
+                # A retire block after a bundle's range.
+                if hmac.compare_digest(later, checkpoint.block_hash):
+                    self._vouched.add(checkpoint.seq)
+                else:
+                    self._fail(
+                        FailureKind.CHAIN_MISMATCH,
+                        "the retire block at the checkpoint's seq has another hash",
+                        **where,
+                    )
+                continue
             stored = self._block_hashes.get(checkpoint.seq)
             if stored is not None and hmac.compare_digest(
                 stored, checkpoint.block_hash
             ):
-                if self._incarnation_at.get(checkpoint.seq) != checkpoint.incarnation:
+                found = self._incarnation_at.get(checkpoint.seq)
+                # A range of the chain may not know its incarnation; the
+                # hash covers every block before, forks among them.
+                if found is not None and found != checkpoint.incarnation:
                     self._fail(
                         FailureKind.CHAIN_MISMATCH,
                         f"the checkpoint names incarnation {checkpoint.incarnation}"
@@ -2013,6 +2514,12 @@ class Verifier:
                 count=self._last_seq - max(matched),
             )
         return bool(matched)
+
+    def _in_range(self, seq: int) -> bool:
+        """Whether a bundle holds block ``seq``: in its range, or retired after."""
+        low = 1 if self._after is None else self._after.seq
+        high = self._last_seq or 0
+        return low <= seq <= high or seq in self._later
 
     def _fork_explaining(self, checkpoint: Checkpoint) -> _Fork | None:
         """A signed fork block that explains a diverging checkpoint.
@@ -2062,6 +2569,43 @@ def _split(
         split[space] = low[space] + extra
     split[current] = base - have[current] - taken
     return split
+
+
+def _covers_part(
+    body: Mapping[str, Any],
+    sealed: Mapping[tuple[int, str], ExpectedSegment],
+    *,
+    later: bool,
+) -> bool:
+    """Whether a retire block's coverage fits the segments of a range.
+
+    For a retire block whose coverage also counts segments outside the
+    range (before it, or, for one after the range, after it too): its
+    ``seals`` must reach over every segment of the range, its last seal
+    block must be the last of them (or later, for a block after the range),
+    and its counts must be at least theirs. The digest cannot be checked.
+    """
+    seals, count, rows = body.get("seals"), body.get("segments"), body.get("rows")
+    if not isinstance(body.get("segments_digest"), str):
+        return False
+    if not sealed:
+        return seals is None or isinstance(seals, Mapping)
+    if not (
+        isinstance(seals, Mapping)
+        and is_int(seals.get("first"))
+        and is_int(seals.get("last"))
+        and is_int(count)
+        and is_int(rows)
+    ):
+        return False
+    seqs = [seq for seq, _stream in sealed]
+    last = max(seqs)
+    return (
+        seals["first"] <= min(seqs)
+        and (seals["last"] >= last if later else seals["last"] == last)
+        and count >= len(sealed)
+        and rows >= sum(segment.rows for segment in sealed.values())
+    )
 
 
 def _acknowledged(finding: Finding, ack: int) -> Finding:

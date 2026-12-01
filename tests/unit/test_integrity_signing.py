@@ -442,7 +442,7 @@ def test_the_core_does_not_import_cryptography() -> None:
         import audit_trail, audit_trail.integrity
         for module in pkgutil.iter_modules(audit_trail.integrity.__path__):
             if module.name not in {
-                "_ecdsa", "_ed25519", "_keys", "ecdsa", "ed25519", "keys"
+                "_ecdsa", "_ed25519", "_keys", "ecdsa", "ed25519", "keys", "__main__"
             }:
                 importlib.import_module(f"audit_trail.integrity.{module.name}")
         import audit_trail.maintenance, audit_trail.migrations

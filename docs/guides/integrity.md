@@ -156,8 +156,8 @@ Verify on the primary or on a physical standby, never on a logical replication s
 
 The report has a `status` (`VALID`, `VALID_WITH_NOTES` or `FAILED`), an `anchor` (`ANCHORED` when a checkpoint matched), `failures` and `notes`, each a `Finding` with a `kind`, a `detail` sentence and the block, partition or row it concerns. A finding never contains a stored value or a salt.
 
-- **Failures** (`FailureKind`) include `ROOT_MISMATCH` and `ROW_COUNT_MISMATCH` (sealed rows changed, added or deleted), `COMMITMENT_MISMATCH` (an erasable value changed), `COMMITMENT_MISSING` (a row written without `Integrity`), `ERASURE_UNEXPLAINED` and `SCRUB_COUNT_MISMATCH` (an erasure without a matching scrub), `SEGMENT_MISSING` (a partition gone without a retire block), `RETIRED_EARLY` (with `retention`: a partition retired inside its retention), `DETACHED_PARTITION`, `PREV_MISMATCH` and `HASH_MISMATCH` (the chain itself), `TRUNCATED` and `CHAIN_MISMATCH` (against a checkpoint), `BAD_SIGNATURE`, `UNKNOWN_KEY`, `KEY_NOT_VALID` and `KEY_COMPROMISED` (with a [key history](#key-history)), `MALFORMED_BLOCK` and `XID_REWIND`.
-- **Notes** (`NoteKind`) do not fail the report: `ERASED`, `ERASED_RECEIPT_RETIRED`, `RETIRED`, `PRE_GENESIS`, `UNSEALED_TAIL`, `UNANCHORED_TAIL`, `FORKED`, `FORKED_UNSIGNED` and `ACKNOWLEDGED`. With a `verifier`, a fork block that no key it knows signed gets a `FORKED_UNSIGNED` note next to its `FORKED` one: anyone who can write the block table can add such a block, so it explains no checkpoint (see [restores and forks](#restores-and-forks)).
+- **Failures** (`FailureKind`) include `ROOT_MISMATCH` and `ROW_COUNT_MISMATCH` (sealed rows changed, added or deleted), `COMMITMENT_MISMATCH` (an erasable value changed), `COMMITMENT_MISSING` (a row written without `Integrity`), `ERASURE_UNEXPLAINED` and `SCRUB_COUNT_MISMATCH` (an erasure without a matching scrub), `SEGMENT_MISSING` (a partition gone without a retire block), `RETIRED_EARLY` (with `retention`: a partition retired inside its retention), `DETACHED_PARTITION`, `PREV_MISMATCH` and `HASH_MISMATCH` (the chain itself), `TRUNCATED` and `CHAIN_MISMATCH` (against a checkpoint), `BAD_SIGNATURE`, `UNKNOWN_KEY`, `KEY_NOT_VALID` and `KEY_COMPROMISED` (with a [key history](#key-history)), `MALFORMED_BLOCK` and `XID_REWIND`, and for a bundle `MANIFEST_MISMATCH`.
+- **Notes** (`NoteKind`) do not fail the report: `ERASED`, `ERASED_RECEIPT_RETIRED`, `RETIRED`, `PRE_GENESIS`, `UNSEALED_TAIL`, `UNANCHORED_TAIL`, `FORKED`, `FORKED_UNSIGNED` and `ACKNOWLEDGED`, and for a bundle `OUT_OF_SCOPE` and `UNANCHORED` (see [verifying a bundle offline](#verifying-a-bundle-offline)). With a `verifier`, a fork block that no key it knows signed gets a `FORKED_UNSIGNED` note next to its `FORKED` one: anyone who can write the block table can add such a block, so it explains no checkpoint (see [restores and forks](#restores-and-forks)).
 
 The report also names its `head`: the last block it checked, as the unsigned statement of a checkpoint of that block. Keep the report (it is a plain dataclass) to [prepare a checkpoint](#signing-outside-the-transaction) from it later, or to catch up from it.
 
@@ -331,10 +331,10 @@ result = export_bundle(
 print(result.first, result.last, result.rows)
 ```
 
-- The scope is a `BlockRange(first, last)` of block `seq`s, or a `TimeRange(start, end)`, which takes the blocks written in it (by `sealed_at`). Rows are sealed shortly after they are written, so a time range may start with a few rows from just before `start` and leave the last ones before `end` to the next block.
+- The scope is a `BlockRange(first, last)` of block `seq`s, or a `TimeRange(start, end)`, which takes the blocks written in it (by `sealed_at`). Rows are sealed shortly after they are written, so a time range may start with a few rows from just before `start` and leave the last ones before `end` to the next block. `sealed_at` is not hashed: a reader can check that the blocks are an unbroken range of the chain, not that they were written in that time range.
 - `include="transaction"`, `"activity"` or `"both"` (the default) picks the tables.
 - It reads like `verify()`: one connection, short `READ ONLY` transactions, `chunk_rows` rows at a time, no lock. Rows are written as they are read, so memory does not grow with the range, and a bundle may hold millions of rows. `destination` is a path or a binary file object, which need not be seekable.
-- It does not verify. Run `verify()` first, or let the reader find what is wrong.
+- It does not verify. Run `verify()` first, or let the reader find what is wrong with [`verify_bundle()`](#verifying-a-bundle-offline).
 - `aexport_bundle()` takes an `AsyncEngine`.
 
 The zip holds JSON Lines files, in this order:
@@ -351,11 +351,57 @@ The zip holds JSON Lines files, in this order:
 | `host/...` | the files given as `host_files` |
 | `manifest.note` | the SHA-256 and size of every entry above, as a C2SP signed note |
 
-Each row carries its sealed fields as the exact canonical text its Merkle leaf hashes, and each erasable part that holds a value as the canonical text its commitment hashes, so a verifier in another language hashes bytes and never encodes values itself. An erased part is covered by its commitment, inside the sealed fields, and its stamp. Keys appear by id only: a reader trusts the keys it has from elsewhere, never ones a bundle brings.
+Each row carries its sealed fields as the exact canonical text its Merkle leaf hashes, and each erasable part that holds a value as the canonical text its commitment hashes, so a verifier in another language hashes bytes and never encodes values itself. `nulls` lists the erasable keys stored as JSON null, which no part holds, so the erased form of a scrubbed part is checked on the row exactly as stored. An erased part is covered by its commitment, inside the sealed fields, and its stamp. Keys appear by id only: a reader trusts the keys it has from elsewhere, never ones a bundle brings.
 
 `signer=` signs the manifest. Your own files under `host/` are covered by the manifest, but only as far as the manifest itself is anchored: by that signature, with a key the reader trusts, or by the manifest's hash kept or committed somewhere else.
 
 A bundle holds the audit rows as they are stored, with their personal data and the salts of every part not yet scrubbed (see [privacy](privacy.md#bundles)).
+
+### Verifying a bundle offline
+
+`verify_bundle()` checks a bundle without the database, and without SQLAlchemy: on an auditor's laptop, or years later from an archive.
+
+```python
+from audit_trail.integrity import Status, verify_bundle
+from audit_trail.integrity.keys import KeyVerifier
+
+report = verify_bundle(
+    "audit-2026-q1.zip",
+    verifier=KeyVerifier(TRUSTED_VKEYS),
+    checkpoints=[note],
+    key_history=history,
+)
+assert report.status is not Status.FAILED
+```
+
+It checks the blocks of the bundle as `verify()` checks the chain, from the block before the scope on, and every row against the seal blocks in scope, and everything inside the scope gets the same findings as from `verify()`, with the exceptions below. It reads the bundle one entry and one row at a time, so memory does not grow with the rows. A bundle that cannot be read as one (not a zip, an entry missing or out of order, a line that is not JSON of the format) raises `BundleError`, whose message names the entry and line, never a value.
+
+Trust comes only from the arguments. `verifier` holds the keys trusted to sign blocks, checkpoints and the manifest; the key ids and the key history in the bundle are never used for trust. A checkpoint in the bundle counts only when a key `verifier` knows signed it, like one given in `checkpoints=`. The report is `ANCHORED` when a trusted checkpoint names a block of the bundle, with its hash, the block before the scope included.
+
+Besides `verify()`'s findings:
+
+- `MANIFEST_MISMATCH`: an entry does not match the manifest (its SHA-256 or size), or the manifest's hash is not the `manifest_sha256` given.
+- `UNANCHORED` note: a host file whose manifest is not anchored. The manifest is anchored when a key `verifier` knows signed it (inside its window at the scope's last block, given a `key_history`), or when `manifest_sha256=` gives its hash, kept off the database or committed in the log when the bundle was written (`hashlib.sha256(result.manifest.encode()).hexdigest()`). Without an anchor anyone who can write the bundle can change a host file and the manifest together.
+- `OUT_OF_SCOPE` note, for what the bundle holds but cannot check against its chain: a checkpoint naming a block the bundle does not hold (it is not used, and is not `TRUNCATED`); an `audit.scrubbed` record sealed outside the scope or not sealed yet, which is counted but not checked against a root; a scrub whose record counts more rows than carry its stamp in the bundle, since the others may lie outside the scope (more stamps than recorded still fail with `SCRUB_COUNT_MISMATCH`); a fork, retire or recorded checkpoint block that names a block before the scope; and a retire block after the scope that no trusted checkpoint names and no trusted key signed, which then explains no missing rows.
+- `TRUNCATED`: blocks missing from the end of the scope.
+
+What needs the database is not reported: `DETACHED_PARTITION` (a detached partition's rows are not exported, so its segments are `SEGMENT_MISSING`), the unsealed tail, and `XID_REWIND` against the live horizon. A scope that starts after the genesis block knows its incarnation only when the block before it is a genesis or fork block; otherwise the report's `head` is `None`.
+
+The same check from the command line, with only this package and `cryptography` (the `[integrity]` extra) installed:
+
+```sh
+python -m audit_trail.integrity verify-bundle audit-2026-q1.zip \
+    --keys trusted.keys --checkpoint head.note --key-history key-history.json
+```
+
+- `--keys` names a file of verifier keys, one per line, as `Ed25519Signer.vkey` and `EcdsaP256Signer.vkey` give them (`<name>+<key hash>+<base64>`); blank lines and lines starting with `#` are skipped.
+- `--checkpoint` names a file holding one checkpoint note; give it once per checkpoint.
+- `--key-history` names a JSON file `{key_id: {"valid_from": n, "retired_at": n or null, "compromised_from": n or null}}`, the form of `history` in a bundle's `keys.json`.
+- `--manifest-sha256`, `--system-severity` and `--require-signatures` are `verify_bundle()`'s arguments; `--require-anchor` fails a bundle that no trusted checkpoint anchors; `--json` prints the report as JSON.
+
+It exits with 0 when the bundle verified (`VALID` or `VALID_WITH_NOTES`), 1 when it did not (`FAILED`, or not anchored with `--require-anchor`), and 2 when it could not be checked: the bundle, a key file or a checkpoint file is malformed or unreadable, or the arguments are wrong.
+
+Without `--require-anchor`, 0 means only that the bundle is internally consistent: anyone can build such a bundle from scratch, with a chain of their own and unsigned blocks, and the command then prints a warning on stderr. An auditor should pass `--require-anchor` and `--require-signatures`, so that 0 also means a trusted checkpoint names a block of the bundle and a trusted key signed every block.
 
 ## Restores and forks
 
@@ -509,7 +555,8 @@ Measured on PostgreSQL 18 in a container with 4 CPUs and 4 GB, with the client o
 
 - **Sealing** is bound by the sealer's CPU, not by the database: one call of 50,000 rows takes about 3 seconds on an idle host, about 16,000 rows per second, or roughly 2,400 transactions of 6 rows per second for one sealer. It is slower when the sealer shares its CPUs with the writers, so give it a core of its own. Its memory stays at about 70 MB whatever the backlog.
 - **One large transaction** is sealed whole, in one call: a transaction of 200,000 rows holds that call's `REPEATABLE READ` snapshot, and with it the vacuum horizon, for as long as hashing it takes (some seconds per 50,000 rows).
-- **`verify()`** reads about 10,000 rows per second on an idle host and stays at about 85 MB with the default `chunk_rows=2000`; a larger `chunk_rows` is not faster and uses more memory.
+- **`verify()`** reads about 10,000 rows per second on an idle host and stays at about 85 MB with the default `chunk_rows=2000`; a larger `chunk_rows` is not faster and uses more memory. About a third of its time is reading the rows, a third encoding their leaves, and a third the commitments of their erasable parts.
+- **`verify_bundle()`** checks about 13,000 rows per second on one core: it hashes the leaf text the bundle holds instead of encoding the row again.
 - **`drop_expired()`** spends almost all its time in `verify_before_drop`, which verifies the expired partitions: about a minute per 500,000 rows on an idle host, more under write load. The retire blocks and the `DETACH` / `DROP` take well under a second, and writers waited at most 10 ms on locks during it.
 - **Writes** with integrity on: at 500 transactions of 5 entries per second, with the sealer on the same host, the median transaction took 3 to 7 ms longer. Writes take no extra lock or round trip; most of that is the sealer's CPU.
 

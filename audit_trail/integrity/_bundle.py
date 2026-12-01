@@ -8,9 +8,11 @@ Layout (bundle version 1)
 -------------------------
 
 A bundle is a zip file. Every entry below is always present, in this
-order, so a reader can check it front to back in one pass, holding one
-block's segment trees at a time. Each ``.jsonl`` entry holds one JSON object
-per line, each line the ``canonical`` encoding of its object followed by
+order. ``rows.jsonl`` is ordered so that a reader holds one block's segment
+trees at a time; a reader needs random access to the zip, as
+``verify_bundle`` reads ``manifest.note``, ``header.json`` and
+``checkpoints.jsonl`` before ``blocks.jsonl``. Each ``.jsonl`` entry holds
+one JSON object per line, each line the ``canonical`` encoding of its object followed by
 ``\\n``; ``.json`` entries hold one canonical object. Hashes, signatures,
 salts and block bodies are standard base64; timestamps are RFC 3339 UTC
 text with six fraction digits and ``Z``.
@@ -24,7 +26,10 @@ text with six fraction digits and ``Z``.
     ``first`` is the genesis block); ``time``, ``{"start", "end"}`` when the
     caller gave a time range, else ``null``. ``tables``: the tables whose
     rows are included, sorted (``"activity"``, ``"transaction"``).
-    ``created_at``: when the bundle was written.
+    ``created_at``: when the bundle was written. Nothing in the header is
+    hashed into the chain: a time range picks blocks by ``sealed_at``,
+    which no hash covers, so a reader can check that the blocks are one
+    unbroken range of the chain, not that they are the blocks of that time.
 
 ``blocks.jsonl``
     Every block from ``previous`` (or ``first``) to ``last``, in ``seq``
@@ -32,8 +37,9 @@ text with six fraction digits and ``Z``.
     stored body bytes, base64), ``prev_hash``, ``block_hash``,
     ``sealed_at``, and ``signature``, ``key_id`` and ``alg`` (``null``
     when unsigned). The first line's ``block_hash`` is the link a reader
-    checks the next ``prev_hash`` against; its own body and link are not
-    checked by anything in the bundle.
+    checks the next ``prev_hash`` against. Its hash is checked against
+    its body, and its body and signature are checked; only its own
+    ``prev_hash``, a link to a block the bundle does not hold, is not.
 
 ``retired.jsonl``
     Retire blocks after ``last`` that retire a partition named by a
@@ -58,6 +64,13 @@ text with six fraction digits and ``Z``.
       ``changes``, ``payload``, ``actor``), as the canonical text its
       commitment hashes; an erased group holds what the scrub left.
       ``null`` when the values have no canonical encoding.
+    - ``nulls``: the erasable keys of an activity row's ``data`` stored as
+      JSON null, which no group holds: ``changes``, ``payload``, and
+      ``context.<field>`` for an ``actor`` field of ``data.context``; sorted
+      in that order, ``[]`` for none and for every transaction row. With
+      ``groups`` and the leaf they give the erasable parts exactly as
+      stored, which the erased form of a scrubbed group is checked on: a key
+      stored as null is not erased, an absent one is.
     - ``salts``: ``seal_salts`` as stored; a scrub deletes the salt of each
       group it erases.
     - ``erased``: ``seal_erased`` as stored: each erased group's stamp, the
@@ -141,11 +154,29 @@ from audit_trail.integrity._block import (
     parse_body,
     parse_segments,
 )
+from audit_trail.integrity._bundle_format import (
+    BLOCKS,
+    BUNDLE_VERSION,
+    CHECKPOINTS,
+    HEADER,
+    HOST_PREFIX,
+    KEYS,
+    MANIFEST,
+    MANIFEST_HEADER,
+    NULL_KEYS,
+    RETIRED,
+    ROWS,
+    SCRUBS,
+    STREAM_TYPE,
+)
 from audit_trail.integrity._canonical import CanonicalEncodingError, canonical
 from audit_trail.integrity._checkpoint import Checkpoint
 from audit_trail.integrity._codec import b64, rfc3339
-from audit_trail.integrity._commit import activity_groups, transaction_groups
-from audit_trail.integrity._history import KeyHistory
+from audit_trail.integrity._commit import (
+    activity_groups,
+    transaction_groups,
+)
+from audit_trail.integrity._history import KeyHistory, history_to_mapping
 from audit_trail.integrity._note import sign_note
 from audit_trail.integrity._read import keyset_rows, read_blocks
 from audit_trail.integrity._schema import DEFAULT_CHUNK_ROWS
@@ -167,26 +198,6 @@ from audit_trail.tables import AuditTables
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
-
-BUNDLE_VERSION = 1
-"""``bundle_version`` of the bundles written here."""
-
-STREAM_TYPE = "audit"
-"""``stream_type`` of a bundle of the audit tables."""
-
-MANIFEST_HEADER = "sqlalchemy-audit-trail/bundle-manifest/v1"
-"""First line of the manifest note."""
-
-
-HEADER = "header.json"
-BLOCKS = "blocks.jsonl"
-RETIRED = "retired.jsonl"
-ROWS = "rows.jsonl"
-SCRUBS = "scrubs.jsonl"
-CHECKPOINTS = "checkpoints.jsonl"
-KEYS = "keys.json"
-HOST_PREFIX = "host/"
-MANIFEST = "manifest.note"
 
 Include = Literal["transaction", "activity", "both"]
 
@@ -224,7 +235,9 @@ class TimeRange:
     A block is in it when its ``sealed_at`` is. Rows are sealed after they
     are written, so the first block may hold a few rows written just before
     ``start``, and rows written just before ``end`` may be sealed by a block
-    after it.
+    after it. ``sealed_at`` is not hashed: a reader of the bundle can check
+    that its blocks are an unbroken range of the chain, not that they were
+    written in the time range.
 
     Raises:
         ValueError: A timestamp is naive, or ``end`` is not after ``start``.
@@ -648,16 +661,7 @@ def _checkpoints(
 
 
 def _keys(key_ids: set[str], history: KeyHistory | None) -> dict[str, object]:
-    windows = None
-    if history is not None:
-        windows = {
-            key_id: {
-                "valid_from": window.valid_from,
-                "retired_at": window.retired_at,
-                "compromised_from": window.compromised_from,
-            }
-            for key_id, window in history.windows.items()
-        }
+    windows = None if history is None else history_to_mapping(history)
     return {"key_ids": sorted(key_ids), "history": windows}
 
 
@@ -841,6 +845,7 @@ class _RowReader:
             "xid": int(row["xid"]),
             "leaf": _leaf_text(table_name, row),
             "groups": _group_texts(table_name, row),
+            "nulls": _nulls(table_name, row),
             "salts": row.get(_schema.SALTS),
             "erased": row.get(_schema.ERASED),
         }
@@ -849,6 +854,25 @@ class _RowReader:
 def _leaf_text(table_name: str, row: Mapping[str, Any]) -> str | None:
     text = leaf_text(table_name, row)
     return None if text is None else text.decode()
+
+
+def _nulls(table_name: str, row: Mapping[str, Any]) -> list[str]:
+    """The erasable keys of an activity row's ``data`` stored as JSON null.
+
+    A group holds only values, so these tell a key stored as null from an
+    absent one, as the erased-form check of a scrubbed row needs.
+    """
+    data = row.get("data")
+    if table_name == TRANSACTION or not isinstance(data, Mapping):
+        return []
+    context = data.get("context")
+    found = []
+    for key in NULL_KEYS:
+        holder, _, name = key.rpartition(".")
+        where = context if holder else data
+        if isinstance(where, Mapping) and name in where and where[name] is None:
+            found.append(key)
+    return found
 
 
 def _group_texts(table_name: str, row: Mapping[str, Any]) -> dict[str, str] | None:
