@@ -5,26 +5,40 @@ at a moment. Kept where whoever can rewrite the database cannot reach it, it
 lets ``verify`` catch a chain rewritten or cut short since (``CHAIN_MISMATCH``
 and ``TRUNCATED``).
 
-Its text is the library's own statement, two lines:
+Its text is the library's own statement, then the application's extension
+lines, if any:
 
     sqlalchemy-audit-trail/checkpoint/v1
     {"block_hash":"<base64>","chain":"<uuid>","incarnation":1,...}
+    example/assurance: high
 
-the second being the ``canonical`` JSON of ``{v, chain, seq, block_hash,
-xid_to, sealed_at, incarnation}``. ``incarnation`` is the one the chain was
-in when the checkpoint was taken: a fork explains a checkpoint only from an
-incarnation before its own, never one taken after it. It travels as a C2SP
-signed note (``_note``), so existing note tooling can check the signatures.
-It is not a C2SP tlog-checkpoint: the head is a hash chain, not a Merkle
-tree over the blocks, so there is no tree size and no consistency proof. A checkpoint
-exported without a key is the text alone.
+The statement is a fixed block of lines, versioned by its first line. In
+version 1 it is two lines, the second being the ``canonical`` JSON of ``{v,
+chain, seq, block_hash, xid_to, sealed_at, incarnation}``. ``incarnation``
+is the one the chain was in when the checkpoint was taken: a fork explains a
+checkpoint only from an incarnation before its own, never one taken after
+it. A new field of the package means a new statement version, with its own
+first line and its own number of lines; readers accept every version up to
+theirs, so a checkpoint keeps reading after an upgrade. The lines after the
+statement belong to the application (``check_extension``): signed with the
+rest of the text, never read by ``verify``. Lines starting with
+``audit-trail/`` or ``sqlalchemy-audit-trail/`` are reserved for the
+package.
+
+It travels as a C2SP signed note (``_note``), so existing note tooling can
+check the signatures. It is not a C2SP tlog-checkpoint: the head is a hash
+chain, not a Merkle tree over the blocks, so there is no tree size and no
+consistency proof; tlog-checkpoint calls extension lines NOT RECOMMENDED
+because log monitors cannot audit them, a concern of that format, not of
+this one. A checkpoint exported without a key is the text alone.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
-from dataclasses import dataclass
+import unicodedata
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -49,7 +63,13 @@ from audit_trail.integrity._note import (
 from audit_trail.integrity._sign import SignatureVerifier, Signer
 
 HEADER = context("checkpoint").decode()
-"""First line of a checkpoint's text."""
+"""First line of a version 1 statement, the current one."""
+
+RESERVED_PREFIXES = ("audit-trail/", "sqlalchemy-audit-trail/")
+"""Extension lines may not start with these: they are the package's."""
+
+MAX_EXTENSION_LENGTH = 1024
+"""Most UTF-8 bytes in one extension line."""
 
 _FIELDS = ("block_hash", "chain", "incarnation", "sealed_at", "seq", "v", "xid_to")
 
@@ -67,6 +87,11 @@ class Checkpoint:
         incarnation: The incarnation of the chain then: 1 before any fork,
             then the number of the newest fork block's.
         signatures: The note's signature lines; empty when unsigned.
+        extensions: The application's lines after the statement, signed
+            with it, in order (``check_extension``).
+
+    Raises:
+        ValueError: An extension line is not valid.
     """
 
     chain: str
@@ -76,10 +101,14 @@ class Checkpoint:
     sealed_at: datetime
     incarnation: int = 1
     signatures: tuple[NoteSignature, ...] = ()
+    extensions: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "extensions", check_extensions(self.extensions))
 
     @property
     def text(self) -> str:
-        """The statement: the note text, two lines."""
+        """The note text: the statement, then the extension lines."""
         statement = canonical(
             {
                 "v": FORMAT_VERSION,
@@ -91,7 +120,8 @@ class Checkpoint:
                 "incarnation": self.incarnation,
             }
         )
-        return f"{HEADER}\n{statement.decode()}\n"
+        lines = [HEADER, statement.decode(), *self.extensions]
+        return "".join(line + "\n" for line in lines)
 
     @property
     def note(self) -> Note:
@@ -123,42 +153,85 @@ class Checkpoint:
         keys trusted for it.
 
         Raises:
-            NoteError: ``MALFORMED``: not a note, or its text is not a
-                checkpoint statement of this format.
+            NoteError: ``MALFORMED``: not a note, its statement is not one of
+                a known version, or an extension line is not valid.
         """
         parsed = parse_note(note)
-        checkpoint = _statement(parsed.text)
+        lines = parsed.text[:-1].split("\n")
+        reader = _VERSIONS.get(lines[0])
+        if reader is None:
+            raise _malformed("the first line is not a known statement version")
+        size, read = reader
+        if len(lines) < size:
+            raise _malformed("the statement is cut short")
+        try:
+            checkpoint = replace(read(lines[:size]), extensions=tuple(lines[size:]))
+        except ValueError as exc:
+            if isinstance(exc, NoteError):
+                raise
+            raise _malformed(str(exc)) from None
         if checkpoint.text != parsed.text:
             raise NoteError("MALFORMED", "the checkpoint statement is not canonical")
         return _replace_signatures(checkpoint, parsed.signatures)
 
 
+def check_extension(line: str) -> None:
+    """Refuse a line an application may not add to a checkpoint.
+
+    An extension line is non-empty text of at most ``MAX_EXTENSION_LENGTH``
+    UTF-8 bytes, with no control character (C0, DEL or C1) and no line or
+    paragraph separator, and does not start with one of
+    ``RESERVED_PREFIXES``.
+
+    Raises:
+        ValueError: The line is not one.
+    """
+    if not isinstance(line, str) or not line:
+        raise ValueError("an extension line is non-empty text")
+    if any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") for c in line):
+        raise ValueError(
+            f"extension line {line!r} has a control character or a line break"
+        )
+    if len(line.encode()) > MAX_EXTENSION_LENGTH:
+        raise ValueError(
+            f"an extension line is at most {MAX_EXTENSION_LENGTH} bytes of UTF-8"
+        )
+    if line.startswith(RESERVED_PREFIXES):
+        raise ValueError(
+            f"extension line {line!r} starts with a prefix reserved for the "
+            "package: " + ", ".join(RESERVED_PREFIXES)
+        )
+
+
+def check_extensions(lines: Iterable[str]) -> tuple[str, ...]:
+    """The extension lines as a tuple, each checked (``check_extension``).
+
+    Raises:
+        ValueError: A line is not valid, or ``lines`` is a single string.
+    """
+    if isinstance(lines, str):
+        raise ValueError("extensions is a list of lines, not one string")
+    checked = tuple(lines)
+    for line in checked:
+        check_extension(line)
+    return checked
+
+
 def _replace_signatures(
     checkpoint: Checkpoint, signatures: tuple[NoteSignature, ...]
 ) -> Checkpoint:
-    return Checkpoint(
-        checkpoint.chain,
-        checkpoint.seq,
-        checkpoint.block_hash,
-        checkpoint.xid_to,
-        checkpoint.sealed_at,
-        checkpoint.incarnation,
-        signatures,
-    )
+    return replace(checkpoint, signatures=signatures)
 
 
-def _statement(text: str) -> Checkpoint:
-    def malformed(why: str) -> NoteError:
-        return NoteError("MALFORMED", f"not a checkpoint: {why}")
+def _malformed(why: str) -> NoteError:
+    return NoteError("MALFORMED", f"not a checkpoint: {why}")
 
-    header, _, rest = text.partition("\n")
-    if header != HEADER:
-        raise malformed(f"the first line is not {HEADER}")
-    line, _, tail = rest.partition("\n")
-    if tail:
-        raise malformed("the text has more than two lines")
+
+def _statement_v1(lines: list[str]) -> Checkpoint:
+    """The checkpoint of a version 1 statement: the header and one JSON line."""
+    malformed = _malformed
     try:
-        fields: Any = json.loads(line)
+        fields: Any = json.loads(lines[1])
     except ValueError:
         raise malformed("the statement is not JSON") from None
     if not isinstance(fields, dict) or sorted(fields) != list(_FIELDS):
@@ -176,3 +249,12 @@ def _statement(text: str) -> Checkpoint:
     if block_hash is None or sealed_at is None or seq < 1 or incarnation < 1:
         raise malformed("block_hash, sealed_at, seq or incarnation is invalid")
     return Checkpoint(chain, seq, block_hash, xid_to, sealed_at, incarnation)
+
+
+_VERSIONS: dict[str, tuple[int, Callable[[list[str]], Checkpoint]]] = {
+    HEADER: (2, _statement_v1),
+}
+"""Statement readers by first line: the number of lines, and the reader.
+
+Every version ever written stays here; a new one is added, never edited.
+"""

@@ -51,7 +51,7 @@ from audit_trail.integrity._block import (
     fork_body,
     seal_body,
 )
-from audit_trail.integrity._checkpoint import Checkpoint
+from audit_trail.integrity._checkpoint import Checkpoint, check_extensions
 from audit_trail.integrity._seal import (
     SealRefusedError,
     block_table,
@@ -124,6 +124,7 @@ def export_checkpoint(
     signer: Signer | None = None,
     require_replicated: bool = False,
     replication_timeout: timedelta = DEFAULT_REPLICATION_TIMEOUT,
+    extensions: Iterable[str] = (),
 ) -> Checkpoint:
     """Append a checkpoint block and return the checkpoint that names it.
 
@@ -153,14 +154,21 @@ def export_checkpoint(
         require_replicated: Return the checkpoint only once the synchronous
             standbys have flushed the block.
         replication_timeout: How long to wait for that.
+        extensions: The application's own lines, added after the statement
+            and signed with it; ``Checkpoint.extensions`` gives them back.
+            Each is non-empty, at most 1024 bytes of
+            UTF-8, without control characters, and does not start with
+            ``audit-trail/`` or ``sqlalchemy-audit-trail/``. They are not
+            stored in the block: keep them with the checkpoint.
 
     Returns:
         The checkpoint, signed by ``signer`` if given.
 
     Raises:
         ValueError: The tables were built without integrity, the connection
-            is in a transaction or in ``AUTOCOMMIT`` mode, or the server is
-            in recovery.
+            is in a transaction or in ``AUTOCOMMIT`` mode, the server is in
+            recovery, or an extension line is not valid (checked before
+            anything is written).
         SealRefusedError: ``NO_GENESIS``.
         ReplicationError: ``require_replicated``, and the synchronous
             standbys did not confirm the block, or checking them failed;
@@ -172,6 +180,7 @@ def export_checkpoint(
             alone when that cannot be read. A ``COMMIT`` that wrote nothing
             raises its own error.
     """
+    lines = check_extensions(extensions)
     block = block_table(tables)
     _pg.check_transactional(connection, "export_checkpoint")
     _check_idle(connection, "export_checkpoint")
@@ -209,7 +218,9 @@ def export_checkpoint(
         raise problem from exc
     if require_replicated:
         wait_replicated(connection, seq, replication_timeout)
-    checkpoint = Checkpoint(chain, seq, digest, xid_to, sealed_at, incarnation)
+    checkpoint = Checkpoint(
+        chain, seq, digest, xid_to, sealed_at, incarnation, extensions=lines
+    )
     return checkpoint if signer is None else checkpoint.signed([signer])
 
 
