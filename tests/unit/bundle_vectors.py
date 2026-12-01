@@ -89,6 +89,7 @@ TRUSTED = [SEALER.vkey, ARCHIVE.vkey]
 
 CHAIN = "00000000-0000-4000-8000-000000000001"
 SYSTEM_ACTIVITIES = "audit_activity_system_p2026_03"
+OLD_ACTIVITIES = "audit_activity_info_p2026_02"
 SYSTEM = 30
 SCRUB_XID = 115
 ERASED = "[erased]"
@@ -310,20 +311,20 @@ def base(signer: Signer | None = SEALER) -> Chain:
     return built
 
 
-def with_scrub(recorded: int = 1) -> tuple[Chain, dict[str, Any]]:
+def with_scrub(recorded: int = 1, *, old: bool = False) -> tuple[Chain, dict[str, Any]]:
     """A chain whose first activity row was scrubbed at ``SCRUB_XID``, the
-    scrub's record sealed in block 3; and that record as a bundle record."""
+    scrub's record sealed in block 3; and that record as a bundle record.
+    With ``old``, the scrub also stamped activity row 4, of
+    ``OLD_ACTIVITIES``."""
     built = Chain(chain=CHAIN)
     built.append("genesis", genesis_body(CHAIN, 100), SEALER)
-    seal(
-        built,
-        100,
-        110,
-        [
-            ("transaction", TRANSACTIONS, transaction(1, 101)),
-            ("activity", ACTIVITIES, scrubbed(noted(1, 101), SCRUB_XID)),
-        ],
-    )
+    first: list[Triple] = [
+        ("transaction", TRANSACTIONS, transaction(1, 101)),
+        ("activity", ACTIVITIES, scrubbed(noted(1, 101), SCRUB_XID)),
+    ]
+    if old:
+        first.append(("activity", OLD_ACTIVITIES, scrubbed(noted(4, 102), SCRUB_XID)))
+    seal(built, 100, 110, first)
     scrub = scrub_record(3, SCRUB_XID, recorded)
     seal(
         built,
@@ -836,6 +837,22 @@ def vectors() -> list[Vector]:
         ),
         [N.ERASED, N.RETIRED, N.ERASED_RECEIPT_RETIRED],
         system_severity=SYSTEM,
+    )
+
+    stamped, _ = with_scrub(recorded=2, old=True)
+    retire(stamped, "activity", OLD_ACTIVITIES, [activity_stream(INFO)], SEALER)
+    add(
+        file_name(N.SCRUBBED_ROWS_RETIRED),
+        "The scrub's record counts two rows: activity row 1, and row 4 of a "
+        "partition retired by block 4, whose rows are gone. One row carries the "
+        "stamp; the retired partition explains the other.",
+        bundle(
+            entries(
+                stamped,
+                rows=_drop(stamped.rows, lambda r: r["partition"] == OLD_ACTIVITIES),
+            )
+        ),
+        [N.ERASED, N.RETIRED, N.SCRUBBED_ROWS_RETIRED],
     )
 
     outside, record_3 = with_scrub()

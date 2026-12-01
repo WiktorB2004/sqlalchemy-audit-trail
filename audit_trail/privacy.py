@@ -12,7 +12,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -32,6 +33,7 @@ from sqlalchemy import (
     null,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
@@ -350,7 +352,8 @@ def scrub(
         since=since,
         scope_ids=scope_ids,
     )
-    erased, stamped = _count_stamped(connection, tables.activity, statement)
+    with _without_jit(connection):
+        erased, stamped = _count_stamped(connection, tables.activity, statement)
     _write_record(
         connection,
         tables,
@@ -435,22 +438,22 @@ def scrub_actor(
     if in_scope is not None:
         tx_conditions.append(_all_entries_match(tables, in_scope))
         activity_conditions.append(in_scope)
-    cleared, cleared_stamped = _count_stamped(
-        connection,
-        transaction,
-        update(transaction)
-        .where(*tx_conditions)
-        .values(_clear_actor_values(transaction)),
-    )
-
     keys = literal_column(_ACTOR_KEYS, ARRAY(Text))
-    stripped, stripped_stamped = _count_stamped(
-        connection,
-        activity,
-        update(activity)
-        .where(*activity_conditions, activity.c.data["context"].has_any(keys))
-        .values(_strip_actor_values(activity)),
-    )
+    with _without_jit(connection):
+        cleared, cleared_stamped = _count_stamped(
+            connection,
+            transaction,
+            update(transaction)
+            .where(*tx_conditions)
+            .values(_clear_actor_values(transaction)),
+        )
+        stripped, stripped_stamped = _count_stamped(
+            connection,
+            activity,
+            update(activity)
+            .where(*activity_conditions, activity.c.data["context"].has_any(keys))
+            .values(_strip_actor_values(activity)),
+        )
 
     ctx = record.context
     if ctx.actor_id == actor_id:
@@ -517,40 +520,41 @@ def reapply(
     """
     activity, transaction = tables.activity, tables.transaction
     erased = erased_stamped = 0
-    if scrub_ids:
-        erased, erased_stamped = _count_stamped(
-            connection,
-            activity,
-            update(activity)
-            .where(
-                activity.c.id.in_(sorted(scrub_ids)),
-                _unstamped(activity, SCRUB_GROUPS),
-            )
-            .values(_erase_values(activity)),
-        )
     stripped = cleared = stripped_stamped = cleared_stamped = 0
-    if actor_ids:
-        stripped, stripped_stamped = _count_stamped(
-            connection,
-            activity,
-            update(activity)
-            .where(
-                activity.c.id.in_(sorted(actor_ids)),
-                _unstamped(activity, _ACTOR_GROUPS),
+    with _without_jit(connection):
+        if scrub_ids:
+            erased, erased_stamped = _count_stamped(
+                connection,
+                activity,
+                update(activity)
+                .where(
+                    activity.c.id.in_(sorted(scrub_ids)),
+                    _unstamped(activity, SCRUB_GROUPS),
+                )
+                .values(_erase_values(activity)),
             )
-            .values(_strip_actor_values(activity)),
-        )
-    if transaction_ids:
-        cleared, cleared_stamped = _count_stamped(
-            connection,
-            transaction,
-            update(transaction)
-            .where(
-                transaction.c.id.in_(sorted(transaction_ids)),
-                _unstamped(transaction, _ACTOR_GROUPS),
+        if actor_ids:
+            stripped, stripped_stamped = _count_stamped(
+                connection,
+                activity,
+                update(activity)
+                .where(
+                    activity.c.id.in_(sorted(actor_ids)),
+                    _unstamped(activity, _ACTOR_GROUPS),
+                )
+                .values(_strip_actor_values(activity)),
             )
-            .values(_clear_actor_values(transaction)),
-        )
+        if transaction_ids:
+            cleared, cleared_stamped = _count_stamped(
+                connection,
+                transaction,
+                update(transaction)
+                .where(
+                    transaction.c.id.in_(sorted(transaction_ids)),
+                    _unstamped(transaction, _ACTOR_GROUPS),
+                )
+                .values(_clear_actor_values(transaction)),
+            )
     common: dict[str, JSONValue] = {
         "reason": REAPPLY_REASON,
         "reapplies": reapplies,
@@ -686,6 +690,26 @@ def _seal_erased(table: Table, groups: Sequence[str]) -> dict[str, ColumnElement
             else_=table.c[integrity_schema.ERASED],
         ),
     }
+
+
+@contextmanager
+def _without_jit(connection: Connection) -> Iterator[None]:
+    """Run the scrub ``UPDATE`` statements with JIT off, then set it back.
+
+    They erase with ``jsonb_each`` subplans over every partition, which the
+    planner costs high enough for JIT compilation with inlining and
+    optimization: seconds of compiling for an update of a few rows, while
+    the scrub holds their row locks. ``set_config`` with ``is_local`` lasts
+    until the transaction ends at most, so nothing reaches the session (and
+    a transaction-mode pooler's next client); the value is set back after
+    the statements, so the rest of the caller's transaction keeps it too.
+    """
+    previous = connection.execute(text("SELECT current_setting('jit')")).scalar_one()
+    connection.execute(text("SELECT set_config('jit', 'off', true)"))
+    yield
+    connection.execute(
+        text("SELECT set_config('jit', :value, true)"), {"value": previous}
+    )
 
 
 def _count_stamped(

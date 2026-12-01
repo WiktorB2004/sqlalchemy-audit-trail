@@ -405,12 +405,17 @@ When neither holds, fail with `SCRUB_COUNT_MISMATCH` (`table`, `partition`, `id`
 
 A record whose payload is not an object, names another operation, or whose count is not an integer of at least 0, fails with `SCRUB_COUNT_MISMATCH` (`table`, `partition`, `id`, `xid`).
 
-**Comparing.** For each `(table, group, xid)` that a record or a stamp names, and each space it is counted in, `want` is the rows the records recorded and `have` the stamps. Shared stamps go to the space whose records accept them. Each space accepts from `lo` to `hi` stamps: exactly `want`, or from 0 to any number when no record of the scrub was seen in it and its [receipt was retired](#retired-receipts). Of the `pool` stamps shared between an earlier space `E` and the current one, `E` takes at least `least(E) = min(max(lo(E) − have(E), 0), pool)` and at most `most(E) = min(max(hi(E) − have(E), 0), pool)`, or `pool` when `hi(E)` is unbounded. The earlier spaces take `T = min(max(have(current) + Σpool − lo(current), Σleast), Σmost)` stamps together: each its least, and the rest of `T` from the lowest space up, each to its most. The current space gets the other `Σpool − T`. Then, for each space:
+**Comparing.** For each `(table, group, xid)` that a record or a stamp names, and each space it is counted in, `want` is the rows the records recorded and `have` the stamps. Shared stamps go to the space whose records accept them. Each space accepts from `lo` to `hi` stamps: from `max(want − gone, 0)` to `want`, where `gone` is its [retired rows](#retired-rows), or from 0 to any number when no record of the scrub was seen in it and its [receipt was retired](#retired-receipts). Of the `pool` stamps shared between an earlier space `E` and the current one, `E` takes at least `least(E) = min(max(lo(E) − have(E), 0), pool)` and at most `most(E) = min(max(hi(E) − have(E), 0), pool)`, or `pool` when `hi(E)` is unbounded. The earlier spaces take `T = min(max(have(current) + Σpool − lo(current), Σleast), Σmost)` stamps together: each its least, and the rest of `T` from the lowest space up, each to its most. The current space gets the other `Σpool − T`. Then, for each space:
 
 1. `want` equals `have`: nothing.
 2. No record of the scrub was seen in that space and its receipt was retired: note `ERASED_RECEIPT_RETIRED` (`table`, `xid`, `group`, `count`: `have`).
-3. `have` is below `want`: note `OUT_OF_SCOPE` (`table`, `xid`, `group`, `count`: `have`): the other rows may be outside the scope.
-4. Otherwise: fail with `SCRUB_COUNT_MISMATCH` (`table`, `xid`, `group`, `count`: `have`).
+3. `have` is below `want` by at most `gone`: note `SCRUBBED_ROWS_RETIRED` (`table`, `xid`, `group`, `count`: `have`): the other rows may have left with retired partitions.
+4. `have` is below `want`: note `OUT_OF_SCOPE` (`table`, `xid`, `group`, `count`: `have`): the other rows may be outside the scope.
+5. Otherwise: fail with `SCRUB_COUNT_MISMATCH` (`table`, `xid`, `group`, `count`: `have`).
+
+#### Retired rows
+
+The **retired rows** of the scrub at `xid` in space `S`, for a `table`, are the rows the scrub may have stamped that are gone with their partitions: the sum of `rows` of each expected segment covered by a retire block (in scope, or a vouched-for one after it) whose `table` is that table and whose partition is neither present nor taken as present, when the segment's seal block belongs to an incarnation of another space than `S`, or its `xid_from` is below `xid`. A stamp names a scrub after its row, so a segment sealed from `xid` on in `S` holds no row the scrub stamped. Retire blocks carry no stamp counts, so this bounds what a retired partition can explain by its rows.
 
 #### Retired receipts
 
@@ -501,12 +506,13 @@ Every kind a bundle verifier reports, with when it is raised and the fields it h
 | `MANIFEST_MISMATCH` | Failure | An entry does not match the manifest, or the manifest's hash is not the one given | none |
 | `ERASED` | Note | A partition has rows with erased groups | `table`, `partition`, `count` |
 | `ERASED_RECEIPT_RETIRED` | Note | Rows carry the stamp of a scrub whose record was sealed in a partition since retired | `table`, `xid`, `group`, `count` |
+| `SCRUBBED_ROWS_RETIRED` | Note | Fewer rows carry a scrub's stamp than its records recorded, by at most the rows that left with retired partitions | `table`, `xid`, `group`, `count` |
 | `RETIRED` | Note | A partition with no row in the bundle was retired by a retire block that covers its segments | `seq`, `table`, `partition`, `stream`, `count` |
 | `UNANCHORED_TAIL` | Note | Blocks come after the newest checkpoint that matched | `seq`, `count` |
 | `FORKED` | Note | A fork block starts an incarnation, or a signed fork explains a checkpoint | `seq` |
 | `FORKED_UNSIGNED` | Note | A fork block is not signed by a trusted key | `seq` |
 | `ACKNOWLEDGED` | Note | An ack block waives a failure | The failure's fields, `waived`, `ack` |
-| `OUT_OF_SCOPE` | Note | A trusted checkpoint names a block the bundle does not hold; a scrub record is sealed outside the scope, or not yet; fewer rows in scope carry a scrub's stamp than its records recorded; a fork, retire or recorded checkpoint block names a block before the block before the scope; a retire block after the scope is not vouched for | As the step that raises it |
+| `OUT_OF_SCOPE` | Note | A trusted checkpoint names a block the bundle does not hold; a scrub record is sealed outside the scope, or not yet; fewer rows in scope carry a scrub's stamp than its records recorded, by more than retired partitions explain; a fork, retire or recorded checkpoint block names a block before the block before the scope; a retire block after the scope is not vouched for | As the step that raises it |
 | `UNANCHORED` | Note | A host file is under a manifest that is not anchored | none |
 
 ## What a bundle verifier cannot check
@@ -576,6 +582,7 @@ A verifier passes a vector when it gives the same status, anchor and `verified_t
 | `erased` | `ERASED`: a scrubbed row and its record |
 | `scrub-count-mismatch` | `SCRUB_COUNT_MISMATCH`, `ERASED`: a record that counts fewer rows than carry its stamp |
 | `erased-receipt-retired` | `ERASED_RECEIPT_RETIRED`, `RETIRED`, `ERASED`: the record's partition retired |
+| `scrubbed-rows-retired` | `SCRUBBED_ROWS_RETIRED`, `RETIRED`, `ERASED`: a scrub's record counts a row of a partition since retired |
 | `out-of-scope` | `OUT_OF_SCOPE`, `ERASED`: a scrub record sealed after the scope, and a checkpoint of a block the bundle does not hold |
 | `retired` | `RETIRED` |
 | `retired-early` | `RETIRED_EARLY`, `RETIRED` |

@@ -28,7 +28,10 @@ What it checks:
   and before the snapshot's ``xmax``; a record or stamp from before the
   genesis block is no receipt. Scrubs at or above the horizon of the
   current space may still be running and are noted (``UNSEALED_TAIL``), to
-  be counted by a later run.
+  be counted by a later run. A record may count more rows than carry its
+  stamp by as many as left with retired partitions that could have held
+  them (``SCRUBBED_ROWS_RETIRED``): the rows of their covered segments
+  sealed in another xid space or from below the scrub's ``xid``.
 - The partitions named by segments: present ones are checked, retired ones
   (a ``retire`` block) are accepted with a ``RETIRED`` note, detached or
   pending ones are ``DETACHED_PARTITION`` and absent ones
@@ -181,6 +184,7 @@ class NoteKind(StrEnum):
 
     ERASED = "ERASED"
     ERASED_RECEIPT_RETIRED = "ERASED_RECEIPT_RETIRED"
+    SCRUBBED_ROWS_RETIRED = "SCRUBBED_ROWS_RETIRED"
     RETIRED = "RETIRED"
     PRE_GENESIS = "PRE_GENESIS"
     UNSEALED_TAIL = "UNSEALED_TAIL"
@@ -2232,7 +2236,7 @@ class Verifier:
             have = {s: stamped[(table, group, s, xid)] for s in spaces}
             pools = shared.get((table, group, xid), {})
             if pools:
-                bounds = {s: self._bounds(s, xid, want[s], seen) for s in spaces}
+                bounds = {s: self._bounds(table, s, xid, want[s], seen) for s in spaces}
                 for space, count in _split(pools, current, have, bounds).items():
                     have[space] += count
             for space in sorted(spaces):
@@ -2245,18 +2249,24 @@ class Verifier:
         )
 
     def _bounds(
-        self, space: int, xid: int, want: int, seen: set[tuple[int, int]]
+        self,
+        table: str,
+        space: int,
+        xid: int,
+        want: int,
+        seen: set[tuple[int, int]],
     ) -> tuple[int, int | None]:
         """How many stamps the records of a scrub accept: ``(low, high)``.
 
-        Exactly the recorded rows, or any number (``high`` ``None``) for a
-        scrub that may still be running or whose record was retired.
+        The recorded rows, less those that may have left with retired
+        partitions (``_retired_rows``); or any number (``high`` ``None``)
+        for a scrub that may still be running or whose record was retired.
         """
         if self._running(space, xid) or (
             (space, xid) not in seen and self._receipt_retired(space, xid)
         ):
             return 0, None
-        return want, want
+        return max(want - self._retired_rows(table, space, xid), 0), want
 
     def _judge(
         self,
@@ -2291,6 +2301,15 @@ class Verifier:
                 **where,
             )
             return
+        if have < want <= have + self._retired_rows(table, space, xid):
+            self._note(
+                NoteKind.SCRUBBED_ROWS_RETIRED,
+                f"scrubs at this xid recorded {want} rows, {have} rows carry the "
+                f"stamp; the other {want - have} may have left with retired "
+                "partitions",
+                **where,
+            )
+            return
         if self._bundle and have < want:
             self._note(
                 NoteKind.OUT_OF_SCOPE,
@@ -2310,6 +2329,35 @@ class Verifier:
             "carry the stamp",
             **where,
         )
+
+    def _retired_rows(self, table: str, space: int, xid: int) -> int:
+        """How many rows the scrub at ``xid`` may have stamped that are gone.
+
+        The rows of every segment of ``table`` covered by a retire block
+        whose partition is gone (neither checked nor detached), that could
+        hold a row the scrub stamped: one of another xid space, or of the
+        scrub's whose seal block starts below ``xid`` (a stamp names a scrub
+        after its row). Their stamps are gone with them, so as many of the
+        scrub's recorded rows may lack a stamp in the rows left.
+        """
+        rows = 0
+        for name, retired in self._retired.items():
+            if (
+                retired.table != table
+                or name in self._checked
+                or name in self._detached
+            ):
+                continue
+            segments = self._segments.get(name, {})
+            for key in retired.covered:
+                segment, sealed = segments.get(key), self._seal_at.get(key[0])
+                if segment is None or sealed is None:
+                    continue
+                incarnation, seal = sealed
+                if incarnation.space == space and seal.xid_from >= xid:
+                    continue
+                rows += segment.rows
+        return rows
 
     def _receipt_retired(self, space: int, xid: int) -> bool:
         """Whether the record of the scrub at ``xid`` was sealed and retired.

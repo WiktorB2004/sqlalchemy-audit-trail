@@ -16,12 +16,12 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import Connection, Engine, MetaData, insert, select
+from sqlalchemy import Connection, Engine, MetaData, event, insert, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
-from audit_trail import AuditContext, Audited, AuditOptions, AuditTrail
+from audit_trail import AuditContext, Audited, AuditOptions, AuditTrail, privacy
 from audit_trail._compaction import ActivityData, ActivityRow, compact_rows
 from audit_trail.maintenance import ensure_partitions
 from audit_trail.privacy import ScrubNotAllowedError, ScrubResult, scrub_statement
@@ -421,6 +421,55 @@ def test_scrub_is_refused_without_allow_scrub(engine: Engine, schema: str) -> No
 def test_naive_since_is_refused(trail: AuditTrail) -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         trail.scrub("Doc", "1", since=datetime(2026, 3, 1))
+
+
+def test_scrubs_run_their_updates_without_jit(
+    engine: Engine, trail: AuditTrail
+) -> None:
+    # JIT compiling the erasing UPDATE over every partition took seconds.
+    seed(engine, trail.tables)
+    seen: list[str] = []
+
+    def probe(_conn: Any, cursor: Any, statement: str, *_args: Any) -> None:
+        if "UPDATE" in statement:
+            raw = cursor.connection.cursor()
+            raw.execute("SHOW jit")
+            seen.append(raw.fetchone()[0])
+            raw.close()
+
+    event.listen(engine, "before_cursor_execute", probe)
+    try:
+        with trail.context(ADMIN):
+            trail.scrub("Doc", "1")
+            trail.scrub_actor("ann")
+    finally:
+        event.remove(engine, "before_cursor_execute", probe)
+    assert len(seen) == 3
+    assert set(seen) == {"off"}
+
+
+def test_jit_is_set_back_after_a_scrub(engine: Engine, trail: AuditTrail) -> None:
+    seed(engine, trail.tables)
+    with engine.connect() as conn:
+        before = conn.execute(text("SHOW jit")).scalar_one()
+        conn.rollback()
+        with conn.begin():
+            conn.execute(text("SET LOCAL jit = on"))
+            privacy.scrub(
+                conn,
+                trail.tables,
+                "Doc",
+                "1",
+                include_targets=False,
+                since=None,
+                scope_ids=None,
+                record=trail._scrubbed_record(),
+            )
+            # The rest of the caller's transaction keeps its setting...
+            assert conn.execute(text("SHOW jit")).scalar_one() == "on"
+        # ...and the session its own.
+        assert conn.execute(text("SHOW jit")).scalar_one() == before
+        conn.rollback()
 
 
 def test_autocommit_engine_is_refused(engine: Engine, schema: str) -> None:

@@ -1,0 +1,60 @@
+{
+  "description": "The scrub's record counts two rows: activity row 1, and row 4 of a partition retired by block 4, whose rows are gone. One row carries the stamp; the retired partition explains the other.",
+  "bundle": "scrubbed-rows-retired.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [],
+    "key_history": null,
+    "retention": null,
+    "transaction_retention": null,
+    "system_severity": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "VALID_WITH_NOTES",
+    "anchor": "UNANCHORED",
+    "verified_to": 4,
+    "failures": [],
+    "notes": [
+      {
+        "kind": "ERASED",
+        "table": "activity",
+        "partition": "audit_activity_info_p2026_03",
+        "count": 1
+      },
+      {
+        "kind": "RETIRED",
+        "seq": 4,
+        "table": "activity",
+        "partition": "audit_activity_info_p2026_02",
+        "stream": "activity.20",
+        "count": 1
+      },
+      {
+        "kind": "SCRUBBED_ROWS_RETIRED",
+        "table": "activity",
+        "xid": 115,
+        "group": "changes",
+        "count": 1
+      },
+      {
+        "kind": "SCRUBBED_ROWS_RETIRED",
+        "table": "activity",
+        "xid": 115,
+        "group": "label",
+        "count": 1
+      },
+      {
+        "kind": "SCRUBBED_ROWS_RETIRED",
+        "table": "activity",
+        "xid": 115,
+        "group": "payload",
+        "count": 1
+      }
+    ]
+  }
+}

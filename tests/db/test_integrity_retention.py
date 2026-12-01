@@ -8,10 +8,11 @@ PostgreSQL; lock conflicts come from real open transactions and a short
 from __future__ import annotations
 
 import time
-from collections import ChainMap
+from collections import ChainMap, Counter
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -28,8 +29,15 @@ from sqlalchemy import (
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from audit_trail import migrations
-from audit_trail.integrity import _retire, _seal
+from audit_trail import AuditContext, AuditTrail, migrations
+from audit_trail.integrity import (
+    BlockRange,
+    Integrity,
+    _retire,
+    _seal,
+    export_bundle,
+    verify_bundle,
+)
 from audit_trail.integrity._block import block_hash, parse_body, retire_body
 from audit_trail.integrity._commit import (
     activity_groups,
@@ -43,6 +51,7 @@ from audit_trail.integrity._verify import (
     VerificationReport,
 )
 from audit_trail.integrity._verify_db import verify
+from audit_trail.integrity.ed25519 import Ed25519Verifier
 from audit_trail.maintenance import (
     KEEP,
     DroppedPartitions,
@@ -912,6 +921,109 @@ def test_a_full_pool_raises_at_once(engine: Engine, tables: AuditTables) -> None
     finally:
         small.dispose()
     assert retire_blocks(engine, tables) == {}
+
+
+# -- scrubs ------------------------------------------------------------------------
+
+
+def add_ann(conn: Connection, tables: AuditTables, at: datetime, sev: Sev) -> None:
+    """An entry about Doc 1 by ann, with her label in both tables."""
+    values: dict[str, Any] = {
+        "actor_type": "user",
+        "actor_id": "ann",
+        "actor_label": "Ann",
+        "issued_at": at,
+    }
+    values.update(seal_columns(transaction_groups(values)))
+    transaction_id = conn.execute(
+        insert(tables.transaction).values(values).returning(tables.transaction.c.id)
+    ).scalar_one()
+    data = {
+        "v": 1,
+        "context": {"actor_type": "user", "actor_label": "Ann"},
+        "payload": {"email": "ann@example.com"},
+    }
+    conn.execute(
+        insert(tables.activity).values(
+            transaction_id=transaction_id,
+            verb="doc.edited",
+            severity=sev,
+            created_at=at,
+            object_type="Doc",
+            object_id="1",
+            object_label="Doc one",
+            actor_id="ann",
+            data=data,
+            **seal_columns(activity_groups("Doc one", data)),
+        )
+    )
+
+
+def test_a_scrub_of_rows_retired_since_still_verifies(
+    engine: Engine, schema: str, tmp_path: Path
+) -> None:
+    # The scrubs stamp a June row and an August one; retention then drops
+    # June, with the stamps of its rows. The records still count both.
+    trail = AuditTrail(
+        engine,
+        schema=schema,
+        severities=Sev,
+        system_severity=Sev.NOTICE,
+        events=[],
+        integrity=Integrity(),
+        allow_scrub=True,
+    )
+    tables = trail.tables
+    with engine.begin() as conn:
+        create_audit_tables(conn, tables, Sev)
+        ensure_partitions(
+            conn, tables, Sev, months_ahead=3, now=datetime(2026, 6, 5, tzinfo=UTC)
+        )
+        migrations.write_genesis(conn, tables)
+        add_ann(conn, tables, JUNE, Sev.INFO)
+        add_ann(conn, tables, datetime(2026, 8, 20, tzinfo=UTC), Sev.NOTICE)
+    trail.maintenance.ensure_partitions(months_ahead=0)
+    trail.maintenance.seal()
+    with trail.context(AuditContext(actor_type="user", actor_id="admin")):
+        assert trail.scrub("Doc", "1").activity_rows == 2
+        assert trail.scrub_actor("ann").transaction_rows == 2
+    trail.maintenance.seal()
+    assert run(engine, tables).failures == []
+
+    dropped = drop(engine, tables)
+    assert f"{schema}.audit_activity_10_p2026_06" in dropped
+    assert f"{schema}.audit_transaction_p2026_06" in dropped
+    report = run(engine, tables, retention=RETENTION, system_severity=Sev.NOTICE)
+    assert report.failures == []
+    explained = Counter(
+        (f.table, f.xid, f.group, f.count)
+        for f in report.notes
+        if f.kind is NoteKind.SCRUBBED_ROWS_RETIRED
+    )
+    assert sorted((table, group) for table, _, group, _ in explained) == [
+        ("activity", "actor"),
+        ("activity", "changes"),
+        ("activity", "label"),
+        ("activity", "payload"),
+        ("transaction", "actor"),
+    ]
+    assert {count for *_, count in explained} == {1}
+
+    # A bundle of the whole chain says the same.
+    path = tmp_path / "bundle.zip"
+    export_bundle(engine, tables, path, BlockRange(1, block_count(engine, tables)))
+    offline = verify_bundle(
+        path,
+        verifier=Ed25519Verifier([]),
+        retention={int(sev): limit for sev, limit in RETENTION.items()},
+        system_severity=int(Sev.NOTICE),
+    )
+    assert offline.failures == []
+    assert explained == Counter(
+        (f.table, f.xid, f.group, f.count)
+        for f in offline.notes
+        if f.kind is NoteKind.SCRUBBED_ROWS_RETIRED
+    )
 
 
 # -- the manager ----------------------------------------------------------------------

@@ -120,8 +120,10 @@ def verify_bundle(
     - an ``audit.scrubbed`` record sealed outside the scope, or not sealed
       yet, is counted, with an ``OUT_OF_SCOPE`` note: it is not checked
       against a root. A scrub whose record counts more rows than carry its
-      stamp in the bundle is an ``OUT_OF_SCOPE`` note, since the others may
-      be outside the scope; more stamps than recorded fail as in ``verify``;
+      stamp in the bundle, more than retired partitions explain (a
+      ``SCRUBBED_ROWS_RETIRED`` note, as in ``verify``), is an
+      ``OUT_OF_SCOPE`` note, since the others may be outside the scope;
+      more stamps than recorded fail as in ``verify``;
     - a retire block after the scope explains rows only when a trusted
       checkpoint names it or a known key signed it;
     - an entry that does not match the manifest is ``MANIFEST_MISMATCH``;
