@@ -1501,9 +1501,13 @@ def _kept_for_keep(
     without_keep = target._replace(limit=target.limit_without_keep)
     kept_values = ", ".join(str(v) for v in sorted(target.values & keep))
     others = ", ".join(str(v) for v in sorted(target.values - keep))
-    for child in _children(conn, target.oid):
-        if child.pending or not _is_expired(child, without_keep, now):
-            continue
+    live = [
+        c
+        for c in _children(conn, target.oid)
+        if not c.pending and _is_expired(c, without_keep, now)
+    ]
+    # Oldest first, as the drops are; the catalog gives no order.
+    for child in sorted(live, key=lambda c: c.upper or now):
         logger.warning(
             "partition %s is past the retention of severity %s but is kept: "
             "it also holds severity %s, which is KEEP",
