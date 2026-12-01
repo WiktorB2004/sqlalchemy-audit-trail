@@ -274,6 +274,7 @@ def test_rows_carry_their_canonical_text(env: Env, tmp_path: Path) -> None:
     ]
     # The payload was erased by the scrub: only the commitment and the stamp.
     assert noted["groups"]["payload"] == '{"n":"[erased]"}'
+    assert noted["nulls"] == []
     assert set(noted["erased"]) == {"label", "changes", "payload", "actor"}
     assert "payload" not in noted["salts"]
 

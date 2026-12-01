@@ -24,7 +24,10 @@ text with six fraction digits and ``Z``.
     ``first`` is the genesis block); ``time``, ``{"start", "end"}`` when the
     caller gave a time range, else ``null``. ``tables``: the tables whose
     rows are included, sorted (``"activity"``, ``"transaction"``).
-    ``created_at``: when the bundle was written.
+    ``created_at``: when the bundle was written. Nothing in the header is
+    hashed into the chain: a time range picks blocks by ``sealed_at``,
+    which no hash covers, so a reader can check that the blocks are one
+    unbroken range of the chain, not that they are the blocks of that time.
 
 ``blocks.jsonl``
     Every block from ``previous`` (or ``first``) to ``last``, in ``seq``
@@ -58,6 +61,13 @@ text with six fraction digits and ``Z``.
       ``changes``, ``payload``, ``actor``), as the canonical text its
       commitment hashes; an erased group holds what the scrub left.
       ``null`` when the values have no canonical encoding.
+    - ``nulls``: the erasable keys of an activity row's ``data`` stored as
+      JSON null, which no group holds: ``changes``, ``payload``, and
+      ``context.<field>`` for an ``actor`` field of ``data.context``; sorted
+      in that order, ``[]`` for none and for every transaction row. With
+      ``groups`` and the leaf they give the erasable parts exactly as
+      stored, which the erased form of a scrubbed group is checked on: a key
+      stored as null is not erased, an absent one is.
     - ``salts``: ``seal_salts`` as stored; a scrub deletes the salt of each
       group it erases.
     - ``erased``: ``seal_erased`` as stored: each erased group's stamp, the
@@ -141,10 +151,28 @@ from audit_trail.integrity._block import (
     parse_body,
     parse_segments,
 )
+from audit_trail.integrity._bundle_format import (
+    BLOCKS,
+    BUNDLE_VERSION,
+    CHECKPOINTS,
+    HEADER,
+    HOST_PREFIX,
+    KEYS,
+    MANIFEST,
+    MANIFEST_HEADER,
+    RETIRED,
+    ROWS,
+    SCRUBS,
+    STREAM_TYPE,
+)
 from audit_trail.integrity._canonical import CanonicalEncodingError, canonical
 from audit_trail.integrity._checkpoint import Checkpoint
 from audit_trail.integrity._codec import b64, rfc3339
-from audit_trail.integrity._commit import activity_groups, transaction_groups
+from audit_trail.integrity._commit import (
+    ACTOR_FIELDS,
+    activity_groups,
+    transaction_groups,
+)
 from audit_trail.integrity._history import KeyHistory
 from audit_trail.integrity._note import sign_note
 from audit_trail.integrity._read import keyset_rows, read_blocks
@@ -167,26 +195,6 @@ from audit_trail.tables import AuditTables
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
-
-BUNDLE_VERSION = 1
-"""``bundle_version`` of the bundles written here."""
-
-STREAM_TYPE = "audit"
-"""``stream_type`` of a bundle of the audit tables."""
-
-MANIFEST_HEADER = "sqlalchemy-audit-trail/bundle-manifest/v1"
-"""First line of the manifest note."""
-
-
-HEADER = "header.json"
-BLOCKS = "blocks.jsonl"
-RETIRED = "retired.jsonl"
-ROWS = "rows.jsonl"
-SCRUBS = "scrubs.jsonl"
-CHECKPOINTS = "checkpoints.jsonl"
-KEYS = "keys.json"
-HOST_PREFIX = "host/"
-MANIFEST = "manifest.note"
 
 Include = Literal["transaction", "activity", "both"]
 
@@ -224,7 +232,9 @@ class TimeRange:
     A block is in it when its ``sealed_at`` is. Rows are sealed after they
     are written, so the first block may hold a few rows written just before
     ``start``, and rows written just before ``end`` may be sealed by a block
-    after it.
+    after it. ``sealed_at`` is not hashed: a reader of the bundle can check
+    that its blocks are an unbroken range of the chain, not that they were
+    written in the time range.
 
     Raises:
         ValueError: A timestamp is naive, or ``end`` is not after ``start``.
@@ -841,6 +851,7 @@ class _RowReader:
             "xid": int(row["xid"]),
             "leaf": _leaf_text(table_name, row),
             "groups": _group_texts(table_name, row),
+            "nulls": _nulls(table_name, row),
             "salts": row.get(_schema.SALTS),
             "erased": row.get(_schema.ERASED),
         }
@@ -849,6 +860,28 @@ class _RowReader:
 def _leaf_text(table_name: str, row: Mapping[str, Any]) -> str | None:
     text = leaf_text(table_name, row)
     return None if text is None else text.decode()
+
+
+def _nulls(table_name: str, row: Mapping[str, Any]) -> list[str]:
+    """The erasable keys of an activity row's ``data`` stored as JSON null.
+
+    A group holds only values, so these tell a key stored as null from an
+    absent one, as the erased-form check of a scrubbed row needs.
+    """
+    data = row.get("data")
+    if table_name == TRANSACTION or not isinstance(data, Mapping):
+        return []
+    found = [
+        name for name in ("changes", "payload") if name in data and data[name] is None
+    ]
+    context = data.get("context")
+    if isinstance(context, Mapping):
+        found += [
+            f"context.{name}"
+            for name in ACTOR_FIELDS
+            if name in context and context[name] is None
+        ]
+    return found
 
 
 def _group_texts(table_name: str, row: Mapping[str, Any]) -> dict[str, str] | None:
