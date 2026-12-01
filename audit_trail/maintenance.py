@@ -94,6 +94,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
 
     from audit_trail.integrity._checkpoint import Checkpoint
+    from audit_trail.integrity._history import KeyHistory
     from audit_trail.integrity._retire import Retirer
     from audit_trail.integrity._sign import SignatureVerifier, Signer
     from audit_trail.integrity._verify import FailureKind, VerificationReport
@@ -1050,6 +1051,8 @@ class PartitionManager:
         verifier: SignatureVerifier | None = None,
         require_signatures: bool = False,
         chunk_rows: int = _DEFAULT_CHUNK_ROWS,
+        key_history: KeyHistory | None = None,
+        since: VerificationReport | None = None,
     ) -> VerificationReport:
         """Check the hash chain and every row it seals; see ``integrity.verify``.
 
@@ -1067,6 +1070,9 @@ class PartitionManager:
             require_signatures: Every block must be signed by a key
                 ``verifier`` knows.
             chunk_rows: Rows read per ``READ ONLY`` transaction.
+            key_history: When each key was valid, by block ``seq``.
+            since: An earlier clean report: read only the rows after its
+                head.
 
         Returns:
             The report.
@@ -1089,6 +1095,8 @@ class PartitionManager:
             checkpoints=checkpoints,
             verifier=verifier,
             require_signatures=require_signatures,
+            key_history=key_history,
+            since=since,
         )
 
     async def averify(
@@ -1100,6 +1108,8 @@ class PartitionManager:
         verifier: SignatureVerifier | None = None,
         require_signatures: bool = False,
         chunk_rows: int = _DEFAULT_CHUNK_ROWS,
+        key_history: KeyHistory | None = None,
+        since: VerificationReport | None = None,
     ) -> VerificationReport:
         """Async ``verify``, for a manager built with an ``AsyncEngine``.
 
@@ -1110,6 +1120,9 @@ class PartitionManager:
             verifier: Checks the signatures of signed blocks and checkpoints.
             require_signatures: Every block must be signed by a known key.
             chunk_rows: Rows read per ``READ ONLY`` transaction.
+            key_history: When each key was valid, by block ``seq``.
+            since: An earlier clean report: read only the rows after its
+                head.
 
         Returns:
             The report.
@@ -1132,6 +1145,8 @@ class PartitionManager:
             checkpoints=checkpoints,
             verifier=verifier,
             require_signatures=require_signatures,
+            key_history=key_history,
+            since=since,
         )
 
     def acknowledge(

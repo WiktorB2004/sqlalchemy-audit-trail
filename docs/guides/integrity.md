@@ -156,8 +156,22 @@ Verify on the primary or on a physical standby, never on a logical replication s
 
 The report has a `status` (`VALID`, `VALID_WITH_NOTES` or `FAILED`), an `anchor` (`ANCHORED` when a checkpoint matched), `failures` and `notes`, each a `Finding` with a `kind`, a `detail` sentence and the block, partition or row it concerns. A finding never contains a stored value or a salt.
 
-- **Failures** (`FailureKind`) include `ROOT_MISMATCH` and `ROW_COUNT_MISMATCH` (sealed rows changed, added or deleted), `COMMITMENT_MISMATCH` (an erasable value changed), `COMMITMENT_MISSING` (a row written without `Integrity`), `ERASURE_UNEXPLAINED` and `SCRUB_COUNT_MISMATCH` (an erasure without a matching scrub), `SEGMENT_MISSING` (a partition gone without a retire block), `RETIRED_EARLY` (with `retention`: a partition retired inside its retention), `DETACHED_PARTITION`, `PREV_MISMATCH` and `HASH_MISMATCH` (the chain itself), `TRUNCATED` and `CHAIN_MISMATCH` (against a checkpoint), `BAD_SIGNATURE`, `UNKNOWN_KEY`, `MALFORMED_BLOCK` and `XID_REWIND`.
+- **Failures** (`FailureKind`) include `ROOT_MISMATCH` and `ROW_COUNT_MISMATCH` (sealed rows changed, added or deleted), `COMMITMENT_MISMATCH` (an erasable value changed), `COMMITMENT_MISSING` (a row written without `Integrity`), `ERASURE_UNEXPLAINED` and `SCRUB_COUNT_MISMATCH` (an erasure without a matching scrub), `SEGMENT_MISSING` (a partition gone without a retire block), `RETIRED_EARLY` (with `retention`: a partition retired inside its retention), `DETACHED_PARTITION`, `PREV_MISMATCH` and `HASH_MISMATCH` (the chain itself), `TRUNCATED` and `CHAIN_MISMATCH` (against a checkpoint), `BAD_SIGNATURE`, `UNKNOWN_KEY`, `KEY_NOT_VALID` and `KEY_COMPROMISED` (with a [key history](#key-history)), `MALFORMED_BLOCK` and `XID_REWIND`.
 - **Notes** (`NoteKind`) do not fail the report: `ERASED`, `ERASED_RECEIPT_RETIRED`, `RETIRED`, `PRE_GENESIS`, `UNSEALED_TAIL`, `UNANCHORED_TAIL`, `FORKED`, `FORKED_UNSIGNED` and `ACKNOWLEDGED`. With a `verifier`, a fork block that no key it knows signed gets a `FORKED_UNSIGNED` note next to its `FORKED` one: anyone who can write the block table can add such a block, so it explains no checkpoint (see [restores and forks](#restores-and-forks)).
+
+The report also names its `head`: the last block it checked, as the unsigned statement of a checkpoint of that block. Keep the report (it is a plain dataclass) to [prepare a checkpoint](#signing-outside-the-transaction) from it later, or to catch up from it.
+
+**Catching up.** A full run reads every row, which takes minutes on a large log. `verify(since=report)` takes an earlier report without failures and reads only the rows after its head's sealed horizon, comparing them with the seal blocks after the head:
+
+```python
+KEYS = Ed25519Verifier(PUBLIC_KEYS)
+nightly = verifier.maintenance.verify(retention=RETENTION, verifier=KEYS)
+...
+report = verifier.maintenance.verify(since=nightly, verifier=KEYS)
+assert report.since == nightly.verified_to
+```
+
+Every block of the chain is still checked, and the earlier head must still be in it with its hash, or the run is `TRUNCATED` or `CHAIN_MISMATCH`. A row before the head that changed since is **not** seen, and neither are the scrub counts, which need every row: keep running full verifications on a schedule, and catch up between them. After a fork since the report, the run is a full one, and `report.since` is `None`.
 
 ### Acknowledging a known incident
 
@@ -250,6 +264,48 @@ report = verifier.maintenance.verify(
 
 `KeyVerifier` takes verifier keys of both types, so a chain whose key moved from Ed25519 to P-256, or a checkpoint cosigned by both, is checked in one `verify()`. It refuses two different keys with one key id, also across types.
 
+### Key history
+
+A retired or stolen key still verifies: whoever holds it can sign new blocks and checkpoints. Tell `verify()` when each key was valid with a `KeyHistory`, built from your own records of rotations and incidents. A position is a block `seq`:
+
+```python
+from audit_trail.integrity import KeyHistory, KeyWindow
+
+history = KeyHistory(
+    {
+        OLD.key_id: KeyWindow(valid_from=1, retired_at=5210),
+        NEW.key_id: KeyWindow(valid_from=5210, compromised_from=9012),
+    }
+)
+report = verifier.maintenance.verify(verifier=KEYS, key_history=history)
+```
+
+A block signature counts at the block's `seq`, a checkpoint signature at the `seq` the checkpoint names. A signature that verifies but falls outside its key's window is a failure: `KEY_NOT_VALID` before `valid_from`, from `retired_at` on, or for a key the history does not name, and `KEY_COMPROMISED` from `compromised_from` on. Such a signature counts as none: a fork it signed explains no checkpoint, and a checkpoint it signed anchors nothing. Signatures before `compromised_from` still count. `record_checkpoint(key_history=...)` applies the same windows before it stores a note. The `SignatureVerifier` protocol is unchanged.
+
+### Signing outside the transaction
+
+`export_checkpoint()` signs the block inside its own transaction, under the sealer's lock. That is fine for a key in memory or a KMS that answers in milliseconds, but not for a signer that waits, such as a person typing a PIN on a hardware token: every sealer waits with it. Split the export in two:
+
+```python
+from audit_trail.integrity import prepare_checkpoint, record_checkpoint
+
+with engine.connect() as conn:
+    statement = prepare_checkpoint(conn, tables, verify={"verifier": KEYS})
+# No lock and no transaction from here on; take as long as needed.
+signed = statement.signed([pin_entry_signer])
+with engine.connect() as conn:
+    record_checkpoint(conn, tables, signed, verifier=KEYS, key_history=history)
+store_off_the_box(signed.to_note())
+```
+
+- `prepare_checkpoint()` verifies (with `verify=`, the keyword arguments of `verify()`) or takes a stored report (`verified=report`), refuses with `CheckpointRefusedError` when it has failures, and returns the unsigned statement of the verified head. With a stored report it also checks that the report's head is still a block of the chain, with its hash, and prepares for that head, not a newer one: a long nightly run can be signed in the morning, or brought up to date first with `verify(since=report)`. It writes nothing, takes no lock, and leaves the connection without a transaction.
+- Sign the statement with any `Signer`, or with any C2SP note tool over `statement.text`. Blocks sealed meanwhile are not covered; the next checkpoint covers them.
+- `record_checkpoint()` checks the signatures (with the key history, if given) and that the statement is the head as the chain holds it, then appends a `checkpoint` block holding the note. The same note, byte for byte, recorded again returns the block that holds it and writes nothing, so a retry after a lost connection is safe. The same head with other signatures, such as an added cosignature, is another note. `signer=` signs that block, for a chain verified with `require_signatures`.
+
+The note in the chain lets `declare_fork()` take its head as the last good checkpoint. It is not an anchor: keep the note off the database, as with `export_checkpoint()`.
+
+Every call has an async form for an `AsyncConnection`: `aexport_checkpoint()`, `aprepare_checkpoint()`, `arecord_checkpoint()` and `adeclare_fork()`, next to `averify()`. `aexport_checkpoint()` runs its signer on the event loop, so use the two-phase calls for a signer that waits.
+
 ## Restores and forks
 
 A restore can make the database disagree with a checkpoint, or reuse transaction ids that the chain has already sealed. What happens depends on how the database came back:
@@ -262,7 +318,7 @@ A restore can make the database disagree with a checkpoint, or reuse transaction
 | point-in-time recovery, or a base backup started as a primary | reused silently | a fork; only a checkpoint shows the divergence |
 | a logical replication subscriber | its own | `seal()` skips there and `verify()` refuses: seal and verify on the publisher. To make it the primary, see [the cutover](#a-logical-replication-cutover) |
 
-`declare_fork()` starts a new incarnation of the chain. Run it after the restore and **before any writer starts**, as the sealer role, with the newest checkpoint the restored chain still has. To find it, try your stored checkpoints newest first: `declare_fork()` raises `ValueError` for one that does not match the chain and writes nothing, so the first one it accepts is the one:
+`declare_fork()` starts a new incarnation of the chain. Run it after the restore and **before any writer starts**, as the sealer role, with the newest checkpoint the restored chain still has: an exported one, or a recorded one whose `checkpoint` block the restored chain still holds. To find it, try your stored checkpoints newest first: `declare_fork()` raises `ValueError` for one that does not match the chain and writes nothing, so the first one it accepts is the one:
 
 ```python
 from audit_trail.integrity import declare_fork

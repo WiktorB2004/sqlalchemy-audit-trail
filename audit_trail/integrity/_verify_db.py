@@ -35,11 +35,13 @@ from audit_trail import _pg
 from audit_trail.integrity import _schema
 from audit_trail.integrity._block import ack_body, parse_body
 from audit_trail.integrity._checkpoint import Checkpoint
+from audit_trail.integrity._history import KeyHistory
 from audit_trail.integrity._seal import (
     block_table,
     insert_block,
     last_block,
     missing_block_table,
+    window_clause,
 )
 from audit_trail.integrity._sign import SignatureVerifier, Signer
 from audit_trail.integrity._types import Xid8, read_exactly
@@ -95,9 +97,12 @@ class VerifyOptions:
     checkpoints: tuple[Checkpoint, ...] = ()
     signatures: SignatureVerifier | None = None
     require_signatures: bool = False
+    key_history: KeyHistory | None = None
+    since: Checkpoint | None = None
+    """The head of an earlier clean report, to check only what came after."""
 
 
-def _options(
+def verify_options(
     retention: Mapping[int, timedelta | None] | None,
     transaction_retention: timedelta | None,
     system_severity: int | None,
@@ -105,11 +110,21 @@ def _options(
     checkpoints: Iterable[Checkpoint | str] = (),
     verifier: SignatureVerifier | None = None,
     require_signatures: bool = False,
+    key_history: KeyHistory | None = None,
+    since: VerificationReport | None = None,
 ) -> VerifyOptions:
+    """``verify``'s arguments, checked, as one run takes them.
+
+    Raises:
+        ValueError: As ``verify``.
+    """
     if chunk_rows < 1:
         raise ValueError("chunk_rows must be at least 1")
     if require_signatures and verifier is None:
         raise ValueError("require_signatures needs a verifier")
+    if key_history is not None and verifier is None:
+        raise ValueError("key_history needs a verifier")
+    head = None if since is None else clean_head(since, "since")
     streams = None
     if retention is not None:
         limits, _keep = _retention_limits(retention, transaction_retention)
@@ -124,7 +139,27 @@ def _options(
         checkpoints=read,
         signatures=verifier,
         require_signatures=require_signatures,
+        key_history=key_history,
+        since=head,
     )
+
+
+def clean_head(report: VerificationReport, name: str) -> Checkpoint:
+    """The head of a report without failures.
+
+    Raises:
+        ValueError: The report has failures or names no head.
+    """
+    if not isinstance(report, VerificationReport):
+        raise ValueError(f"{name} is a VerificationReport")
+    if report.failures:
+        raise ValueError(
+            f"the report given as {name} has failures; a checkpoint or a "
+            "later run builds only on a clean one"
+        )
+    if report.head is None:
+        raise ValueError(f"the report given as {name} names no head")
+    return report.head
 
 
 def verify(
@@ -138,6 +173,8 @@ def verify(
     checkpoints: Iterable[Checkpoint | str] = (),
     verifier: SignatureVerifier | None = None,
     require_signatures: bool = False,
+    key_history: KeyHistory | None = None,
+    since: VerificationReport | None = None,
 ) -> VerificationReport:
     """Check the hash chain and every row it seals; report all failures.
 
@@ -182,6 +219,21 @@ def verify(
             ``FORKED_UNSIGNED`` note.
         require_signatures: Every block and every checkpoint must be
             signed by a key ``verifier`` knows.
+        key_history: When each key was valid, by block ``seq``. Given, a
+            block signature is checked against its key's window at the
+            block's ``seq``, a checkpoint signature at the ``seq`` the
+            checkpoint names: outside it is ``KEY_NOT_VALID`` (before
+            ``valid_from``, from ``retired_at``, or a key without a window),
+            or ``KEY_COMPROMISED`` from ``compromised_from``, and the
+            signature counts as none. Needs ``verifier``.
+        since: An earlier report without failures, kept by the caller. Its
+            head must still be in the chain, with its hash, or the run is
+            ``TRUNCATED`` / ``CHAIN_MISMATCH``. While the chain is in the
+            head's incarnation, only the rows after the head's sealed
+            horizon are read and compared with the seal blocks after it;
+            every block is still checked, and the scrub counts, which need
+            every row, are left to the next full run. After a fork since,
+            the run is a full one. ``report.since`` says which it was.
 
     Returns:
         The report.
@@ -191,13 +243,14 @@ def verify(
         ValueError: The tables were built without integrity, the chain has
             no genesis block, ``chunk_rows`` is below 1, a checkpoint text
             is not a checkpoint (a ``NoteError``), ``require_signatures``
-            has no ``verifier``, or the database is a logical-replication
+            or ``key_history`` has no ``verifier``, ``since`` has failures,
+            or the database is a logical-replication
             subscriber of the block table: its rows carry the publisher's
             transaction ids, so verify on the publisher.
     """
     if not isinstance(engine, Engine):
         raise TypeError("the engine is async; use averify")
-    options = _options(
+    options = verify_options(
         retention,
         transaction_retention,
         system_severity,
@@ -205,6 +258,8 @@ def verify(
         checkpoints,
         verifier,
         require_signatures,
+        key_history,
+        since,
     )
     block = block_table(tables)
     with engine.connect() as conn:
@@ -222,6 +277,8 @@ async def averify(
     checkpoints: Iterable[Checkpoint | str] = (),
     verifier: SignatureVerifier | None = None,
     require_signatures: bool = False,
+    key_history: KeyHistory | None = None,
+    since: VerificationReport | None = None,
 ) -> VerificationReport:
     """Async ``verify``, for an ``AsyncEngine``; the same arguments.
 
@@ -236,7 +293,7 @@ async def averify(
 
     if not isinstance(engine, AsyncEngine):
         raise TypeError("the engine is sync; use verify")
-    options = _options(
+    options = verify_options(
         retention,
         transaction_retention,
         system_severity,
@@ -244,6 +301,8 @@ async def averify(
         checkpoints,
         verifier,
         require_signatures,
+        key_history,
+        since,
     )
     block = block_table(tables)
     async with engine.connect() as conn:
@@ -314,6 +373,8 @@ def _run(
         signatures=options.signatures,
         require_signatures=options.require_signatures,
         checkpoints=options.checkpoints,
+        key_history=options.key_history,
+        since=options.since,
     )
     with _pg.read_only(conn):
         horizon, xmax = (
@@ -441,11 +502,21 @@ def _rows(
     After each chunk, in the same transaction, the snapshot's ``xmax`` is
     read and given to the verifier. Read after the rows, it is at least the
     ``xmax`` of the snapshot that read them, so every real row is below it.
+    A run after an earlier report reads only the rows it needs
+    (``Verifier.rows_from``).
     """
     xid, row_id = table.c[_schema.XID], table.c.id
     last: tuple[int, int] | None = None
+    wanted: list[Any] = [xid.is_not(None)]
+    rows_from = verifier.rows_from
+    if rows_from is not None:
+        xid_from, floors = rows_from
+        wanted.append(xid >= bindparam("xid_from", xid_from, type_=Xid8()))
+        window = window_clause(table, floors, above=True)
+        if window is not None:
+            wanted.append(window)
     while True:
-        statement = select(*map(read_exactly, table.c)).where(xid.is_not(None))
+        statement = select(*map(read_exactly, table.c)).where(*wanted)
         if last is not None:
             statement = statement.where(
                 tuple_(xid, row_id)
@@ -518,7 +589,9 @@ def acknowledge(
     """
     failure = failure_kind(str(kind))
     checked = check_scope(scope)
-    options = _options(retention, transaction_retention, system_severity, chunk_rows)
+    options = verify_options(
+        retention, transaction_retention, system_severity, chunk_rows
+    )
     block = block_table(tables)
     if getattr(connection.connection.dbapi_connection, "autocommit", False):
         raise ValueError("acknowledge needs a transaction, not AUTOCOMMIT")

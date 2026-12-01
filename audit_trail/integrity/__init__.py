@@ -9,7 +9,10 @@ partition, and ``scrub``/``scrub_actor`` delete the salt of each erased part
 and stamp it with the scrub's own ``xid``. ``verify`` walks the chain,
 rebuilds every block from the rows it can still read and reports every
 break. ``export_checkpoint`` gives a signed statement of the head of the
-chain to keep where the database cannot reach it.
+chain to keep where the database cannot reach it; ``prepare_checkpoint``
+and ``record_checkpoint`` do the same in two steps, so that signing holds
+no lock or transaction. A ``KeyHistory`` says from which block on each key
+may no longer sign.
 
 This makes the log tamper-evident, not tamper-proof: a change is detected,
 not prevented, and what verification can detect depends on where the
@@ -30,13 +33,22 @@ from audit_trail.integrity._options import Integrity
 
 if TYPE_CHECKING:
     from audit_trail.integrity._anchor import (
+        CheckpointRefusedError,
         Fork,
+        RecordedCheckpoint,
         ReplicationError,
+        adeclare_fork,
+        aexport_checkpoint,
+        aprepare_checkpoint,
+        arecord_checkpoint,
         declare_fork,
         export_checkpoint,
+        prepare_checkpoint,
+        record_checkpoint,
     )
     from audit_trail.integrity._canonical import CanonicalEncodingError
     from audit_trail.integrity._checkpoint import Checkpoint
+    from audit_trail.integrity._history import KeyHistory, KeyWindow
     from audit_trail.integrity._note import NoteError
     from audit_trail.integrity._seal import (
         Genesis,
@@ -71,12 +83,16 @@ _LAZY = {
     "Anchor": "_verify",
     "CanonicalEncodingError": "_canonical",
     "Checkpoint": "_checkpoint",
+    "CheckpointRefusedError": "_anchor",
     "FailureKind": "_verify",
     "Finding": "_verify",
     "Fork": "_anchor",
     "Genesis": "_seal",
+    "KeyHistory": "_history",
+    "KeyWindow": "_history",
     "NoteError": "_note",
     "NoteKind": "_verify",
+    "RecordedCheckpoint": "_anchor",
     "ReplicationError": "_anchor",
     "SealHealth": "_seal",
     "SealRefusedError": "_seal",
@@ -87,9 +103,15 @@ _LAZY = {
     "VerificationReport": "_verify",
     "aacknowledge": "_verify_db",
     "acknowledge": "_verify_db",
+    "adeclare_fork": "_anchor",
+    "aexport_checkpoint": "_anchor",
+    "aprepare_checkpoint": "_anchor",
+    "arecord_checkpoint": "_anchor",
     "averify": "_verify_db",
     "declare_fork": "_anchor",
     "export_checkpoint": "_anchor",
+    "prepare_checkpoint": "_anchor",
+    "record_checkpoint": "_anchor",
     "verify": "_verify_db",
 }
 
@@ -113,13 +135,17 @@ __all__ = [
     "Anchor",
     "CanonicalEncodingError",
     "Checkpoint",
+    "CheckpointRefusedError",
     "FailureKind",
     "Finding",
     "Fork",
     "Genesis",
     "Integrity",
+    "KeyHistory",
+    "KeyWindow",
     "NoteError",
     "NoteKind",
+    "RecordedCheckpoint",
     "ReplicationError",
     "SealHealth",
     "SealRefusedError",
@@ -130,8 +156,14 @@ __all__ = [
     "VerificationReport",
     "aacknowledge",
     "acknowledge",
+    "adeclare_fork",
+    "aexport_checkpoint",
+    "aprepare_checkpoint",
+    "arecord_checkpoint",
     "averify",
     "declare_fork",
     "export_checkpoint",
+    "prepare_checkpoint",
+    "record_checkpoint",
     "verify",
 ]

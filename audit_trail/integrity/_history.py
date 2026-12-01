@@ -1,0 +1,132 @@
+"""Key history: when each signing key was valid, by position in the chain.
+
+A key that was rotated out, or found to be compromised, still verifies
+cryptographically: whoever holds it can sign anything. The history says
+from which block on its signatures stop counting. The host builds it from
+its own records and passes it to ``verify(key_history=...)`` and
+``record_checkpoint``; nothing here reads the database.
+
+A position is a block ``seq``: a block's own for a block signature, the
+``seq`` a checkpoint names for a checkpoint signature.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+
+from audit_trail.integrity._codec import is_int
+
+
+class KeyProblem(StrEnum):
+    """Why a signature falls outside its key's window."""
+
+    NOT_VALID = "NOT_VALID"
+    COMPROMISED = "COMPROMISED"
+
+
+@dataclass(frozen=True)
+class KeyWindow:
+    """The blocks one key may sign.
+
+    Attributes:
+        valid_from: The first ``seq`` the key may sign.
+        retired_at: The first ``seq`` it may no longer sign, after a planned
+            rotation; ``None`` while it is in use.
+        compromised_from: The first ``seq`` from which its signatures are not
+            trusted, because someone else may hold it; ``None`` when it is
+            not known to be compromised. Signatures below it still count.
+
+    Raises:
+        ValueError: A position is not an integer of at least 1, or
+            ``retired_at`` is below ``valid_from``.
+    """
+
+    valid_from: int = 1
+    retired_at: int | None = None
+    compromised_from: int | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("valid_from", "retired_at", "compromised_from"):
+            value = getattr(self, name)
+            if value is None and name != "valid_from":
+                continue
+            if not is_int(value) or value < 1:
+                raise ValueError(f"{name} is a block seq of at least 1")
+        if self.retired_at is not None and self.retired_at < self.valid_from:
+            raise ValueError("retired_at is below valid_from")
+
+    def problem(self, position: int) -> KeyProblem | None:
+        """Why a signature at ``position`` does not count; ``None`` if it does."""
+        if self.compromised_from is not None and position >= self.compromised_from:
+            return KeyProblem.COMPROMISED
+        if position < self.valid_from or (
+            self.retired_at is not None and position >= self.retired_at
+        ):
+            return KeyProblem.NOT_VALID
+        return None
+
+
+class KeyHistory:
+    """The window of every signing key, by ``key_id``.
+
+    A signature by a key the history does not name does not count either:
+    give every key the verifier knows a window.
+
+    Args:
+        windows: ``key_id`` (``name+hash``, as ``Signer.key_id`` gives it)
+            to its window.
+
+    Raises:
+        ValueError: A key id is empty or a window is not a ``KeyWindow``.
+    """
+
+    def __init__(self, windows: Mapping[str, KeyWindow]) -> None:
+        checked: dict[str, KeyWindow] = {}
+        for key_id, window in windows.items():
+            if not isinstance(key_id, str) or not key_id:
+                raise ValueError("a key id is non-empty text")
+            if not isinstance(window, KeyWindow):
+                raise ValueError(f"the window of {key_id} is not a KeyWindow")
+            checked[key_id] = window
+        self._windows = checked
+
+    @property
+    def windows(self) -> dict[str, KeyWindow]:
+        """The windows, by ``key_id``; a copy."""
+        return dict(self._windows)
+
+    def problem(self, key_id: str, position: int) -> KeyProblem | None:
+        """Why ``key_id``'s signature at ``position`` does not count, if so."""
+        window = self._windows.get(key_id)
+        if window is None:
+            return KeyProblem.NOT_VALID
+        return window.problem(position)
+
+    def describe(self, key_id: str, position: int) -> str | None:
+        """A sentence for a signature that does not count; ``None`` if it does."""
+        window = self._windows.get(key_id)
+        if window is None:
+            return f"the key history has no window for {key_id}"
+        problem = window.problem(position)
+        if problem is KeyProblem.COMPROMISED:
+            return (
+                f"{key_id} is compromised from block {window.compromised_from}; "
+                f"this signature is at {position}"
+            )
+        if problem is KeyProblem.NOT_VALID:
+            end = "" if window.retired_at is None else f" to {window.retired_at}"
+            return (
+                f"{key_id} may sign from block {window.valid_from}{end}; this "
+                f"signature is at {position}"
+            )
+        return None
+
+    def __repr__(self) -> str:
+        return f"KeyHistory({self._windows!r})"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, KeyHistory) and self._windows == other._windows
+
+    __hash__ = None  # type: ignore[assignment]

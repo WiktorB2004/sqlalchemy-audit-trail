@@ -353,26 +353,33 @@ def horizon_of(body: Mapping[str, Any]) -> int:
     return int(body["xid_to"])
 
 
-def checkpoint_body(chain: str, seq: int, xid_to: int) -> bytes:
+def checkpoint_body(
+    chain: str, seq: int, xid_to: int, note: str | None = None
+) -> bytes:
     """Body of a checkpoint block, which records that a checkpoint was taken.
 
-    The exported checkpoint names this block: its ``seq`` and ``block_hash``.
+    An exported checkpoint names this block: its ``seq`` and
+    ``block_hash``. A recorded one (``record_checkpoint``) names an earlier
+    block, and this block holds its signed note.
 
     Args:
         chain: The chain id.
         seq: The block's number.
         xid_to: The ``xid`` the current incarnation was sealed up to
             (exclusive) when the checkpoint was taken.
+        note: The signed note of a recorded checkpoint; ``None`` for an
+            exported one, whose body has no ``note`` field.
     """
-    return _body(
-        {
-            "v": FORMAT_VERSION,
-            "kind": "checkpoint",
-            "chain": chain,
-            "seq": seq,
-            "xid_to": xid_to,
-        }
-    )
+    fields: dict[str, Any] = {
+        "v": FORMAT_VERSION,
+        "kind": "checkpoint",
+        "chain": chain,
+        "seq": seq,
+        "xid_to": xid_to,
+    }
+    if note is not None:
+        fields["note"] = note
+    return _body(fields)
 
 
 def ack_body(
