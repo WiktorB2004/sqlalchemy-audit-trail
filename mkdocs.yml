@@ -49,6 +49,8 @@ nav:
       - Testing your application: guides/testing.md
       - Database roles and permissions: guides/permissions.md
       - Operations: guides/operations.md
+  - Specifications:
+      - Canonical encoding and hashes: spec/canonical.md
   - Limitations: limitations.md
   - Migrating from sqlalchemy-continuum: migrating-from-continuum.md
   - API:

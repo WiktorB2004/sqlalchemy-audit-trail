@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Docs: a normative specification of the canonical JSON encoding, commitments, leaf hashes, segment roots and block hashes (`docs/spec/canonical.md`), with JSON test vectors under `docs/spec/vectors/`, so a verifier can be written in another language. The format is unchanged
+
 ## 0.4.0 - 2026-11-29
 
 ### Changed
