@@ -53,7 +53,7 @@ Run it at least daily, with `months_ahead=3` (the default). A missed run is harm
 
 Run it daily or weekly. Partitions are monthly, so a partition is dropped once its whole month is older than the retention. Schedule it outside peak hours: each detach waits for transactions that are using the audit tables, and a long-running transaction makes the call stop with `PartitionLockTimeoutError` after `lock_timeout` (5 seconds by default). That is expected; what was dropped stays dropped, and the next run continues. `ensure_partitions` and `drop_expired` take the same advisory lock, so they never run at the same time.
 
-Every severity you use should have a key in the retention mapping, with `None` for "keep forever"; one that is missing is kept, with a warning in the log.
+Every severity you use should have a key in the retention mapping, with `None` for "keep forever"; one that is missing is kept, with a warning in the log. A severity that must never be dropped gets `KEEP` instead (see [severities that are never dropped](partitions.md#severities-that-are-never-dropped)).
 
 ### Connection poolers
 

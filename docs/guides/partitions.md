@@ -76,10 +76,38 @@ dropped = maintenance.maintenance.drop_expired(
 `drop_expired(retention, *, transaction_retention=None, lock_timeout="5s")` detaches and drops every monthly partition whose upper bound is older than `now - retention` for its severity, and returns the names of the partitions dropped.
 
 - `None` keeps a severity forever. A severity missing from the mapping is also kept, with a warning, so an empty mapping drops no activity partition.
+- `KEEP` keeps a severity forever too, as a guard: see [severities that are never dropped](#severities-that-are-never-dropped).
 - `transaction_retention` applies to `audit_transaction`. It is capped at the shortest finite severity retention, with a warning if it is longer, and `None` means that shortest retention. So a request whose entries were all short-lived does not leave its IP address and user agent behind on the transaction row. Entries of longer-kept severities keep their context in `data["context"]`, and listings rebuild the group header from it.
 - Partitions are detached one at a time with `DETACH PARTITION ... CONCURRENTLY`, which does not block audit inserts, then dropped. The call switches its connection to `AUTOCOMMIT`, as `CONCURRENTLY` requires.
 - Waiting for transactions that have used the audit tables counts against `lock_timeout`, so a long-running transaction makes the call fail with `PartitionLockTimeoutError`. Partitions dropped before that stay dropped; a detach left pending is finished by the next call.
 - It needs a direct connection or a session-mode pool, not a pooler in transaction or statement mode (see [operations](operations.md#connection-poolers)).
+
+### Severities that are never dropped
+
+`None` says "keep this severity for now"; a later change to the mapping can give it a retention and drop it. For a severity that must never be dropped, such as one kept as evidence, use `KEEP`:
+
+```python
+from collections import ChainMap
+from datetime import timedelta
+
+from audit_trail.maintenance import KEEP
+
+POLICY = {Level.HIGH: KEEP}
+
+dropped = maintenance.maintenance.drop_expired(
+    ChainMap(
+        {Level.LOW: timedelta(days=90), Level.MEDIUM: timedelta(days=365)},
+        POLICY,
+    ),
+)
+```
+
+- `drop_expired()` never drops a partition of a `KEEP` severity. A severity partition holding several values is kept whole when one of them is `KEEP`.
+- A `KEEP` severity that also gets a finite retention is refused: `drop_expired()` raises `ValueError` naming the severity, before it drops anything or, with integrity, writes any block. Every layer of a `collections.ChainMap` is read, so a map of overrides layered on a policy map cannot give a `KEEP` severity a retention, in whichever order the layers come. `None` next to `KEEP` is fine.
+- `KEEP` guards one call. A mapping built without the `KEEP` key, rather than layered on the map that holds it, is not checked against it: keep the `KEEP` keys in one place that every retention job uses.
+- `KEEP` is a `timedelta` (the longest one, recognised by its type), so a mapping annotated `dict[Level, timedelta | None]` takes it as it is. `timedelta.max` itself is an ordinary finite retention.
+- `transaction_retention` cannot be `KEEP`. Transaction partitions are shared by every severity, so they still expire with `transaction_retention` (capped at the shortest finite retention). The entries of a `KEEP` severity outlive their transaction row, and keep its context in `data["context"]`; listings rebuild the group header from it.
+- With integrity on, each dropped transaction partition gets a `retire` block, so `verify()` explains the transaction stream that is gone, while the `KEEP` partitions stay in the chain and are verified on every run. Pass the same mapping to `verify(retention=...)`: a `KEEP` stream counts as kept forever, so a retire block for it is `RETIRED_EARLY`.
 
 ## Health
 

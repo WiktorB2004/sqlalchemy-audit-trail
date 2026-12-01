@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import ChainMap
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -24,6 +25,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from audit_trail.maintenance import (
+    KEEP,
     PartitionLockTimeoutError,
     PartitionManager,
     drop_expired,
@@ -326,6 +328,91 @@ def test_multi_value_severity_partition_keeps_longest_retention(
     # NOW - 60 days is 2026-07-12: only June has ended before it.
     assert f"{schema}.low_p2026_06" in dropped
     assert f"{schema}.low_p2026_07" not in dropped
+    assert warnings(caplog) == []
+
+
+def test_keep_severity_survives_the_minimum_retention(
+    engine: Engine, tables: AuditTables, schema: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with engine.begin() as conn:
+        add_rows(conn, tables, datetime(2026, 6, 15, tzinfo=UTC))
+    retention = {Sev.INFO: timedelta(0), Sev.NOTICE: timedelta(0), Sev.CRITICAL: KEEP}
+
+    dropped = drop(engine, tables, retention, transaction_retention=timedelta(0))
+
+    # Every month that ended before NOW goes, except CRITICAL's.
+    assert dropped == [
+        f"{schema}.audit_transaction_p2026_{m:02d}" for m in (6, 7, 8)
+    ] + [
+        f"{schema}.audit_activity_{sev}_p2026_{m:02d}"
+        for sev in (10, 20)
+        for m in (6, 7, 8)
+    ]
+    assert all_months("audit_activity_40") <= months(engine, schema)
+    with engine.connect() as conn:
+        rows = conn.execute(select(tables.activity.c.severity)).all()
+    # The transaction row is gone with its shared partition; the entry stays.
+    assert [row.severity for row in rows] == [Sev.CRITICAL]
+    assert warnings(caplog) == []
+
+
+def test_none_and_keep_keep_the_same_partitions(
+    engine: Engine, tables: AuditTables, schema: str
+) -> None:
+    with_none = {Sev.INFO: 30 * DAY, Sev.NOTICE: None, Sev.CRITICAL: None}
+    with_keep = {Sev.INFO: 30 * DAY, Sev.NOTICE: KEEP, Sev.CRITICAL: KEEP}
+
+    assert drop(engine, tables, with_keep) == [
+        f"{schema}.audit_transaction_p2026_06",
+        f"{schema}.audit_transaction_p2026_07",
+        f"{schema}.audit_activity_10_p2026_06",
+        f"{schema}.audit_activity_10_p2026_07",
+    ]
+    assert drop(engine, tables, with_none) == []
+
+
+def test_keep_with_a_finite_retention_elsewhere_drops_nothing(
+    engine: Engine, tables: AuditTables, schema: str
+) -> None:
+    before = months(engine, schema)
+    policy: dict[Sev, timedelta | None] = {Sev.CRITICAL: KEEP}
+    overrides: dict[Sev, timedelta | None] = {
+        Sev.INFO: timedelta(0),
+        Sev.NOTICE: None,
+        Sev.CRITICAL: DAY,
+    }
+
+    with pytest.raises(ValueError, match="severity 40 is KEEP"):
+        drop(engine, tables, ChainMap(overrides, policy))
+    with pytest.raises(ValueError, match="severity 40 is KEEP"):
+        PartitionManager(engine, tables, Sev).drop_expired(ChainMap(overrides, policy))
+
+    assert months(engine, schema) == before
+
+
+def test_keep_keeps_a_partition_shared_with_a_finite_severity(
+    engine: Engine, schema: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    tables = build_tables(schema=schema)
+    activity = qualified_name(schema, "audit_activity")
+    with engine.begin() as conn:
+        create_audit_tables(conn, tables, [])
+        conn.exec_driver_sql(
+            f"CREATE TABLE {schema}.low PARTITION OF {activity} "
+            "FOR VALUES IN (10, 20) PARTITION BY RANGE (created_at)"
+        )
+        ensure_partitions(
+            conn,
+            tables,
+            [10, 20],
+            months_ahead=3,
+            now=datetime(2026, 6, 5, tzinfo=UTC),
+        )
+
+    dropped = drop(engine, tables, {10: timedelta(0), 20: KEEP})
+
+    assert not [name for name in dropped if ".low_" in name]
+    assert f"{schema}.audit_transaction_p2026_06" in dropped
     assert warnings(caplog) == []
 
 
