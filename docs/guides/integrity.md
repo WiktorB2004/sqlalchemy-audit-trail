@@ -434,7 +434,7 @@ A restore can make the database disagree with a checkpoint, or reuse transaction
 |---|---|---|
 | `pg_upgrade` to a new major version | kept | nothing |
 | a physical standby promoted | kept | nothing; with `require_replicated`, no checkpoint names a lost block |
-| `pg_dump` / `pg_restore` into a new cluster | rewound: the sealer refuses with `XID_REWIND` | a fork, below, before any writer starts |
+| `pg_dump` / `pg_restore` into a new cluster | rewound: the sealer refuses with `XID_REWIND` (the horizon is below the sealed one, or restored rows carry ids no transaction has had yet) | a fork, below, before any writer starts |
 | point-in-time recovery, or a base backup started as a primary | reused silently | a fork; only a checkpoint shows the divergence |
 | a logical replication subscriber | its own | `seal()` skips there and `verify()` refuses: seal and verify on the publisher. To make it the primary, see [the cutover](#a-logical-replication-cutover) |
 
@@ -454,6 +454,8 @@ with sealer_engine.connect() as conn:
 ```
 
 It first seals what the old incarnation left unsealed, then appends a `fork` block. `verify()` reports it as a `FORKED` note.
+
+Restoring the same backup twice, into two databases or twice into one, gives two sibling branches with the same incarnation number: a checkpoint taken on one branch does not verify on the other.
 
 Nothing refuses to go on sealing into a block table that a point-in-time recovery or `pg_resetwal` brought back: the transaction ids still move forward, so the sealer cannot tell. Only a checkpoint stored before the restore shows the divergence, so declare the fork yourself after every such restore.
 
@@ -478,9 +480,9 @@ fi
 
 Only ever raise the epoch: a lower one would rewind the ids again. `pg_resetwal` refuses a server that was not shut down cleanly; do not force it with `-f`. Start the server and declare the fork. `pg_resetwal` discards the write-ahead log, so rebuild the replicas afterwards, and read [its documentation](https://www.postgresql.org/docs/current/app-pgresetwal.html) first.
 
-**`pg_dump` / `pg_restore` on a managed service**, where `pg_resetwal` is not available: `declare_fork()` sees the rewound ids and records an **id window**, the highest `id` of each stream at the fork. From then on the old blocks hold the rows at or below it and the new incarnation the rows above it. This needs the identity sequences restored with the data (a full `pg_restore`, or a data-only restore that keeps the `SEQUENCE SET` entries): `declare_fork()` refuses when a sequence is behind the window, and every later seal refuses with `ID_FLOOR_VIOLATION` if new rows get ids at or below it (`ALTER ... RESTART`, for example): when a table's identity sequence is below the window, and, while the sequence is still within the fork's row count of the window, when a stream has more rows at or below the window than the fork counted. The second check weakens as retention drops those rows (see [Limitations](../limitations.md#tamper-evidence)). `id_window=` forces the choice either way.
+**`pg_dump` / `pg_restore` on a managed service**, where `pg_resetwal` is not available: `declare_fork()` sees the rewound ids and records an **id window**. The ids count as rewound when the horizon is below the sealed horizon, and also when it is above it but a restored row, one not yet sealed when the backup was taken, has an `xid` at or above it: a fork without a window would leave that row unsealed while new transactions reuse its id. The window is the highest `id` of each stream at the fork. From then on the old blocks hold the rows at or below it and the new incarnation the rows above it. This needs the identity sequences restored with the data (a full `pg_restore`, or a data-only restore that keeps the `SEQUENCE SET` entries): `declare_fork()` refuses when a sequence is behind the window, and every later seal refuses with `ID_FLOOR_VIOLATION` if new rows get ids at or below it (`ALTER ... RESTART`, for example): when a table's identity sequence is below the window, and, while the sequence is still within the fork's row count of the window, when a stream has more rows at or below the window than the fork counted. The second check weakens as retention drops those rows (see [Limitations](../limitations.md#tamper-evidence)). `id_window=` forces the choice either way.
 
-Restore the audit tables and the block table owned by `audit_maintenance`, as they were: `ensure_partitions()` and `drop_expired()` need the owner. Run `pg_restore` as that role, or, after `pg_restore --no-owner` as another role, `REASSIGN OWNED BY <restoring role> TO audit_maintenance`. `ALTER DEFAULT PRIVILEGES FOR ROLE audit_maintenance` in `examples/roles.sql` then needs a role that is a member of `audit_maintenance`. Whether you may grant `pg_monitor` depends on the provider: some let only their own admin role grant it (on PostgreSQL 18, a `CREATEROLE` role that is not a superuser could not).
+Restore the audit tables and the block table owned by `audit_maintenance`, as they were: `ensure_partitions()` and `drop_expired()` need the owner. Run `pg_restore` as that role, or, after `pg_restore --no-owner` as another role, `REASSIGN OWNED BY <restoring role> TO audit_maintenance`. On PostgreSQL 16 and later, a `CREATEROLE` role that is not a superuser needs `GRANT audit_maintenance TO <restoring role> WITH SET TRUE` first. `REASSIGN OWNED` moves **everything** the restoring role owns: every object in the current database, and every database it owns, this one included. Restore as a dedicated role that owns nothing else, or the application's tables, and the database, end up owned by `audit_maintenance`. `ALTER DEFAULT PRIVILEGES FOR ROLE audit_maintenance` in `examples/roles.sql` then needs a role that is a member of `audit_maintenance`. Whether you may grant `pg_monitor` depends on the provider: some let only their own admin role grant it (on PostgreSQL 18, a `CREATEROLE` role that is not a superuser could not).
 
 **`pg_upgrade` to PostgreSQL 18**: `initdb` of 18 turns data checksums on by default, and `pg_upgrade` needs both clusters to match. For an old cluster without checksums, create the new one with `initdb --no-data-checksums`, or enable them on the old one first with `pg_checksums --enable`. The transaction ids are kept, so the chain needs nothing.
 
@@ -512,8 +514,12 @@ with maintenance_engine.connect() as conn:
     result = reapply_erasures(
         conn, tables, journal_text, checkpoint=checkpoint_note, verifier=KEYS
     )
-for row in result.outside:
-    logging.warning("not re-applied: %s %s", row.table, row.id)
+if result.outside or result.mismatched:
+    # These rows still hold the erased values. Keep the database closed
+    # until they are dealt with (see below).
+    for row in (*result.outside, *result.mismatched):
+        logging.error("erased data is back: %s %s", row.table, row.id)
+    raise SystemExit(1)
 ```
 
 It trusts the journal only through the checkpoint, and refuses with `JournalRefusedError`, changing nothing, unless:
@@ -524,9 +530,13 @@ It trusts the journal only through the checkpoint, and refuses with `JournalRefu
 
 Only rows sealed in a block at or before `shared_to`, whose sealed fields still give the hash the journal holds, are erased again. The rest are left alone and listed: `outside` (not sealed when the journal was built, or sealed after `shared_to`: nothing in the chain proves the row is the one that was erased), `missing` (gone, such as a dropped partition) and `mismatched` (changed since; `verify()` reports it). Seal before you take a backup, so that the rows it holds are sealed.
 
+**Rows left alone still hold the erased data.** The values and salts the restore brought back stay readable, through the query API too, until something erases them again. By default every row that was not sealed when the backup was taken is in `outside`. A point-in-time recovery always has such a tail, the rows written after the last seal before the restore point, and so does a `pg_dump` taken while writers run. Review those rows, then run `reapply_erasures()` again with `include_unproven=True` (below), or replay the original `scrub()` and `scrub_actor()` calls. Logging them is not enough.
+
+**Rows without commitments are not in the journal.** A scrub stamps only rows that carry commitments, and the journal lists a scrub by the rows it stamped, so the erasure of a row written before integrity was turned on (an install upgraded from 0.4) or by a writer without `Integrity()` is not journaled at all: a scrub that erased only such rows is left out, and one that erased both lists only the others. A restore brings these values back silently: `reapply_erasures()` neither erases nor lists them, and `verify()` sees nothing to compare. Keep your own log of every scrub call, with the object (`object_type`, `object_id`) or the actor and the reason, and replay the calls after a restore.
+
 `include_unproven=True` erases the `outside` rows too, after checking each one as far as the journal allows: the row is still there with the journal's table, `id` and `xid`; its sealed fields, `seal_commitments` among them, still give the journal's leaf hash; and every part the journal names still holds the value its commitment was made to, with its salt (or is erased and stamped already). The journal holds no value, so that is all it can check: the row matches what the scrub erased, but no block attests that it was in the chain the checkpoint was taken of. A row that fails a check is listed in `mismatched` and left alone. The rows erased this way are listed in `unproven`, and their `audit.scrubbed` entries carry `"unproven": true` in `reapplies`.
 
-The rows are erased as the original scrubs erased them, with their salts deleted and their parts stamped, in one transaction, and recorded by `audit.scrubbed` entries with the reason `audit.restore_reapply`, the severity of the original entry, and `reapplies`, the original scrub's transaction id and reasons. Parts already stamped are left alone, so a second run changes nothing (`already_erased` counts them). `verify()` then accounts for the new entries like any scrub. Its role needs what a scrub needs. `aerasure_journal()` and `areapply_erasures()` are the async forms.
+The rows are erased as the original scrubs erased them, with their salts deleted and their parts stamped, in one transaction, and recorded by `audit.scrubbed` entries with the reason `audit.restore_reapply`, the severity of the original entry, and `reapplies`, the original scrub's transaction id and reasons. A journal taken later lists the original reasons for these entries, so they carry through a second restore. Parts already stamped are left alone, so a second run changes nothing (`already_erased` counts them). `verify()` then accounts for the new entries like any scrub. Its role needs what a scrub needs, and `SELECT` on the block table (see [roles](permissions.md#with-integrity)). `aerasure_journal()` and `areapply_erasures()` are the async forms.
 
 ### A logical replication cutover
 

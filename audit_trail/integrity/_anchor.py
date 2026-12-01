@@ -73,6 +73,7 @@ from audit_trail.integrity._seal import (
     SealRefusedError,
     block_table,
     current_window,
+    future_xid,
     insert_block,
     last_block,
     leaf_rows,
@@ -894,7 +895,11 @@ def declare_fork(
             is signed by a key it knows.
         id_window: Record an id window. ``None`` decides by the horizon: an
             id window when transaction ids were rewound (``pg_restore`` into
-            a new cluster), none otherwise (PITR, ``pg_resetwal``).
+            a new cluster), none otherwise (PITR, ``pg_resetwal``). The ids
+            were rewound when the horizon is below the sealed horizon, or
+            when a row of the current incarnation has an ``xid`` that no
+            transaction has had yet (one restored unsealed, from above the
+            new cluster's ids).
 
     Returns:
         What was written.
@@ -925,14 +930,22 @@ def declare_fork(
         chain, sealed_to = head
         _check_checkpoint(connection, block, chain, checkpoint)
         window = current_window(connection, block)
-        rewound = horizon < sealed_to
+        # Rewound when the horizon is below the sealed one, and also when it
+        # is above it but below the xid of a row restored unsealed: a closing
+        # seal up to the horizon would leave that row out, and new
+        # transactions would reuse its id.
+        ahead = future_xid(connection, tables, window_clauses(tables, window.id_floor))
+        rewound = horizon < sealed_to or ahead is not None
         with_window = rewound if id_window is None else id_window
         if rewound and not with_window:
+            if ahead is None:
+                found = f"the horizon {horizon} is below the sealed horizon {sealed_to}"
+            else:
+                found = f"a row has the xid {ahead}, above the horizon {horizon}"
             raise SealRefusedError(
                 "XID_REWIND",
-                f"the horizon {horizon} is below the sealed horizon {sealed_to}: "
-                "a fork without an id window needs transaction ids above every "
-                "stored one (pg_resetwal --epoch)",
+                f"{found}: a fork without an id window needs transaction ids "
+                "above every stored one (pg_resetwal --epoch)",
             )
         floors = counts = None
         if with_window:

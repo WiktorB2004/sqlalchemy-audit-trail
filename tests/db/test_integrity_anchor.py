@@ -610,3 +610,51 @@ def test_a_fork_is_refused_while_a_sequence_is_behind(env: Env) -> None:
         declare_fork(conn, env.trail.tables, good, reason="x", id_window=True)
     assert info.value.reason == "ID_FLOOR_VIOLATION"
     assert len(blocks(env)) == before
+
+
+def burn_xids(env: Env, count: int) -> None:
+    for _ in range(count):
+        execute(env, "SELECT pg_current_xact_id()")
+
+
+def test_a_rewind_to_above_the_sealed_horizon_gets_an_id_window(env: Env) -> None:
+    # pg_restore into a cluster whose ids are only a little lower: its
+    # horizon is above the sealed one, but the rows still unsealed at the
+    # backup carry xids above it.
+    good = checkpoint(env)
+    write(env, 2)
+    assert run(env).failures == []
+    sealed_to, gap = Checkpoint.from_note(good).xid_to, 300
+    for which in ("transaction", "activity"):
+        execute(
+            env,
+            f"UPDATE {qualified(env, which)} "
+            f"SET xid = (xid::text::numeric + {gap})::text::xid8 "
+            f"WHERE xid >= '{sealed_to}'::xid8",
+        )
+    assert failed(run(env)) == {FailureKind.XID_REWIND}
+    before = len(blocks(env))
+    with pytest.raises(SealRefusedError) as info:
+        env.trail.maintenance.seal(signer=OLD)
+    assert info.value.reason == "XID_REWIND"
+    with env.engine.connect() as conn, pytest.raises(SealRefusedError) as info:
+        declare_fork(conn, env.trail.tables, good, reason="x", id_window=False)
+    assert info.value.reason == "XID_REWIND"
+    assert len(blocks(env)) == before
+
+    with env.engine.connect() as conn:
+        fork = declare_fork(conn, env.trail.tables, good, reason="restore", signer=OLD)
+    assert fork.id_floor is not None
+    assert fork.closing_seq == fork.seq - 1
+    closing = parse_body(bytes(blocks(env)[fork.closing_seq - 1].body))
+    assert closing["xid_to"] > fork.xid_at_fork
+    assert run(env, verifier=BOTH).failures == []
+    # New transactions reuse the restored rows' xids, then pass them.
+    write(env, 1)
+    seal(env, OLD)
+    burn_xids(env, gap)
+    write(env, 1)
+    seal(env, OLD)
+    report = run(env, verifier=BOTH, require_signatures=True)
+    assert report.failures == []
+    assert noted(report) == {NoteKind.FORKED}

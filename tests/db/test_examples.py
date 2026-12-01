@@ -34,7 +34,9 @@ from audit_trail.integrity import (
     ReplicationError,
     Status,
     declare_fork,
+    erasure_journal,
     export_checkpoint,
+    reapply_erasures,
 )
 from audit_trail.integrity.ed25519 import Ed25519Signer, Ed25519Verifier
 from audit_trail.maintenance import ensure_partitions
@@ -621,6 +623,23 @@ def test_roles_sql_with_integrity_grants_what_each_role_needs(
     )
     with pytest.raises(ProgrammingError, match=DENIED):
         scrubber.maintenance.ensure_partitions(months_ahead=6)
+    # It may re-apply the journal after a restore: that reads the chain.
+    assert sealer.maintenance.seal(signer=SIGNER).blocks == 1
+    with sealer_engine.connect() as conn:
+        journal = erasure_journal(conn, sealer.tables)
+        journaled = export_checkpoint(
+            conn, sealer.tables, signer=SIGNER, journal=journal
+        )
+    with scrubber_engine.connect() as conn:
+        reapplied = reapply_erasures(
+            conn,
+            scrubber.tables,
+            journal,
+            checkpoint=journaled,
+            verifier=Ed25519Verifier([SIGNER.vkey]),
+        )
+    assert (reapplied.activity_rows, reapplied.transaction_rows) == (0, 0)
+    assert reapplied.already_erased > 0
 
     # A writer still without Integrity: its rows lack commitments, and the
     # maintenance role waives them with an ack block.

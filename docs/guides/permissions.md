@@ -55,7 +55,7 @@ The application loses its table-wide `INSERT`: it may insert every column except
 --8<-- "examples/roles.sql:integrity"
 ```
 
-The scrub-only role gets the same `INSERT` columns, and `UPDATE` of the two columns a scrub changes besides the erased ones:
+The scrub-only role gets the same `INSERT` columns, `UPDATE` of the two columns a scrub changes besides the erased ones, and `SELECT` on the block table, which `reapply_erasures()` reads to check the erasure journal against the chain after a restore:
 
 ```sql
 --8<-- "examples/roles.sql:integrity-scrubber"
@@ -76,7 +76,7 @@ The verifier only reads. `verify()` reads each partition by name, and PostgreSQL
 | Role | May | May not |
 |---|---|---|
 | `app_user` | insert entries (no `id`, no `xid`), read them, `health()` | update or delete entries, write blocks, seal, scrub |
-| `audit_scrubber` | `scrub()`, `scrub_actor()` | update `verb`, `xid`, `seal_commitments`, `actor_id` or any other column it does not erase; delete; write blocks |
+| `audit_scrubber` | `scrub()`, `scrub_actor()`, `reapply_erasures()` | update `verb`, `xid`, `seal_commitments`, `actor_id` or any other column it does not erase; delete; write blocks |
 | `audit_sealer` | `seal()`, `health()`, `export_checkpoint()`, `declare_fork()` | update or delete blocks or entries, insert entries |
 | `audit_verifier` | `verify()`, `health()` | write anything |
 | `audit_maintenance` | as before, plus `write_genesis()`, retire blocks in `drop_expired()`, `acknowledge()` | (owner of the tables) |

@@ -81,10 +81,12 @@ class SealRefusedError(Exception):
     """The sealer refused to seal, and changed nothing.
 
     Attributes:
-        reason: ``XID_REWIND``: the horizon is below the last sealed one, so
-            the database was restored from a dump or is a logical replica,
-            and its transaction ids repeat sealed ranges. ``NO_GENESIS``: the
-            chain has not been started with ``write_genesis``.
+        reason: ``XID_REWIND``: the horizon is below the last sealed one,
+            or a row of the current incarnation has an ``xid`` that no
+            transaction has had yet, so the database was restored from a
+            dump or is a logical replica, and its transaction ids repeat
+            stored ones. ``NO_GENESIS``: the chain has not been started with
+            ``write_genesis``.
             ``ID_FLOOR_VIOLATION``: after a fork with an id window, an
             identity sequence is behind the floor, or a stream has more rows
             at or below the floor than the fork counted: new rows got ids of
@@ -367,6 +369,15 @@ def _seal(
         window = current_window(connection, block)
         check_floor(connection, tables, window)
         windows = window_clauses(tables, window.id_floor)
+        ahead = future_xid(connection, tables, windows)
+        if ahead is not None:
+            raise SealRefusedError(
+                "XID_REWIND",
+                f"a row has the xid {ahead}, which no transaction has had yet: "
+                "transaction ids were rewound (a pg_dump restore or a logical "
+                "replica), so new rows would repeat stored ids. Never seal on a "
+                "logical replica; after a restore, declare a fork",
+            )
         if up_to is not None:
             horizon = max(min(horizon, up_to), xid_from)
         xid_to, capped = _cut(connection, tables, xid_from, horizon, max_rows, windows)
@@ -615,6 +626,35 @@ def window_clauses(
         ]
         found[table.name] = conditions
     return found
+
+
+def future_xid(
+    connection: Connection,
+    tables: AuditTables,
+    windows: Mapping[str, list[ColumnElement[bool]]],
+) -> int | None:
+    """The highest row ``xid`` in the windows that no transaction has had yet.
+
+    That is, at or above the ``xmax`` of the statement's snapshot: every
+    transaction that committed a visible row had a lower id, so such a row
+    came from another cluster (a restore whose ids start lower, or a logical
+    replica). ``None`` when there is none. One ordered ``LIMIT 1`` on the
+    ``(xid, id)`` index of each table.
+    """
+    xmax: ColumnElement[Any] = literal_column("pg_snapshot_xmax(pg_current_snapshot())")
+    found: list[int] = []
+    for table in (tables.transaction, tables.activity):
+        xid = table.c[_schema.XID]
+        # Aliased: ORDER BY on the bare output name would sort the text.
+        value: Any = connection.execute(
+            select(xid.label("ahead"))
+            .where(xid >= xmax, *windows[table.name])
+            .order_by(xid.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if value is not None:
+            found.append(int(value))
+    return max(found, default=None)
 
 
 def check_floor(connection: Connection, tables: AuditTables, window: Window) -> None:
