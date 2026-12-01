@@ -1,5 +1,8 @@
 """Small bundles built without a database, with the exporter's own encoders.
 
+The vector bundles of the spec (``bundle_vectors``) are built with these
+helpers too, with fixed salts and another chain id.
+
 A chain of a genesis block and seal blocks over a few transaction and
 activity rows, as ``export_bundle`` would write it. Tests change the entries
 before packing (a consistent forgery, the manifest rebuilt over it) or the
@@ -106,33 +109,18 @@ class Chain:
 
     blocks: list[StoredBlock] = field(default_factory=list)
     rows: list[dict[str, Any]] = field(default_factory=list)
+    chain: str = CHAIN
 
     @property
     def head(self) -> StoredBlock:
         return self.blocks[-1]
 
+    def block(self, seq: int) -> StoredBlock:
+        return self.blocks[seq - 1]
+
     def append(self, kind: str, body: bytes, signer: Signer | None = None) -> None:
         prev = self.blocks[-1].block_hash if self.blocks else bytes(32)
-        digest = block_hash(prev, body)
-        signature = key_id = alg = None
-        if signer is not None:
-            from audit_trail.integrity._sign import sign_block
-
-            signature, key_id, alg = sign_block(signer, digest)
-        seq = len(self.blocks) + 1
-        self.blocks.append(
-            StoredBlock(
-                seq,
-                kind,
-                body,
-                prev,
-                digest,
-                T0 + timedelta(minutes=seq),
-                signature,
-                key_id,
-                alg,
-            )
-        )
+        self.blocks.append(stored(len(self.blocks) + 1, kind, body, prev, signer))
 
     def seal(
         self,
@@ -141,28 +129,53 @@ class Chain:
         transactions: Iterable[dict[str, Any]] = (),
         activities: Iterable[dict[str, Any]] = (),
         signer: Signer | None = None,
+        *,
+        rows: Iterable[tuple[str, str, dict[str, Any]]] = (),
     ) -> None:
+        """Seal rows into the next block: ``transactions`` and ``activities``
+        in the default partitions, and ``(table, partition, row)`` triples."""
         seq = len(self.blocks) + 1
         builder = SegmentBuilder()
         records = []
-        for table, partition, rows in (
-            ("transaction", TRANSACTIONS, transactions),
-            ("activity", ACTIVITIES, activities),
-        ):
-            for row in sorted(rows, key=lambda r: (r["xid"], r["id"])):
-                if table == "transaction":
-                    stream, leaf = "transaction", transaction_leaf_row(row)
-                else:
-                    stream, leaf = (
-                        activity_stream(row["severity"]),
-                        activity_leaf_row(row),
-                    )
-                builder.add(stream, partition, leaf)
-                records.append(record(seq, table, partition, row))
-        self.append(
-            "seal", seal_body(CHAIN, seq, xid_from, xid_to, builder.segments()), signer
-        )
+        triples = [
+            *(("transaction", TRANSACTIONS, row) for row in transactions),
+            *(("activity", ACTIVITIES, row) for row in activities),
+            *rows,
+        ]
+        triples.sort(key=lambda t: (t[0] != "transaction", t[2]["xid"], t[2]["id"]))
+        for table, partition, row in triples:
+            if table == "transaction":
+                stream, leaf = "transaction", transaction_leaf_row(row)
+            else:
+                stream, leaf = activity_stream(row["severity"]), activity_leaf_row(row)
+            builder.add(stream, partition, leaf)
+            records.append(record(seq, table, partition, row))
+        body = seal_body(self.chain, seq, xid_from, xid_to, builder.segments())
+        self.append("seal", body, signer)
         self.rows.extend(records)
+
+
+def stored(
+    seq: int, kind: str, body: bytes, prev: bytes, signer: Signer | None
+) -> StoredBlock:
+    """Block ``seq`` as stored, linked to ``prev``, signed by ``signer``."""
+    from audit_trail.integrity._sign import sign_block
+
+    digest = block_hash(prev, body)
+    signature = key_id = alg = None
+    if signer is not None:
+        signature, key_id, alg = sign_block(signer, digest)
+    return StoredBlock(
+        seq,
+        kind,
+        body,
+        prev,
+        digest,
+        T0 + timedelta(minutes=seq),
+        signature,
+        key_id,
+        alg,
+    )
 
 
 def record(
@@ -206,9 +219,17 @@ def chain(signer: Signer | None = SEALER) -> Chain:
     return built
 
 
-def checkpoint(built: Chain, seq: int, signer: Signer | None = SEALER) -> Checkpoint:
-    block = built.blocks[seq - 1]
-    statement = Checkpoint(CHAIN, seq, block.block_hash, 120, block.sealed_at)
+def checkpoint(
+    built: Chain,
+    seq: int,
+    signer: Signer | None = SEALER,
+    *,
+    block_hash: bytes | None = None,
+) -> Checkpoint:
+    """A checkpoint of block ``seq``, or of ``block_hash`` at its ``seq``."""
+    block = built.block(seq)
+    digest = block.block_hash if block_hash is None else block_hash
+    statement = Checkpoint(built.chain, seq, digest, 120, block.sealed_at)
     return statement if signer is None else statement.signed([signer])
 
 
@@ -221,25 +242,36 @@ def entries(
     hosts: Mapping[str, bytes] | None = None,
     retired: Iterable[StoredBlock] = (),
     scrubs: Iterable[dict[str, Any]] = (),
+    through: int | None = None,
+    rows: Iterable[dict[str, Any]] | None = None,
+    tables: Iterable[str] = ("activity", "transaction"),
+    key_ids: Iterable[str] | None = None,
+    history: Mapping[str, Any] | None = None,
 ) -> dict[str, bytes]:
-    """The entries of a bundle of blocks ``first`` to ``last``, in order."""
+    """The entries of a bundle of blocks ``first`` to ``last``, in order.
+
+    ``through`` is the last block written to ``blocks.jsonl`` when it is not
+    ``last``; ``rows`` defaults to every row the seal blocks in scope seal.
+    """
     last = built.head.seq if last is None else last
+    through = last if through is None else through
     previous = first - 1 if first > 1 else None
-    blocks = built.blocks[(previous or first) - 1 : last]
-    rows = [r for r in built.rows if first <= r["seq"] <= last]
+    blocks = built.blocks[(previous or first) - 1 : through]
+    if rows is None:
+        rows = [r for r in built.rows if first <= r["seq"] <= last]
     found: dict[str, bytes] = {
         "header.json": canonical(
             {
                 "bundle_version": 1,
                 "stream_type": "audit",
-                "chain": CHAIN,
+                "chain": built.chain,
                 "scope": {
                     "first": first,
                     "last": last,
                     "previous": previous,
                     "time": None,
                 },
-                "tables": ["activity", "transaction"],
+                "tables": sorted(tables),
                 "created_at": "2026-03-02T00:00:00.000000Z",
             }
         ),
@@ -248,7 +280,12 @@ def entries(
         "rows.jsonl": lines(rows),
         "scrubs.jsonl": lines(scrubs),
         "checkpoints.jsonl": lines(checkpoints),
-        "keys.json": canonical({"key_ids": [SEALER.key_id], "history": None}),
+        "keys.json": canonical(
+            {
+                "key_ids": [SEALER.key_id] if key_ids is None else sorted(key_ids),
+                "history": history,
+            }
+        ),
     }
     for name, data in (hosts or {}).items():
         found[f"host/{name}"] = data
@@ -270,20 +307,26 @@ def pack(
     manifest: str | None = None,
 ) -> bytes:
     """A zip of the entries and a manifest over them (or the one given)."""
-    import hashlib
-
     if manifest is None:
-        listed = [
-            (name, hashlib.sha256(data).digest(), len(data))
-            for name, data in found.items()
-        ]
-        manifest = _bundle._manifest(CHAIN, listed, signer)
+        manifest = manifest_over(found, signer)
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, data in found.items():
             archive.writestr(name, data)
         archive.writestr("manifest.note", manifest.encode())
     return out.getvalue()
+
+
+def manifest_over(
+    found: Mapping[str, bytes], signer: Signer | None = None, chain: str = CHAIN
+) -> str:
+    """The manifest note over the entries, signed by ``signer``."""
+    import hashlib
+
+    listed = [
+        (name, hashlib.sha256(data).digest(), len(data)) for name, data in found.items()
+    ]
+    return _bundle._manifest(chain, listed, signer)
 
 
 def manifest_of(data: bytes) -> str:

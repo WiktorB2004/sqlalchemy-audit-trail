@@ -1,0 +1,60 @@
+{
+  "description": "The partition holding the scrub's record was retired (block 4), so the record is gone; the system severity is given.",
+  "bundle": "erased-receipt-retired.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [],
+    "key_history": null,
+    "retention": null,
+    "transaction_retention": null,
+    "system_severity": 30,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "VALID_WITH_NOTES",
+    "anchor": "UNANCHORED",
+    "verified_to": 4,
+    "failures": [],
+    "notes": [
+      {
+        "kind": "ERASED",
+        "table": "activity",
+        "partition": "audit_activity_info_p2026_03",
+        "count": 1
+      },
+      {
+        "kind": "RETIRED",
+        "seq": 4,
+        "table": "activity",
+        "partition": "audit_activity_system_p2026_03",
+        "stream": "activity.30",
+        "count": 1
+      },
+      {
+        "kind": "ERASED_RECEIPT_RETIRED",
+        "table": "activity",
+        "xid": 115,
+        "group": "changes",
+        "count": 1
+      },
+      {
+        "kind": "ERASED_RECEIPT_RETIRED",
+        "table": "activity",
+        "xid": 115,
+        "group": "label",
+        "count": 1
+      },
+      {
+        "kind": "ERASED_RECEIPT_RETIRED",
+        "table": "activity",
+        "xid": 115,
+        "group": "payload",
+        "count": 1
+      }
+    ]
+  }
+}

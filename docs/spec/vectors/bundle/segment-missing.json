@@ -1,0 +1,32 @@
+{
+  "description": "No row of the transaction partition is in rows.jsonl, and no retire block explains it.",
+  "bundle": "segment-missing.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [],
+    "key_history": null,
+    "retention": null,
+    "transaction_retention": null,
+    "system_severity": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "UNANCHORED",
+    "verified_to": 3,
+    "failures": [
+      {
+        "kind": "SEGMENT_MISSING",
+        "seq": 2,
+        "partition": "audit_transaction_p2026_03",
+        "stream": "transaction",
+        "count": 2
+      }
+    ],
+    "notes": []
+  }
+}

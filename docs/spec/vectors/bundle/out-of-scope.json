@@ -1,0 +1,45 @@
+{
+  "description": "A bundle of block 2: the scrub's record, sealed in block 3, is in scrubs.jsonl only; a trusted checkpoint names block 3, which the bundle does not hold.",
+  "bundle": "out-of-scope.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "sqlalchemy-audit-trail/checkpoint/v1\n{\"block_hash\":\"HxXMGKIC9EL8Jy2TnYE5SuyO/iCG6p3yAOH2HVK1IJ8=\",\"chain\":\"00000000-0000-4000-8000-000000000001\",\"incarnation\":1,\"sealed_at\":\"2026-03-01T12:03:00.000000Z\",\"seq\":3,\"v\":1,\"xid_to\":120}\n\n— audit.example/archive i5ApZeET++otLLQkkI34ZKwbAqivMz6f0RSILQQvOSVZiksDWoeQ0u3zGLsdBlQqn4YfnWnolL74yGx9FkuWrhnGTwE=\n"
+    ],
+    "key_history": null,
+    "retention": null,
+    "transaction_retention": null,
+    "system_severity": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "VALID_WITH_NOTES",
+    "anchor": "UNANCHORED",
+    "verified_to": 2,
+    "failures": [],
+    "notes": [
+      {
+        "kind": "ERASED",
+        "table": "activity",
+        "partition": "audit_activity_info_p2026_03",
+        "count": 1
+      },
+      {
+        "kind": "OUT_OF_SCOPE",
+        "seq": 3,
+        "table": "activity",
+        "partition": "audit_activity_system_p2026_03",
+        "id": 3,
+        "xid": 115
+      },
+      {
+        "kind": "OUT_OF_SCOPE",
+        "seq": 3
+      }
+    ]
+  }
+}

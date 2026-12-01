@@ -1,0 +1,32 @@
+{
+  "description": "As manifest-sha256, with a manifest_sha256 that is not the manifest's: the manifest does not match, and does not anchor the host file.",
+  "bundle": "manifest-sha256-mismatch.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [],
+    "key_history": null,
+    "retention": null,
+    "transaction_retention": null,
+    "system_severity": null,
+    "require_signatures": false,
+    "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "UNANCHORED",
+    "verified_to": 3,
+    "failures": [
+      {
+        "kind": "MANIFEST_MISMATCH"
+      }
+    ],
+    "notes": [
+      {
+        "kind": "UNANCHORED"
+      }
+    ]
+  }
+}

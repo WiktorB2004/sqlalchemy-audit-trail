@@ -45,7 +45,8 @@ def low_int_limit() -> Iterator[None]:
 
 
 def test_published_files() -> None:
-    assert sorted(p.name for p in PUBLISHED.iterdir()) == sorted(FILES)
+    files = (p.name for p in PUBLISHED.iterdir() if p.is_file())
+    assert sorted(files) == sorted(FILES)
     for name in COPIES:
         assert (PUBLISHED / name).read_bytes() == (FIXTURES / name).read_bytes(), name
     for name in SPEC_ONLY:
