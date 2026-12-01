@@ -231,7 +231,7 @@ A `retire` block covers every segment of its partition in the seal blocks before
 
 ## Test vectors
 
-The vectors are JSON files under [`docs/spec/vectors/`](https://github.com/WiktorB2004/sqlalchemy-audit-trail/tree/main/docs/spec/vectors). They are copies of the package's golden test fixtures, and a test fails if either changes without the other, or if the encoder stops matching them. Hashes and salts are lowercase hex. Text fields are compared as UTF-8 bytes.
+The vectors are JSON files under [`docs/spec/vectors/`](https://github.com/WiktorB2004/sqlalchemy-audit-trail/tree/main/docs/spec/vectors). `canonical.json`, `commitments.json`, `leaves.json` and `blocks.json` are copies of the package's golden test fixtures: a test fails if either copy changes without the other, and the package's tests fail if the encoder or the hashes stop matching them. The other files exist only here, and the package's tests run them from here. Hashes and salts are lowercase hex. Text fields are compared as UTF-8 bytes.
 
 | File | Contents |
 |---|---|
