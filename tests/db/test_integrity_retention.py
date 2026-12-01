@@ -8,6 +8,7 @@ PostgreSQL; lock conflicts come from real open transactions and a short
 from __future__ import annotations
 
 import time
+from collections import ChainMap
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
@@ -43,6 +44,7 @@ from audit_trail.integrity._verify import (
 )
 from audit_trail.integrity._verify_db import verify
 from audit_trail.maintenance import (
+    KEEP,
     DroppedPartitions,
     PartitionError,
     PartitionManager,
@@ -277,6 +279,102 @@ def test_a_retire_inside_the_retention_is_retired_early(
             "audit_activity_10_p2026_07",
         ]
     )
+
+
+def test_keep_severity_survives_the_minimum_retention(
+    engine: Engine, tables: AuditTables, schema: str
+) -> None:
+    write(engine, tables)
+    retention = {Sev.INFO: timedelta(0), Sev.NOTICE: KEEP}
+
+    dropped = drop(engine, tables, retention, transaction_retention=timedelta(0))
+
+    assert dropped.skipped == []
+    assert short(dropped) == [f"audit_transaction_p2026_{m:02d}" for m in (6, 7, 8)] + [
+        f"audit_activity_10_p2026_{m:02d}" for m in (6, 7, 8)
+    ]
+    notice = {n for n in attached(engine, schema) if n.startswith("audit_activity_20")}
+    assert notice == {f"audit_activity_20_p2026_{m:02d}" for m in (6, 7, 8, 9)}
+    # The shared transaction partitions are retired: their blocks explain
+    # the dropped transaction stream. No block names a KEEP partition.
+    retired = retire_blocks(engine, tables)
+    assert list(retired) == short(dropped)
+    assert retired["audit_transaction_p2026_06"]["streams"] == ["transaction"]
+    assert retired["audit_transaction_p2026_06"]["rows"] == 1
+    report = run(
+        engine, tables, retention=retention, transaction_retention=timedelta(0)
+    )
+    assert report.status is Status.VALID_WITH_NOTES
+    assert report.failures == []
+    assert (NoteKind.RETIRED, "audit_transaction_p2026_06", "transaction") in {
+        (note.kind, note.partition, note.stream) for note in report.notes
+    }
+    with engine.connect() as conn:
+        severities = conn.execute(select(tables.activity.c.severity)).scalars().all()
+    assert severities == [Sev.NOTICE]
+
+
+def test_a_partition_shared_with_keep_is_kept_and_reported(
+    engine: Engine, schema: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    tables = build_tables(schema=schema, integrity=True)
+    activity = migrations.qualified_name(schema, "audit_activity")
+    with engine.begin() as conn:
+        create_audit_tables(conn, tables, [])
+        conn.exec_driver_sql(
+            f"CREATE TABLE {schema}.shared PARTITION OF {activity} "
+            "FOR VALUES IN (10, 20) PARTITION BY RANGE (created_at)"
+        )
+        ensure_partitions(
+            conn, tables, [10, 20], months_ahead=3, now=datetime(2026, 6, 5, tzinfo=UTC)
+        )
+        migrations.write_genesis(conn, tables)
+    write(engine, tables)
+
+    dropped = drop(engine, tables, {Sev.INFO: timedelta(0), Sev.NOTICE: KEEP})
+
+    kept = [f"shared_p2026_{m:02d}" for m in (6, 7, 8)]
+    assert [(k.partition, k.reason) for k in dropped.skipped] == [
+        (f"{schema}.{name}", "kept_for_keep") for name in kept
+    ]
+    assert not [name for name in dropped if ".shared_" in name]
+    # No retire block for the kept partitions; the transaction ones retire.
+    retired = retire_blocks(engine, tables)
+    assert not [name for name in retired if name.startswith("shared_")]
+    assert "audit_transaction_p2026_06" in retired
+    assert all(exists(engine, schema, name) for name in kept)
+    logged = [r.getMessage() for r in caplog.records if "is KEEP" in r.getMessage()]
+    assert len(logged) == 3
+    assert run(engine, tables).failures == []
+
+
+def test_keep_with_a_finite_retention_elsewhere_writes_no_block(
+    engine: Engine, tables: AuditTables, schema: str
+) -> None:
+    write(engine, tables)
+    before = (block_count(engine, tables), attached(engine, schema))
+    overrides: dict[Sev, timedelta | None] = {Sev.INFO: DAY, Sev.NOTICE: 30 * DAY}
+    policy: dict[Sev, timedelta | None] = {Sev.NOTICE: KEEP}
+    layered = ChainMap(overrides, policy)
+
+    with pytest.raises(ValueError, match="severity 20 is KEEP"):
+        drop(engine, tables, layered)
+
+    assert (block_count(engine, tables), attached(engine, schema)) == before
+
+
+def test_verify_reads_keep_as_keep_forever(engine: Engine, tables: AuditTables) -> None:
+    write(engine, tables)
+    drop(engine, tables, {Sev.INFO: DAY, Sev.NOTICE: None})
+    manager = PartitionManager(engine, tables, Sev)
+    keep: dict[Sev, timedelta | None] = {Sev.INFO: DAY, Sev.NOTICE: KEEP}
+    override: dict[Sev, timedelta | None] = {Sev.NOTICE: DAY}
+    assert manager.verify(retention=keep).failures == []
+    # A retire block of a KEEP stream is RETIRED_EARLY, as for None.
+    report = manager.verify(retention={Sev.INFO: KEEP, Sev.NOTICE: KEEP})
+    assert {f.kind for f in report.failures} == {FailureKind.RETIRED_EARLY}
+    with pytest.raises(ValueError, match="severity 20 is KEEP"):
+        manager.verify(retention=ChainMap(override, keep))
 
 
 def test_a_partition_dropped_without_a_retire_block_is_segment_missing(

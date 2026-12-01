@@ -187,7 +187,8 @@ for kept in dropped.skipped:
 - The seal, verification and retire blocks run on a **second connection** from the same engine's pool, while the first stays in `AUTOCOMMIT` for the detach. Size the pool for it: with no free connection the call raises `PartitionError` at once, instead of waiting for the pool timeout.
 - The verify runs once, before the drops. A sealed row changed in place after it, and before its partition is dropped, is not seen, and is dropped with the partition.
 - Until `write_genesis()` has run, `drop_expired()` drops as it does without integrity.
-- Pass the same retention to `verify(retention=...)` to catch a partition retired early.
+- Pass the same retention to `verify(retention=...)` to catch a partition retired early. A `KEEP` severity counts as kept forever there.
+- A `KEEP` severity is never retired, but the transaction partitions it shares with the other severities are: their retire blocks explain the dropped transaction stream (see [severities that are never dropped](partitions.md#severities-that-are-never-dropped)).
 
 ## Checkpoints
 

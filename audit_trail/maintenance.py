@@ -60,10 +60,11 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable, Mapping
+from collections import ChainMap
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING, Literal, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, TypeVar
 
 from sqlalchemy import Connection, Engine, Table, bindparam, text
 from sqlalchemy.exc import DBAPIError
@@ -163,8 +164,9 @@ SkipReason = Literal[
     "detach_pending",
     "changed_after_retire",
     "not_retired",
+    "kept_for_keep",
 ]
-"""Why ``drop_expired`` kept an expired partition, with integrity."""
+"""Why ``drop_expired`` kept an expired partition."""
 
 
 @dataclass(frozen=True)
@@ -184,7 +186,10 @@ class SkippedPartition:
             ``changed_after_retire``: after its retire block, rows reached it
             that the block does not cover; it is left detached.
             ``not_retired``: it is detached, but no valid retire block
-            covers it; it is left in place.
+            covers it; it is left in place. ``kept_for_keep``: a severity
+            partition shared by ``KEEP`` severities and severities whose
+            retention has passed; it is kept for the ``KEEP`` ones, with or
+            without integrity.
         detail: A sentence for people.
     """
 
@@ -197,7 +202,9 @@ class DroppedPartitions(list[str]):
     """What ``drop_expired`` returns: the names dropped, in order.
 
     A ``list`` of names, as before. ``skipped`` lists the expired partitions
-    kept instead of dropped, which happens only with integrity on.
+    kept instead of dropped: with integrity on, those that could not be
+    retired, and, with or without it, those kept only for a ``KEEP``
+    severity sharing them (``kept_for_keep``).
     """
 
     def __init__(
@@ -205,6 +212,107 @@ class DroppedPartitions(list[str]):
     ) -> None:
         super().__init__(dropped)
         self.skipped: list[SkippedPartition] = list(skipped)
+
+
+class _Keep(timedelta):
+    """The type of ``KEEP``: the longest ``timedelta``, marked."""
+
+    def __repr__(self) -> str:
+        return "KEEP"
+
+    __str__ = __repr__
+
+
+KEEP: Final[timedelta] = _Keep(
+    days=timedelta.max.days, seconds=86_399, microseconds=999_999
+)
+"""Retention value of a severity that ``drop_expired`` must never drop.
+
+``None`` keeps a severity forever too. ``KEEP`` also refuses a finite
+retention for the same severity found anywhere else in the map, such as in
+another layer of a ``collections.ChainMap``: ``drop_expired`` raises
+``ValueError`` instead of dropping anything. It is a ``timedelta`` (the
+longest one), so a map annotated ``dict[Severity, timedelta | None]`` takes
+it as it is; it is recognised by its type, not its value.
+"""
+
+
+def _items(
+    retention: Mapping[_Severity, timedelta | None],
+) -> Iterator[tuple[int, object]]:
+    """Every (severity, value) pair the map holds, in every layer."""
+    if isinstance(retention, ChainMap):
+        for layer in retention.maps:
+            yield from _items(layer)
+        return
+    for severity, value in retention.items():
+        yield int(severity), value
+
+
+def _retention_limits(
+    retention: Mapping[_Severity, timedelta | None],
+    transaction_retention: timedelta | None = None,
+) -> tuple[dict[int, timedelta | None], frozenset[int]]:
+    """Retention by plain int severity, and the ``KEEP`` severities.
+
+    ``KEEP`` is read as ``None`` in the retention. Every layer of a
+    ``ChainMap`` is read, and a severity is ``KEEP`` when any layer says so.
+
+    Raises:
+        ValueError: If a severity is ``KEEP`` and also has a finite
+            retention, in the same map or another layer, or
+            ``transaction_retention`` is ``KEEP``.
+        TypeError: If a value is not a ``timedelta``, ``None`` or ``KEEP``.
+    """
+    if isinstance(transaction_retention, _Keep):
+        raise ValueError(
+            "transaction_retention cannot be KEEP: transaction partitions are "
+            "shared by every severity and expire with the shortest finite "
+            "retention; use None to keep them while no severity has one"
+        )
+    keep: set[int] = set()
+    finite: dict[int, timedelta] = {}
+    for severity, value in _items(retention):
+        if isinstance(value, _Keep):
+            keep.add(severity)
+        elif isinstance(value, timedelta):
+            finite.setdefault(severity, value)
+        elif value is not None:
+            raise TypeError(
+                f"retention of severity {severity} must be a timedelta, None "
+                f"or KEEP, not {value!r}"
+            )
+    conflicts = sorted(keep & finite.keys())
+    if conflicts:
+        severity = conflicts[0]
+        raise ValueError(
+            f"severity {severity} is KEEP in the retention map but also has "
+            f"a finite retention of {finite[severity]}; a KEEP severity is "
+            "never dropped, so remove the finite value"
+        )
+    limits: dict[int, timedelta | None] = {}
+    for severity, value in retention.items():
+        number = int(severity)
+        kept = number in keep or not isinstance(value, timedelta)
+        limits[number] = None if kept else value
+    return limits, frozenset(keep)
+
+
+def _limit_without_keep(
+    limits: dict[int, timedelta | None], keep: frozenset[int], values: set[int]
+) -> timedelta | None:
+    """The retention a shared partition would have without its ``KEEP`` values.
+
+    ``None`` unless it holds both ``KEEP`` severities and others that all have
+    a finite retention.
+    """
+    others = values - keep
+    if not (values & keep) or not others:
+        return None
+    finite = [limits.get(value) for value in others]
+    if any(limit is None for limit in finite):
+        return None
+    return max(limit for limit in finite if limit is not None)
 
 
 class _RetentionTarget(NamedTuple):
@@ -218,6 +326,9 @@ class _RetentionTarget(NamedTuple):
     values: frozenset[int] | None = None
     """The severities of a severity partition; ``None`` for the transaction
     table."""
+    limit_without_keep: timedelta | None = None
+    """For a partition kept only because it holds ``KEEP`` severities, the
+    retention its other severities would give it; else ``None``."""
 
 
 class _Coverage(NamedTuple):
@@ -459,15 +570,20 @@ def drop_expired(
             through a session-mode pool.
         tables: The audit tables, from ``audit_trail.tables.build_tables``.
         retention: Retention by severity value. ``None`` keeps a severity
-            forever. A severity that has a partition but no key here is also
-            kept forever, and a warning names it, so an empty mapping drops no
-            activity partition. A severity partition holding several values
-            keeps the longest of their retentions.
+            forever, and so does ``KEEP``, which also refuses a finite
+            retention for that severity anywhere else in the map (another
+            layer of a ``ChainMap``). A severity that has a partition but no
+            key here is also kept forever, and a warning names it, so an empty
+            mapping drops no activity partition. A severity partition holding
+            several values keeps the longest of their retentions, so a
+            ``KEEP`` value keeps the whole partition.
         transaction_retention: Retention of the transaction table. It is
             capped at the shortest finite severity retention, with a warning
             if it is longer; ``None`` uses that shortest retention. When no
             severity has a finite retention and this is ``None``, transaction
-            partitions are kept.
+            partitions are kept. Transaction partitions are shared by every
+            severity, ``KEEP`` ones included, and expire with this value;
+            each activity row keeps its context in ``data["context"]``.
         now: Reference time, timezone-aware. ``None`` uses the database's
             ``now()``.
         lock_timeout: PostgreSQL ``lock_timeout`` for each statement, such as
@@ -483,11 +599,16 @@ def drop_expired(
 
     Returns:
         Schema-qualified names of the partitions dropped, in order: a
-        ``list``, with the partitions kept under integrity in ``skipped``.
+        ``list``, with the expired partitions kept in ``skipped``.
 
     Raises:
         ValueError: If the connection is not in ``AUTOCOMMIT`` mode, a
-            retention is negative, or ``now`` is naive.
+            retention is negative, ``now`` is naive, or a ``KEEP`` severity
+            also has a finite retention (the message names the severity), or
+            ``transaction_retention`` is ``KEEP``;
+            nothing was dropped.
+        TypeError: If a retention is not a ``timedelta``, ``None`` or
+            ``KEEP``.
         PartitionError: If a parent table does not exist, or the statements
             reached more than one backend, as behind a transaction-mode
             pooler (partitions dropped before that stay dropped), or, with
@@ -505,7 +626,8 @@ def drop_expired(
             "drop_expired needs an AUTOCOMMIT connection: DETACH PARTITION "
             "... CONCURRENTLY cannot run inside a transaction block"
         )
-    if any(r is not None and r < timedelta(0) for r in retention.values()) or (
+    limits, keep = _retention_limits(retention, transaction_retention)
+    if any(r is not None and r < timedelta(0) for r in limits.values()) or (
         transaction_retention is not None and transaction_retention < timedelta(0)
     ):
         raise ValueError("retention must not be negative")
@@ -514,7 +636,8 @@ def drop_expired(
         return _drop(
             connection,
             tables,
-            retention,
+            limits,
+            keep,
             transaction_retention,
             now,
             lock_timeout,
@@ -728,7 +851,8 @@ class PartitionManager:
         """Drop expired partitions in ``AUTOCOMMIT`` mode; see ``drop_expired``.
 
         Args:
-            retention: Retention by severity value; ``None`` keeps forever.
+            retention: Retention by severity value; ``None`` and ``KEEP`` keep
+                forever.
             transaction_retention: Retention of the transaction table.
             lock_timeout: PostgreSQL ``lock_timeout`` for each statement.
             verify_before_drop: With integrity, verify before the first
@@ -737,7 +861,7 @@ class PartitionManager:
 
         Returns:
             Schema-qualified names of the partitions dropped, with the
-            partitions kept under integrity in ``skipped``.
+            expired partitions kept in ``skipped``.
 
         Raises:
             TypeError: If the manager was built with an ``AsyncEngine``.
@@ -768,7 +892,8 @@ class PartitionManager:
         """Async ``drop_expired``, for a manager built with an ``AsyncEngine``.
 
         Args:
-            retention: Retention by severity value; ``None`` keeps forever.
+            retention: Retention by severity value; ``None`` and ``KEEP`` keep
+                forever.
             transaction_retention: Retention of the transaction table.
             lock_timeout: PostgreSQL ``lock_timeout`` for each statement.
             verify_before_drop: With integrity, verify before the first
@@ -777,7 +902,7 @@ class PartitionManager:
 
         Returns:
             Schema-qualified names of the partitions dropped, with the
-            partitions kept under integrity in ``skipped``.
+            expired partitions kept in ``skipped``.
 
         Raises:
             TypeError: If the manager was built with a sync ``Engine``.
@@ -1112,10 +1237,14 @@ class PartitionManager:
 def _int_keys(
     retention: Mapping[_Severity, timedelta | None] | None,
 ) -> dict[int, timedelta | None] | None:
-    """A retention mapping keyed by plain ints, as ``verify`` takes it."""
+    """A retention mapping keyed by plain ints, as ``verify`` takes it.
+
+    ``KEEP`` is resolved to ``None``, and ``KEEP`` mixed with a finite
+    retention for the same severity raises ``ValueError``.
+    """
     if retention is None:
         return None
-    return {int(severity): value for severity, value in retention.items()}
+    return _retention_limits(retention)[0]
 
 
 def _ensure(
@@ -1231,7 +1360,8 @@ _DetachMode = Literal["CONCURRENTLY", "FINALIZE"]
 def _drop(
     conn: Connection,
     tables: AuditTables,
-    retention: Mapping[_Severity, timedelta | None],
+    limits: dict[int, timedelta | None],
+    keep: frozenset[int],
     transaction_retention: timedelta | None,
     now: datetime | None,
     lock_timeout: str | None,
@@ -1241,7 +1371,6 @@ def _drop(
     transaction, activity = tables.transaction, tables.activity
     transaction_oid = _oid(conn, _qualified(transaction))
     activity_oid = _oid(conn, _qualified(activity))
-    limits = {int(k): v for k, v in retention.items()}
 
     # Checked before any session state is set, so a pooler that moves
     # statements between backends is caught before it can strand a lock.
@@ -1279,6 +1408,7 @@ def _drop(
                         child.oid,
                         _longest(limits, values),
                         frozenset(values),
+                        _limit_without_keep(limits, keep, values),
                     )
                 )
         for value in sorted(partitioned - limits.keys()):
@@ -1327,6 +1457,8 @@ def _drop(
                 for target in targets:
                     dropped += _drop_months(session, target, now, retirer)
                 dropped.skipped = retirer.skipped
+        for target in targets:
+            dropped.skipped += _kept_for_keep(conn, target, keep, now)
     except BaseException:
         # A broken connection is discarded by the pool, which releases the
         # session's lock and setting; touching it would hide the real error.
@@ -1357,6 +1489,41 @@ def _release(
         ).scalar_one()
         held = held and pid == session.pid
     return held
+
+
+def _kept_for_keep(
+    conn: Connection, target: _RetentionTarget, keep: frozenset[int], now: datetime
+) -> list[SkippedPartition]:
+    """The partitions of ``target`` kept only for its ``KEEP`` severities."""
+    if target.limit_without_keep is None or target.values is None:
+        return []
+    kept = []
+    without_keep = target._replace(limit=target.limit_without_keep)
+    kept_values = ", ".join(str(v) for v in sorted(target.values & keep))
+    others = ", ".join(str(v) for v in sorted(target.values - keep))
+    live = [
+        c
+        for c in _children(conn, target.oid)
+        if not c.pending and _is_expired(c, without_keep, now)
+    ]
+    # Oldest first, as the drops are; the catalog gives no order.
+    for child in sorted(live, key=lambda c: c.upper or now):
+        logger.warning(
+            "partition %s is past the retention of severity %s but is kept: "
+            "it also holds severity %s, which is KEEP",
+            child.display,
+            others,
+            kept_values,
+        )
+        kept.append(
+            SkippedPartition(
+                child.display,
+                "kept_for_keep",
+                f"past the retention of severity {others}, but it also holds "
+                f"severity {kept_values}, which is KEEP",
+            )
+        )
+    return kept
 
 
 def _is_expired(child: _Child, target: _RetentionTarget, now: datetime) -> bool:
