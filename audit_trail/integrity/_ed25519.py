@@ -36,17 +36,19 @@ except ImportError as exc:  # pragma: no cover - exercised in a subprocess
         "sqlalchemy-audit-trail[integrity]"
     ) from exc
 
-from audit_trail.integrity._codec import b64, decode_strict
+from audit_trail.integrity._codec import b64
 from audit_trail.integrity._sign import (
     ED25519,
     NOTE_SIGNATURE_TYPES,
+    load_vkeys,
     make_key_id,
     note_key_hash,
-    split_key_id,
+    parse_vkey,
 )
 
 _TYPE = NOTE_SIGNATURE_TYPES[ED25519]
 _SKEY_PREFIX = "PRIVATE+KEY+"
+_REFUSAL = "not an Ed25519 key: base64 of 0x01 and 32 bytes"
 
 
 class Ed25519Signer:
@@ -94,9 +96,14 @@ class Ed25519Signer:
         """
         if not skey.startswith(_SKEY_PREFIX):
             raise ValueError("a signer key starts with PRIVATE+KEY+")
-        name, key_hash, material = _parts(skey.removeprefix(_SKEY_PREFIX))
-        signer = cls.from_seed(name, material)
-        if signer.key_id != make_key_id(name, key_hash):
+        key = parse_vkey(
+            skey.removeprefix(_SKEY_PREFIX),
+            _REFUSAL,
+            _TYPE,
+            accept=lambda material: len(material) == 32,
+        )
+        signer = cls.from_seed(key.name, key.material)
+        if signer.key_id != key.key_id:
             raise ValueError("the signer key's hash does not match its key")
         return signer
 
@@ -131,16 +138,13 @@ class Ed25519Verifier:
     """
 
     def __init__(self, vkeys: Iterable[str]) -> None:
-        self._keys: dict[str, Ed25519PublicKey] = {}
-        self._material: dict[str, bytes] = {}
-        for vkey in vkeys:
-            name, key_hash, material = _parts(vkey)
-            if note_key_hash(name, _TYPE, material) != key_hash:
-                raise ValueError(f"the key hash of {vkey!r} does not match its key")
-            key_id = make_key_id(name, key_hash)
-            if self._material.setdefault(key_id, material) != material:
-                raise ValueError(f"two different keys have the key id {key_id}")
-            self._keys[key_id] = Ed25519PublicKey.from_public_bytes(material)
+        self._keys = load_vkeys(
+            vkeys,
+            _TYPE,
+            _REFUSAL,
+            Ed25519PublicKey.from_public_bytes,
+            accept=lambda material: len(material) == 32,
+        )
 
     def key_algorithm(self, key_id: str) -> str | None:
         """``"ed25519"`` for a known key, else ``None``."""
@@ -158,19 +162,3 @@ class Ed25519Verifier:
         except InvalidSignature:
             return False
         return True
-
-
-def _parts(text: str) -> tuple[str, bytes, bytes]:
-    """``(name, key hash, 32-byte key)`` of ``<name>+<hash>+<base64>``."""
-    # The name has no "+"; the base64 may.
-    parts = text.split("+", 2)
-    if len(parts) != 3:
-        raise ValueError("a key is <name>+<key hash>+<base64 key>")
-    name, key_hash = split_key_id(f"{parts[0]}+{parts[1]}")
-    encoded = parts[2]
-    raw = decode_strict(encoded)
-    if raw is None:
-        raise ValueError("the key material is not base64")
-    if b64(raw) != encoded or len(raw) != 33 or raw[0] != _TYPE:
-        raise ValueError("not an Ed25519 key: base64 of 0x01 and 32 bytes")
-    return name, key_hash, raw[1:]

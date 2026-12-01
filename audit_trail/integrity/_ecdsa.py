@@ -42,17 +42,18 @@ except ImportError as exc:  # pragma: no cover - exercised in a subprocess
         "sqlalchemy-audit-trail[integrity]"
     ) from exc
 
-from audit_trail.integrity._codec import b64, decode_strict
+from audit_trail.integrity._codec import b64
 from audit_trail.integrity._sign import (
     ECDSA_P256,
     NOTE_SIGNATURE_TYPES,
+    load_vkeys,
     make_key_id,
     note_key_hash,
-    split_key_id,
 )
 
 _TYPE = NOTE_SIGNATURE_TYPES[ECDSA_P256]
 _ALGORITHM = ec.ECDSA(hashes.SHA256())
+_REFUSAL = "not an ECDSA key: base64 of 0x02 and a DER public key"
 
 
 class EcdsaP256Signer:
@@ -130,16 +131,7 @@ class EcdsaP256Verifier:
     """
 
     def __init__(self, vkeys: Iterable[str]) -> None:
-        self._keys: dict[str, ec.EllipticCurvePublicKey] = {}
-        self._material: dict[str, bytes] = {}
-        for vkey in vkeys:
-            name, key_hash, material = _parts(vkey)
-            if note_key_hash(name, _TYPE, material) != key_hash:
-                raise ValueError(f"the key hash of {vkey!r} does not match its key")
-            key_id = make_key_id(name, key_hash)
-            if self._material.setdefault(key_id, material) != material:
-                raise ValueError(f"two different keys have the key id {key_id}")
-            self._keys[key_id] = _public_key(material)
+        self._keys = load_vkeys(vkeys, _TYPE, _REFUSAL, _public_key)
 
     def key_algorithm(self, key_id: str) -> str | None:
         """``"ecdsa-p256-sha256"`` for a known key, else ``None``."""
@@ -190,19 +182,3 @@ def _is_der(signature: bytes) -> bool:
     except ValueError:
         return False
     return encode_dss_signature(r, s) == signature
-
-
-def _parts(text: str) -> tuple[str, bytes, bytes]:
-    """``(name, key hash, DER key)`` of ``<name>+<hash>+<base64>``."""
-    # The name has no "+"; the base64 may.
-    parts = text.split("+", 2)
-    if len(parts) != 3:
-        raise ValueError("a key is <name>+<key hash>+<base64 key>")
-    name, key_hash = split_key_id(f"{parts[0]}+{parts[1]}")
-    encoded = parts[2]
-    raw = decode_strict(encoded)
-    if raw is None:
-        raise ValueError("the key material is not base64")
-    if b64(raw) != encoded or len(raw) < 2 or raw[0] != _TYPE:
-        raise ValueError("not an ECDSA key: base64 of 0x02 and a DER public key")
-    return name, key_hash, raw[1:]

@@ -8,10 +8,17 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from audit_trail.integrity._codec import decode_strict
 from audit_trail.integrity._ecdsa import EcdsaP256Verifier
 from audit_trail.integrity._ed25519 import Ed25519Verifier
-from audit_trail.integrity._sign import ECDSA_P256, ED25519, NOTE_SIGNATURE_TYPES
+from audit_trail.integrity._sign import (
+    ECDSA_P256,
+    ED25519,
+    NOTE_SIGNATURE_TYPES,
+    parse_vkey,
+)
+
+_ED25519 = NOTE_SIGNATURE_TYPES[ED25519]
+_ECDSA = NOTE_SIGNATURE_TYPES[ECDSA_P256]
 
 
 class KeyVerifier:
@@ -32,23 +39,20 @@ class KeyVerifier:
     """
 
     def __init__(self, vkeys: Iterable[str]) -> None:
-        by_type: dict[int, list[str]] = {
-            NOTE_SIGNATURE_TYPES[ED25519]: [],
-            NOTE_SIGNATURE_TYPES[ECDSA_P256]: [],
-        }
+        by_type: dict[int, list[str]] = {_ED25519: [], _ECDSA: []}
+        key_ids: dict[int, set[str]] = {_ED25519: set(), _ECDSA: set()}
         for vkey in vkeys:
-            keys = by_type.get(_signature_type(vkey))
-            if keys is None:
-                raise ValueError(
-                    f"{vkey!r} is not an Ed25519 (0x01) or ECDSA (0x02) key"
-                )
-            keys.append(vkey)
-        self._ed25519 = Ed25519Verifier(by_type[NOTE_SIGNATURE_TYPES[ED25519]])
-        self._ecdsa = EcdsaP256Verifier(by_type[NOTE_SIGNATURE_TYPES[ECDSA_P256]])
-        for vkey in by_type[NOTE_SIGNATURE_TYPES[ECDSA_P256]]:
-            key_id = "+".join(vkey.split("+", 2)[:2])
-            if self._ed25519.key_algorithm(key_id) is not None:
-                raise ValueError(f"two different keys have the key id {key_id}")
+            refusal = f"{vkey!r} is not an Ed25519 (0x01) or ECDSA (0x02) key"
+            key = parse_vkey(vkey, refusal)
+            if key.signature_type not in by_type:
+                raise ValueError(refusal)
+            by_type[key.signature_type].append(vkey)
+            key_ids[key.signature_type].add(key.key_id)
+        self._ed25519 = Ed25519Verifier(by_type[_ED25519])
+        self._ecdsa = EcdsaP256Verifier(by_type[_ECDSA])
+        shared = key_ids[_ED25519] & key_ids[_ECDSA]
+        if shared:
+            raise ValueError(f"two different keys have the key id {min(shared)}")
 
     def key_algorithm(self, key_id: str) -> str | None:
         """``"ed25519"`` or ``"ecdsa-p256-sha256"`` for a known key, else ``None``."""
@@ -63,10 +67,3 @@ class KeyVerifier:
         if algorithm == ECDSA_P256:
             return self._ecdsa.verify(key_id, algorithm, message, signature)
         return False
-
-
-def _signature_type(vkey: str) -> int:
-    """The type byte of ``<name>+<hash>+<base64>``; -1 if unreadable."""
-    parts = vkey.split("+", 2)
-    raw = decode_strict(parts[2]) if len(parts) == 3 else None
-    return raw[0] if raw else -1

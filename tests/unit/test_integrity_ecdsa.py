@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.serialization import (
     NoEncryption,
     PrivateFormat,
     PublicFormat,
+    load_der_public_key,
 )
 
 from audit_trail.integrity._checkpoint import Checkpoint
@@ -51,9 +52,12 @@ CHECKPOINT = VECTORS["checkpoint"]
 ED_KEY = NOTES["keys"][0]
 
 
+def private_key() -> ec.EllipticCurvePrivateKey:
+    return ec.derive_private_key(int(KEY["private_scalar"], 16), ec.SECP256R1())
+
+
 def signer() -> EcdsaP256Signer:
-    scalar = int(KEY["private_scalar"], 16)
-    return EcdsaP256Signer(KEY["name"], ec.derive_private_key(scalar, ec.SECP256R1()))
+    return EcdsaP256Signer(KEY["name"], private_key())
 
 
 def ed_signer() -> Ed25519Signer:
@@ -104,12 +108,11 @@ def test_the_reference_meets_the_protocols() -> None:
 
 
 def test_a_pem_key_round_trips() -> None:
-    made = signer()
-    pem = made._key.private_bytes(
+    pem = private_key().private_bytes(
         Encoding.PEM, PrivateFormat.PKCS8, BestAvailableEncryption(b"pw")
     )
     assert EcdsaP256Signer.from_pem(KEY["name"], pem, b"pw").vkey == KEY["vkey"]
-    sec1 = made._key.private_bytes(
+    sec1 = private_key().private_bytes(
         Encoding.PEM, PrivateFormat.TraditionalOpenSSL, NoEncryption()
     )
     assert EcdsaP256Signer.from_pem(KEY["name"], sec1).vkey == KEY["vkey"]
@@ -142,7 +145,7 @@ def ed_signer_pem() -> bytes:
 
 
 def compressed_vkey() -> str:
-    key = signer()._key.public_key()
+    key = private_key().public_key()
     point = key.public_bytes(Encoding.X962, PublicFormat.CompressedPoint)
     # The SPKI of P-256 with a compressed point: same header, shorter BIT STRING.
     spki = bytes.fromhex("3039301306072a8648ce3d020106082a8648ce3d030107032200") + point
@@ -181,7 +184,7 @@ def test_two_keys_with_one_key_id_are_refused() -> None:
     assert EcdsaP256Verifier([KEY["vkey"], KEY["vkey"]]).key_algorithm(KEY["key_id"])
     # The key hash does not cover the name: one key under two names is two
     # key ids with one hash.
-    renamed = EcdsaP256Signer("audit.example/other", signer()._key)
+    renamed = EcdsaP256Signer("audit.example/other", private_key())
     assert renamed.key_id.rpartition("+")[2] == KEY["key_id"].rpartition("+")[2]
     both = EcdsaP256Verifier([KEY["vkey"], renamed.vkey])
     assert both.key_algorithm(renamed.key_id) == "ecdsa-p256-sha256"
@@ -232,7 +235,9 @@ def test_a_signature_not_in_der_is_refused() -> None:
 def test_signatures_are_of_the_sha256_digest() -> None:
     message = b"any message"
     signature = signer().sign(message)
-    signer()._key.public_key().verify(signature, message, ec.ECDSA(hashes.SHA256()))
+    public_key = load_der_public_key(signer().public_key)
+    assert isinstance(public_key, ec.EllipticCurvePublicKey)
+    public_key.verify(signature, message, ec.ECDSA(hashes.SHA256()))
 
 
 # -- checkpoints ----------------------------------------------------------------
