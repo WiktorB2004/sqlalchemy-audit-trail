@@ -40,6 +40,14 @@ row audit and write in the same transaction.
   ``record_maintenance`` and ``arecord_maintenance`` append
   ``ledger.maintenance`` with a reason code, to explain an incarnation
   that planned work started.
+- ``prepare_checkpoint`` returns the unsigned checkpoint of a verified
+  head, a C2SP tlog-checkpoint whose origin names the chain and its
+  incarnation, holding no lock while the host signs it;
+  ``record_checkpoint`` checks the signed note against the key history and
+  the tree and appends it as ``ledger.checkpoint``, once per note. A
+  checkpoint may commit to the erasure journal of its size
+  (``LedgerJournal``, ``erasure_journal``). Async forms
+  ``aprepare_checkpoint``, ``arecord_checkpoint`` and ``aerasure_journal``.
 
 The entry body, the leaf input and the tree are described in
 ``audit_trail.ledger._entry``. Types and reason codes starting with
@@ -48,6 +56,17 @@ The entry body, the leaf input and the tree are described in
 
 from __future__ import annotations
 
+from audit_trail.ledger._anchor import (
+    CheckpointRefusedError,
+    PreparedCheckpoint,
+    RecordedCheckpoint,
+    aerasure_journal,
+    aprepare_checkpoint,
+    arecord_checkpoint,
+    erasure_journal,
+    prepare_checkpoint,
+    record_checkpoint,
+)
 from audit_trail.ledger._append import (
     LedgerBusyError,
     aappend,
@@ -60,8 +79,10 @@ from audit_trail.ledger._append import (
     record_maintenance,
 )
 from audit_trail.ledger._buffer import PendingHead, add
+from audit_trail.ledger._checkpoint import LedgerCheckpoint, checkpoint_origin
 from audit_trail.ledger._entry import (
     CHAIN_STARTED,
+    CHECKPOINT,
     CLUSTER_CHANGED,
     CONFIG_CHANGED,
     ERASED,
@@ -83,6 +104,7 @@ from audit_trail.ledger._erase import (
     change_config,
     erase,
 )
+from audit_trail.ledger._journal import JournalErasure, LedgerJournal
 from audit_trail.ledger._migrations import (
     create_ledger_sql,
     create_ledger_statements,
@@ -120,6 +142,7 @@ from audit_trail.ledger._verify_db import averify, verify
 __all__ = [
     "CHAIN_PATTERN",
     "CHAIN_STARTED",
+    "CHECKPOINT",
     "CLUSTER_CHANGED",
     "CONFIG_CHANGED",
     "ERASED",
@@ -132,19 +155,25 @@ __all__ = [
     "RECREATED",
     "TYPE_PATTERN",
     "ChainConfig",
+    "CheckpointRefusedError",
     "ConsistencyProof",
     "Entry",
     "ErasureRefusedError",
     "Head",
     "InclusionProof",
+    "JournalErasure",
     "LedgerBusyError",
+    "LedgerCheckpoint",
     "LedgerFailure",
     "LedgerFinding",
     "LedgerHead",
+    "LedgerJournal",
     "LedgerNote",
     "LedgerReport",
     "LedgerTables",
     "PendingHead",
+    "PreparedCheckpoint",
+    "RecordedCheckpoint",
     "aappend",
     "aappend_many",
     "achange_config",
@@ -152,13 +181,17 @@ __all__ = [
     "acreate_chain",
     "add",
     "aerase",
+    "aerasure_journal",
     "ainclusion_proof",
     "append",
     "append_many",
+    "aprepare_checkpoint",
+    "arecord_checkpoint",
     "arecord_maintenance",
     "averify",
     "build_ledger_tables",
     "change_config",
+    "checkpoint_origin",
     "consistency_proof",
     "create_chain",
     "create_ledger_sql",
@@ -168,10 +201,13 @@ __all__ = [
     "drop_ledger_tables",
     "entry_leaf_hash",
     "erase",
+    "erasure_journal",
     "inclusion_proof",
     "leaf_input",
     "ledger_eraser_grant_statements",
     "ledger_grant_statements",
+    "prepare_checkpoint",
+    "record_checkpoint",
     "record_maintenance",
     "verify",
 ]

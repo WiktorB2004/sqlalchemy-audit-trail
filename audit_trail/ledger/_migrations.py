@@ -95,7 +95,7 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 
 from audit_trail import _pg
 from audit_trail.integrity._commit import COMMIT_CONTEXT, SALT_LENGTH
-from audit_trail.ledger import _entry, _erase_sql, _schema
+from audit_trail.ledger import _checkpoint_sql, _entry, _erase_sql, _schema
 from audit_trail.ledger._schema import LedgerTables
 
 # With the "named" paramstyle a "%" in a name is not doubled.
@@ -750,6 +750,7 @@ def _render(template: str, tables: LedgerTables, fn: str) -> str:
         "schema_literal": tables.schema.replace("'", "''"),
         "erased": _entry.ERASED,
         "config_changed": _entry.CONFIG_CHANGED,
+        "checkpoint": _entry.CHECKPOINT,
     }
     # One pass, so an "@" in a substituted name is never read as a marker.
     return _MARKER.sub(lambda match: values[match.group(1)], template).strip()
@@ -788,6 +789,11 @@ _FUNCTIONS = (
         _schema.RECORD_MAINTENANCE_FUNCTION,
         _schema.RECORD_MAINTENANCE_ARGUMENTS,
         _RECORD_MAINTENANCE,
+    ),
+    (
+        _schema.RECORD_CHECKPOINT_FUNCTION,
+        _schema.RECORD_CHECKPOINT_ARGUMENTS,
+        _checkpoint_sql.RECORD_CHECKPOINT,
     ),
 )
 
@@ -832,12 +838,14 @@ def create_ledger_statements(tables: LedgerTables) -> list[str]:
     - ``audit_ledger_erase(chain, entry_id, reason, body)``, which ``erase``
       calls;
     - ``audit_ledger_change_config(chain, config, body)``, which
-      ``change_config`` calls.
+      ``change_config`` calls;
     - ``audit_ledger_cluster_identity()``, which reads the cluster identity;
     - ``audit_ledger_detect_restore(chain)``, which every append calls
       first (see "Restore detection");
     - ``audit_ledger_record_maintenance(chain, reason, actor)``, which
-      ``record_maintenance`` calls.
+      ``record_maintenance`` calls;
+    - ``audit_ledger_record_checkpoint(chain, body)``, which
+      ``record_checkpoint`` calls.
 
     The role that runs them owns the tables and the functions, and the
     functions write as that role; grant the application what
@@ -894,9 +902,13 @@ def ledger_grant_statements(
     """The grants an application role needs to append to the ledger and read it.
 
     ``USAGE`` on the schema, ``SELECT`` on the five tables and ``EXECUTE`` on
-    ``audit_ledger_append``. No ``INSERT``, ``UPDATE`` or ``DELETE``: the
-    role writes only through the function, so it can append new entries but
-    not change, reorder or delete existing ones. Creating a chain, changing
+    ``audit_ledger_append`` and ``audit_ledger_record_checkpoint``. No
+    ``INSERT``, ``UPDATE`` or ``DELETE``: the role writes only through the
+    functions, so it can append new entries but not change, reorder or
+    delete existing ones. The record-checkpoint function appends only a
+    ``ledger.checkpoint`` entry naming a head of the stored tree; it cannot
+    check the note's signatures, which ``record_checkpoint`` and ``verify``
+    do. Creating a chain, changing
     its config or recording maintenance needs the owner of the functions, or
     ``EXECUTE`` on ``audit_ledger_create_chain``,
     ``audit_ledger_change_config`` or ``audit_ledger_record_maintenance``
@@ -931,6 +943,7 @@ def ledger_grant_statements(
         f"GRANT USAGE ON SCHEMA {_PREPARER.quote_schema(tables.schema)} TO {grantee}",
         f"GRANT SELECT ON {names} TO {grantee}",
         f"GRANT EXECUTE ON FUNCTION {append}({_schema.APPEND_ARGUMENTS}) TO {grantee}",
+        f"GRANT EXECUTE ON FUNCTION {_record_checkpoint(tables)} TO {grantee}",
     ]
     if erase:
         statements.append(_erase_privilege(tables, grantee, grant=True))
@@ -943,7 +956,8 @@ def ledger_eraser_grant_statements(tables: LedgerTables, role: str) -> list[str]
     ``USAGE`` on the schema, ``SELECT`` on ``audit_ledger_entry`` (``erase``
     reads the entry's ``incarnation`` and ``seq`` for the receipt) and
     ``EXECUTE`` on ``audit_ledger_erase``. Nothing else: the role cannot
-    append, delete payload rows itself, or change the config. Like
+    append, record a checkpoint, delete payload rows itself, or change the
+    config. Like
     ``ledger_grant_statements``, the statements first revoke ``EXECUTE`` on
     the other functions it must not call.
 
@@ -963,6 +977,7 @@ def ledger_eraser_grant_statements(tables: LedgerTables, role: str) -> list[str]
         *_revoke_statements(tables, grantee),
         f"REVOKE EXECUTE ON FUNCTION {append}({_schema.APPEND_ARGUMENTS}) "
         f"FROM {grantee}",
+        f"REVOKE EXECUTE ON FUNCTION {_record_checkpoint(tables)} FROM {grantee}",
         f"GRANT USAGE ON SCHEMA {_PREPARER.quote_schema(tables.schema)} TO {grantee}",
         f"GRANT SELECT ON {_table(tables.entry)} TO {grantee}",
         _erase_privilege(tables, grantee, grant=True),
@@ -986,6 +1001,11 @@ def _revoke_statements(tables: LedgerTables, grantee: str) -> list[str]:
             ),
         )
     ]
+
+
+def _record_checkpoint(tables: LedgerTables) -> str:
+    name = _name(tables, _schema.RECORD_CHECKPOINT_FUNCTION)
+    return f"{name}({_schema.RECORD_CHECKPOINT_ARGUMENTS})"
 
 
 def _erase_privilege(tables: LedgerTables, grantee: str, *, grant: bool) -> str:

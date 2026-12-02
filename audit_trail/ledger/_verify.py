@@ -47,6 +47,22 @@ What it checks, per entry:
   ``ledger.maintenance`` has exactly ``incarnation``, the one it was
   appended in, and a ``reason`` code; it explains that incarnation, and an
   incarnation it does not explain is an ``UNEXPLAINED_INCARNATION`` note.
+  The ``from`` identity of ``ledger.incarnation_started`` and
+  ``ledger.cluster_changed`` must be the ``to`` of the identity entry
+  before it, when there is one (``MALFORMED_ENTRY``).
+  ``ledger.checkpoint`` has exactly a ``note`` that reads as a ledger
+  checkpoint (``MALFORMED_ENTRY``). Its origin must name the chain and the
+  incarnation the entry was appended in, its head must be in that
+  incarnation and below the entry's own ``seq``, its root must be the
+  root of the tree of its size, checked by a consistency proof from the
+  stored nodes to the tree the run rebuilt, and a journal line must state
+  the commitment of the journal of the receipts up to its size
+  (``CHECKPOINT_MISMATCH``). Given a ``verifier``, every signature of a key
+  it knows must verify (``BAD_SIGNATURE``), and given a ``key_history``,
+  each such key must be valid at the checkpoint's size (``KEY_NOT_VALID``,
+  ``KEY_COMPROMISED``). A checkpoint whose signatures were not checked,
+  for want of a verifier or of a signature by a key it knows, is an
+  ``UNCHECKED_SIGNATURES`` note.
   A ``ledger.`` type this version does not know is an ``UNKNOWN_TYPE``
   note.
 
@@ -88,11 +104,16 @@ from audit_trail.integrity._canonical import (
 )
 from audit_trail.integrity._codec import b64, is_int, parse_rfc3339, rfc3339
 from audit_trail.integrity._commit import COMMIT_CONTEXT, SALT_LENGTH
+from audit_trail.integrity._history import KeyHistory, KeyProblem
+from audit_trail.integrity._note import NoteError
+from audit_trail.integrity._sign import SignatureVerifier
 from audit_trail.integrity._verify import Status
 from audit_trail.ledger import _schema
+from audit_trail.ledger._checkpoint import LedgerCheckpoint, split_origin
 from audit_trail.ledger._entry import (
     BODY_KEYS,
     CHAIN_STARTED,
+    CHECKPOINT,
     CLUSTER_CHANGED,
     CONFIG_CHANGED,
     ERASED,
@@ -104,6 +125,7 @@ from audit_trail.ledger._entry import (
     ChainConfig,
     entry_leaf_hash,
 )
+from audit_trail.ledger._journal import JournalErasure, LedgerJournal, journal_erasure
 
 CAUSES: frozenset[str] = frozenset({NEW_CLUSTER, RECREATED, NEW_TIMELINE})
 """The causes a ``ledger.incarnation_started`` may give."""
@@ -149,6 +171,10 @@ class LedgerFailure(StrEnum):
     CONFIG_MISMATCH = "CONFIG_MISMATCH"
     TRUNCATED = "TRUNCATED"
     CHAIN_MISMATCH = "CHAIN_MISMATCH"
+    CHECKPOINT_MISMATCH = "CHECKPOINT_MISMATCH"
+    BAD_SIGNATURE = "BAD_SIGNATURE"
+    KEY_NOT_VALID = "KEY_NOT_VALID"
+    KEY_COMPROMISED = "KEY_COMPROMISED"
 
 
 class LedgerNote(StrEnum):
@@ -159,6 +185,7 @@ class LedgerNote(StrEnum):
     UNEXPLAINED_INCARNATION = "UNEXPLAINED_INCARNATION"
     CLUSTER_CHANGED = "CLUSTER_CHANGED"
     UNKNOWN_TYPE = "UNKNOWN_TYPE"
+    UNCHECKED_SIGNATURES = "UNCHECKED_SIGNATURES"
 
 
 @dataclass(frozen=True)
@@ -291,9 +318,13 @@ class Source(Protocol):
     def receipts_after(self, size: int) -> Iterable[StoredEntry]:
         """The ``ledger.erased`` entries with a ``seq`` above ``size``."""
 
-    def receipt_before(self, entry_id: uuid.UUID, seq: int) -> int | None:
-        """The lowest ``seq`` below ``seq`` of a ``ledger.erased`` entry
-        naming ``entry_id``, or ``None``."""
+    def receipts_through(self, size: int) -> Iterable[StoredEntry]:
+        """The ``ledger.erased`` entries with a ``seq`` up to ``size``, in
+        order."""
+
+    def consistency(self, old_size: int, new_size: int) -> list[bytes] | None:
+        """The consistency proof from ``old_size`` to ``new_size``, from the
+        stored nodes; ``None`` when a node it needs is missing."""
 
 
 @dataclass
@@ -305,12 +336,18 @@ class Start:
         previous: The entry before the first one read.
         config: The chain's config before the first entry read.
         config_seq: The ``seq`` of the entry that recorded it.
+        incarnation_start: The ``seq`` of the first entry of the
+            incarnation of ``previous``.
+        identity: The ``to`` identity of the last identity entry before
+            the first entry read, and that entry's ``seq``.
     """
 
     frontier: _merkle.Frontier = field(default_factory=_merkle.Frontier)
     previous: StoredEntry | None = None
     config: ChainConfig | None = None
     config_seq: int | None = None
+    incarnation_start: int = 1
+    identity: tuple[Identity, int] | None = None
 
 
 # --- the body ---------------------------------------------------------------
@@ -496,6 +533,10 @@ class ChainVerifier:
         start: The tree, previous entry and config before the first entry;
             the empty chain for a full run.
         since: The size of the earlier report's head, for a run after one.
+        verifier: Checks the signatures of checkpoints; ``None`` leaves them
+            unchecked, each an ``UNCHECKED_SIGNATURES`` note.
+        key_history: The window of each key, by chain ``seq``; a checkpoint
+            signature is judged at the checkpoint's size.
     """
 
     def __init__(
@@ -505,6 +546,9 @@ class ChainVerifier:
         source: Source,
         start: Start | None = None,
         since: int | None = None,
+        *,
+        verifier: SignatureVerifier | None = None,
+        key_history: KeyHistory | None = None,
     ) -> None:
         start = start or Start()
         self.chain = chain
@@ -529,6 +573,17 @@ class ChainVerifier:
         # seq; and the incarnations an explanation names.
         self.started: dict[int, int] = {}
         self.explained: set[int] = set()
+        self.verifier = verifier
+        self.key_history = key_history
+        self.incarnation_start = start.incarnation_start
+        self.identity = start.identity
+        # The receipts read so far, by the entry they erase (its first
+        # receipt's seq), and as journal items. Memory grows with the
+        # number of erasures only. A run after an earlier head reads the
+        # receipts before it once, when it first needs them.
+        self.erased_by: dict[uuid.UUID, int] = {}
+        self.journal: list[JournalErasure] = []
+        self.loaded = since is None
 
     # Findings.
 
@@ -624,6 +679,8 @@ class ChainVerifier:
                 "without an entry that starts it",
                 entry,
             )
+        if entry.incarnation != previous.incarnation:
+            self.incarnation_start = entry.seq
 
     def _leaf(self, entry: StoredEntry) -> None:
         try:
@@ -790,9 +847,16 @@ class ChainVerifier:
                 entry,
             )
             return
+        if self.since is not None and target_seq <= self.since:
+            # It may have been erased before the earlier head.
+            self.load_before()
+        first = self.erased_by.get(target_id)
+        self.erased_by.setdefault(target_id, entry.seq)
+        item = journal_erasure(entry)
+        if item is not None:
+            self.journal.append(item)
         problems: list[str] = []
         target = self.source.entry(target_seq) if 1 <= target_seq < entry.seq else None
-        first = None
         if target is None:
             problems.append(f"names no earlier entry at seq {target_seq}")
         else:
@@ -811,7 +875,6 @@ class ChainVerifier:
                 problems.append("erases an entry that had no payload")
             if target.payload:
                 problems.append("its target still has payload rows")
-            first = self.source.receipt_before(target_id, entry.seq)
             if first is not None:
                 problems.append(
                     f"erases an entry the receipt at seq {first} erased already"
@@ -835,16 +898,45 @@ class ChainVerifier:
             entry_id=target_id,
         )
 
+    def load_before(self) -> None:
+        """Read the receipts up to the earlier head, once."""
+        if self.loaded:
+            return
+        self.loaded = True
+        assert self.since is not None
+        for receipt in self.source.receipts_through(self.since):
+            attributes = receipt.attributes
+            target_id = _uuid(
+                attributes.get("entry_id") if isinstance(attributes, dict) else None
+            )
+            if target_id is not None:
+                seq = self.erased_by.get(target_id, receipt.seq)
+                self.erased_by[target_id] = min(seq, receipt.seq)
+            item = journal_erasure(receipt)
+            if item is not None:
+                self.journal.append(item)
+
     def _rule_of(
         self, entry: StoredEntry, attributes: Mapping[str, Any], keys: set[str]
     ) -> str | None:
         """The rule restore detection applies from the attributes' ``from``
         identity to their ``to``; ``None``, after failing the entry, when
-        the attributes are not ``keys`` with two identities."""
+        the attributes are not ``keys`` with two identities.
+
+        The ``from`` identity must be the ``to`` of the identity entry
+        before, when the run knows one."""
         if set(attributes) == keys:
             old = _identity(attributes["from"])
             new = _identity(attributes["to"])
             if old is not None and new is not None:
+                if self.identity is not None and old != self.identity[0]:
+                    self.fail(
+                        LedgerFailure.MALFORMED_ENTRY,
+                        f"a {entry.type} entry whose from identity is not the to "
+                        f"identity of the entry at seq {self.identity[1]}",
+                        entry,
+                    )
+                self.identity = (new, entry.seq)
                 return _rule(old, new) or "none"
         self.fail(
             LedgerFailure.MALFORMED_ENTRY,
@@ -920,6 +1012,112 @@ class ChainVerifier:
             )
             return
         self.explained.add(named)
+
+    def check_checkpoint(self, entry: StoredEntry, body: Body) -> None:
+        attributes = body.value["attributes"]
+        note = attributes.get("note")
+        if set(attributes) != {"note"} or not isinstance(note, str):
+            self.fail(
+                LedgerFailure.MALFORMED_ENTRY,
+                f"a {CHECKPOINT} entry whose attributes are not a note",
+                entry,
+            )
+            return
+        try:
+            checkpoint = LedgerCheckpoint.from_note(note)
+        except NoteError as exc:
+            self.fail(
+                LedgerFailure.MALFORMED_ENTRY,
+                f"a {CHECKPOINT} entry whose note is not a checkpoint: {exc}",
+                entry,
+            )
+            return
+        _host, chain, incarnation = split_origin(checkpoint.origin)
+        size = checkpoint.size
+        problems: list[str] = []
+        if chain != self.chain:
+            problems.append(f"names chain {chain!r}")
+        if incarnation != entry.incarnation:
+            problems.append(
+                f"names incarnation {incarnation}, not the one it was appended "
+                f"in, {entry.incarnation}"
+            )
+        elif size < self.incarnation_start:
+            problems.append(
+                "names a head from before its incarnation started at seq "
+                f"{self.incarnation_start}"
+            )
+        if size >= entry.seq:
+            problems.append(f"names size {size}, not below its own seq")
+        else:
+            if not self.tree_broken:
+                new_size = self.frontier.size
+                path = self.source.consistency(size, new_size)
+                if path is None or not _merkle.verify_consistency(
+                    size,
+                    new_size,
+                    checkpoint.root,
+                    _merkle.root(self.frontier),
+                    path,
+                ):
+                    problems.append(
+                        f"states a root that is not the chain's at size {size}"
+                    )
+            if checkpoint.journal is not None:
+                self.load_before()
+                journal = LedgerJournal(
+                    self.chain,
+                    size,
+                    tuple(i for i in self.journal if i.receipt <= size),
+                )
+                if journal.commitment != checkpoint.journal:
+                    problems.append(
+                        "commits to another journal than the receipts up to "
+                        f"size {size}"
+                    )
+        if problems:
+            self.fail(
+                LedgerFailure.CHECKPOINT_MISMATCH,
+                "the checkpoint " + "; ".join(problems),
+                entry,
+            )
+        self._signatures(entry, checkpoint)
+
+    def _signatures(self, entry: StoredEntry, checkpoint: LedgerCheckpoint) -> None:
+        if self.verifier is None:
+            self.note(
+                LedgerNote.UNCHECKED_SIGNATURES,
+                "the checkpoint's signatures were not checked: verify was given "
+                "no verifier",
+                entry,
+            )
+            return
+        try:
+            key_ids = checkpoint.verify(self.verifier)
+        except NoteError as exc:
+            if exc.reason == "UNKNOWN_KEY":
+                self.note(
+                    LedgerNote.UNCHECKED_SIGNATURES,
+                    "the checkpoint has no signature by a key the verifier knows",
+                    entry,
+                )
+            elif exc.reason == "BAD_SIGNATURE":
+                self.fail(LedgerFailure.BAD_SIGNATURE, str(exc), entry)
+            else:
+                self.fail(LedgerFailure.MALFORMED_ENTRY, str(exc), entry)
+            return
+        if self.key_history is None:
+            return
+        for key_id in key_ids:
+            found = self.key_history.check(key_id, checkpoint.size)
+            if found is not None:
+                problem, detail = found
+                kind = (
+                    LedgerFailure.KEY_COMPROMISED
+                    if problem is KeyProblem.COMPROMISED
+                    else LedgerFailure.KEY_NOT_VALID
+                )
+                self.fail(kind, f"the checkpoint's signature: {detail}", entry)
 
     # The end.
 
@@ -1019,6 +1217,7 @@ ENTRY_CHECKS: dict[str, EntryCheck] = {
     INCARNATION_STARTED: ChainVerifier.check_incarnation_started,
     CLUSTER_CHANGED: ChainVerifier.check_cluster_changed,
     MAINTENANCE: ChainVerifier.check_maintenance,
+    CHECKPOINT: ChainVerifier.check_checkpoint,
 }
 """The checks of the package's own entry types, by type. A ``ledger.`` type
 missing here is an ``UNKNOWN_TYPE`` note."""
