@@ -35,9 +35,9 @@ if TYPE_CHECKING:
         Page,
         RelationshipLabels,
         TransactionHeader,
-        Visibility,
     )
     from audit_trail.serialization import Pseudonymized
+    from audit_trail.visibility import UNRESTRICTED, TypeRule, Visibility
     from audit_trail.writer import AuditWriteError
 
 try:
@@ -76,7 +76,9 @@ _LAZY = {
     "Severity": "events",
     "Target": "config",
     "TransactionHeader": "query",
-    "Visibility": "query",
+    "TypeRule": "visibility",
+    "UNRESTRICTED": "visibility",
+    "Visibility": "visibility",
     "check_models": "checks",
     "event": "events",
 }
@@ -103,6 +105,7 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "ALL_HISTORY",
+    "UNRESTRICTED",
     "AccessCount",
     "ActivityData",
     "ActivityDetail",
@@ -132,6 +135,7 @@ __all__ = [
     "Severity",
     "Target",
     "TransactionHeader",
+    "TypeRule",
     "Visibility",
     "__version__",
     "check_models",

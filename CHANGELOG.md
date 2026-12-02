@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `Visibility` exclusions and per-type rules, in a new module `audit_trail.visibility` (`Visibility` moved there; `audit_trail.query` and `audit_trail` still export the same class). `exclude_object_types` and `exclude_verbs` hide the rows whose column is one of their values; unlike the allowlists they never hide a row whose column is `NULL`. `types={object_type: TypeRule(verbs=..., exclude_verbs=..., hidden_fields=...)}` adds rules for one object type on top of the global ones: `verbs` is an allowlist, so a verb added later stays hidden for that type until it is listed, and a rule only ever hides more. All row rules are one SQL condition, as before, in `list_groups`, `get`, `object_history`, `related`, `access_summary`, their async forms and `LabelResolver.resolve`. New fields `hidden_fields`, `hidden_header_fields` (header field names, `meta` or `meta.<key>`, others refused with `ValueError`) and `mark_hidden`. `Visibility.narrow(other)` combines two into one that shows only what both show: allowlists intersect, globally and per type, exclusions and hidden fields add up, `mark_hidden` is set when either sets it. `UNRESTRICTED`, exported from `audit_trail`, restricts nothing and is returned unchanged by `narrow`; `Visibility.NOTHING` allows no entry. A `str` passed for any collection field is refused with `TypeError`
+
 ## 0.6.0 - 2026-12-02
 
 ### Changed

@@ -69,6 +69,8 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Mapper, Session, registry
 
+    from audit_trail.visibility import Visibility
+
 __all__ = [
     "ALL_HISTORY",
     "AccessCount",
@@ -88,6 +90,17 @@ __all__ = [
     "Visibility",
     "changed_fields",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    # `Visibility` lives in `audit_trail.visibility`, which imports this
+    # module's helpers; it is re-exported here on first use.
+    if name == "Visibility":
+        from audit_trail.visibility import Visibility
+
+        return Visibility
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _CUSTOM_PLAN = text("SET LOCAL plan_cache_mode = 'force_custom_plan'")
 
@@ -182,58 +195,6 @@ class Cursor(NamedTuple):
             raise ValueError(f"malformed cursor: {token!r}") from exc
         _check_cursor(cursor)
         return cursor
-
-
-@dataclass(frozen=True)
-class Visibility:
-    """What the caller may see; applied to every row the query returns.
-
-    The library knows nothing about the host's permissions: the host builds a
-    ``Visibility`` from its own rules. It restricts both which transactions
-    are listed and which of their entries a group shows.
-
-    Each field is a set of allowed values. ``None`` means no restriction; an
-    empty collection allows nothing. A row whose column is ``NULL`` never
-    passes a restriction that is set, so access control fails closed: with
-    ``scope_ids={"t1"}``, entries without a scope are hidden.
-
-    Attributes:
-        object_types: Allowed ``object_type`` values.
-        verbs: Allowed ``verb`` values.
-        scope_ids: Allowed ``scope_id`` values.
-
-    Raises:
-        TypeError: A field is a ``str`` instead of a collection of them.
-    """
-
-    object_types: Collection[str] | None = None
-    verbs: Collection[str] | None = None
-    scope_ids: Collection[str] | None = None
-
-    def __post_init__(self) -> None:
-        _check_collection(self.object_types, "object_types")
-        _check_collection(self.verbs, "verbs")
-        _check_collection(self.scope_ids, "scope_ids")
-
-    def predicate(self, table: Table) -> ColumnElement[bool]:
-        """Return the SQL condition on ``audit_activity`` rows.
-
-        Args:
-            table: The ``audit_activity`` table.
-
-        Returns:
-            The condition; ``true()`` when nothing is restricted.
-        """
-        conditions = [
-            condition
-            for condition in (
-                _member_of(table.c.object_type, self.object_types),
-                _member_of(table.c.verb, self.verbs),
-                _member_of(table.c.scope_id, self.scope_ids),
-            )
-            if condition is not None
-        ]
-        return and_(*conditions) if conditions else true()
 
 
 @dataclass(frozen=True)
