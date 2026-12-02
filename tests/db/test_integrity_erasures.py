@@ -18,13 +18,14 @@ from typing import Any
 import pytest
 from sqlalchemy import Engine, MetaData, text
 from sqlalchemy.ext.asyncio import AsyncEngine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from audit_trail import (
     AuditContext,
     Audited,
     AuditEvent,
     AuditOptions,
+    AuditTrail,
     Severity,
     event,
     migrations,
@@ -36,6 +37,7 @@ from audit_trail.integrity import (
     KeyHistory,
     KeyWindow,
     NoteError,
+    UncommittedRow,
     aerasure_journal,
     aexport_checkpoint,
     areapply_erasures,
@@ -396,6 +398,245 @@ def test_since_limits_the_journal(env: Env, models: Models) -> None:
         journal_of(env, since=datetime(2026, 1, 1))
 
 
+def test_a_version_1_journal_from_0_5_0_still_verifies_and_reapplies(
+    env: Env, models: Models
+) -> None:
+    # A journal of 0.5.0 is the version 1 form of the same scrubs, and its
+    # checkpoint commits to that form.
+    last_good = export(env)
+    sequences = backup(env)
+    scrub_doc(env, models)
+    seal(env)
+    old = replace(journal_of(env), version=1)
+    checkpoint = export(env, journal=old)
+    note, journal_text = checkpoint.to_note(), old.to_json()
+    assert '"uncommitted"' not in journal_text
+    assert journal_text.endswith('"v":1}')
+    assert checkpoint.journal == old.commitment
+    assert run(env, checkpoints=[note], verifier=KEYS).failures == []
+
+    restore(env, sequences)
+    with env.engine.connect() as conn:
+        declare_fork(
+            conn, env.trail.tables, last_good, reason="restored", signer=SEALER
+        )
+    result = reapply(env, journal_text, note, include_uncommitted=True)
+    assert result.activity_rows > 0
+    assert (result.outside, result.missing, result.mismatched) == ((), (), ())
+    assert result.uncommitted == ()
+    assert is_erased(env)
+    # The version 2 journal of the same scrubs does not match the checkpoint.
+    with pytest.raises(JournalRefusedError, match="another erasure journal"):
+        reapply(env, replace(old, version=2), note)
+
+
+# -- rows without commitments ----------------------------------------------------
+
+
+@pytest.fixture
+def upgraded(engine: Engine, schema: str, models: Models) -> Iterator[Env]:
+    """An install upgraded to integrity, with rows written before it.
+
+    Documents 1 and 3 were written before integrity was added, so their
+    rows have no commitments and a ``NULL`` ``xid``; document 1 was edited
+    since, and document 2 written, with integrity. Everything is sealed.
+    """
+    old = make_env(engine, schema, events=[JournalEvent], severities=Severity)
+    try:
+        write_doc(old, models, 1)
+        write_doc(old, models, 3)
+        with engine.begin() as conn:
+            migrations.add_integrity(conn, old.trail.tables)
+    finally:
+        old.trail.dispose()
+    trail = AuditTrail(
+        engine,
+        schema=schema,
+        events=[JournalEvent],
+        severities=Severity,
+        integrity=Integrity(),
+        allow_scrub=True,
+    )
+    factory = sessionmaker(engine)
+    trail.install(factory)
+    built = Env(engine, trail, factory)
+    with engine.begin() as conn:
+        migrations.write_genesis(conn, trail.tables, signer=SEALER)
+    write_doc(built, models, 2)
+    with trail.context(ANN), factory() as session:
+        doc = session.get(models.Doc, 1)
+        assert doc is not None
+        doc.title = "Edited with integrity"
+        session.commit()
+    seal(built)
+    yield built
+    trail.dispose()
+
+
+def uncommitted_of(journal: ErasureJournal) -> list[UncommittedRow]:
+    return [row for erasure in journal.erasures for row in erasure.uncommitted]
+
+
+def reapplied_payloads(env: Env) -> list[Any]:
+    return [
+        r["data"]["payload"]
+        for r in env.activities()
+        if r["verb"] == "audit.scrubbed"
+        and r["data"]["payload"].get("reason") == "audit.restore_reapply"
+    ]
+
+
+def test_a_scrub_lists_the_rows_it_could_not_stamp(
+    upgraded: Env, models: Models
+) -> None:
+    upgraded.trail.scrub("Doc", object_id_for(models.Doc, 3), reason="retention")
+    (record,) = [r for r in upgraded.activities() if r["verb"] == "audit.scrubbed"]
+    payload = record["data"]["payload"]
+    old = sorted(r["id"] for r in doc_rows(upgraded) if r["xid"] is None)
+    doc3 = [
+        r["id"]
+        for r in doc_rows(upgraded)
+        if r["object_id"] == object_id_for(models.Doc, 3)
+        and r["verb"] != "audit.scrubbed"
+    ]
+    assert payload["activity_rows"] == len(doc3) == 3
+    assert payload["stamped_activity_rows"] == 0
+    assert payload["uncommitted"] == {"activity": [[i, None] for i in sorted(doc3)]}
+    assert set(doc3) <= set(old)
+
+    journal = journal_of(upgraded)
+    (erasure,) = journal.erasures
+    assert erasure.rows == ()
+    assert erasure.reasons == ("retention",)
+    assert [(r.table, r.id, r.xid) for r in erasure.uncommitted] == [
+        ("activity", i, None) for i in sorted(doc3)
+    ]
+    assert all(r.groups == ("changes", "label", "payload") for r in erasure.uncommitted)
+
+
+def test_an_upgraded_install_gets_its_erasures_back_after_a_restore(
+    upgraded: Env, models: Models
+) -> None:
+    env = upgraded
+    last_good = export(env)
+    sequences = backup(env)
+    env.trail.scrub("Doc", object_id_for(models.Doc, 3), reason="legal_request")
+    seal(env)
+    assert set(labels_of(env, models, 3)) == {None}
+    journal = journal_of(env)
+    assert len(uncommitted_of(journal)) == journal.rows == 3
+    checkpoint = export(env, journal=journal)
+    note, journal_text = checkpoint.to_note(), journal.to_json()
+    assert run(env, checkpoints=[note], verifier=KEYS).failures == []
+
+    restore(env, sequences)
+    assert None not in labels_of(env, models, 3)
+    with env.engine.connect() as conn:
+        declare_fork(
+            conn, env.trail.tables, last_good, reason="restored", signer=SEALER
+        )
+    # Without the flag they are left alone, and listed.
+    result = reapply(env, journal_text, note)
+    assert sorted(r.id for r in result.outside) == sorted(
+        r.id for r in uncommitted_of(journal)
+    )
+    assert (result.activity_rows, result.uncommitted) == (0, ())
+    assert None not in labels_of(env, models, 3)
+
+    result = reapply(env, journal_text, note, include_uncommitted=True)
+    assert (result.outside, result.missing, result.mismatched) == ((), (), ())
+    assert len(result.uncommitted) == result.activity_rows == 3
+    assert set(labels_of(env, models, 3)) == {None}
+    (payload,) = reapplied_payloads(env)
+    assert payload["reapplies"]["uncommitted"] is True
+    assert payload["reapplies"]["reasons"] == ["legal_request"]
+    assert payload["stamped_activity_rows"] == 0
+    assert len(payload["uncommitted"]["activity"]) == 3
+
+    seal(env)
+    report = run(env, checkpoints=[last_good.to_note(), note], verifier=KEYS)
+    assert report.failures == []
+    # A journal taken now lists them for the next restore, with the reason.
+    later = journal_of(env)
+    assert {(r.table, r.id) for r in uncommitted_of(later)} == {
+        (r.table, r.id) for r in uncommitted_of(journal)
+    }
+    assert {r for e in later.erasures for r in e.reasons} == {"legal_request"}
+
+    again = reapply(env, journal_text, note, include_uncommitted=True)
+    assert (again.activity_rows, again.uncommitted) == (0, ())
+    assert again.already_erased == journal.rows
+
+
+def test_a_mixed_scrub_is_reapplied_whole(upgraded: Env, models: Models) -> None:
+    env = upgraded
+    last_good = export(env)
+    sequences = backup(env)
+    scrub_doc(env, models)
+    seal(env)
+    journal = journal_of(env)
+    stamped = journal.rows - len(uncommitted_of(journal))
+    tables = {(r.table, r.groups) for r in uncommitted_of(journal)}
+    assert tables == {
+        ("activity", ("changes", "label", "payload")),
+        ("activity", ("actor",)),
+        ("transaction", ("actor",)),
+    }
+    # Each scrub erased rows with commitments and rows without.
+    assert all(e.rows and e.uncommitted for e in journal.erasures)
+    checkpoint = export(env, journal=journal)
+    restore(env, sequences)
+    with env.engine.connect() as conn:
+        declare_fork(
+            conn, env.trail.tables, last_good, reason="restored", signer=SEALER
+        )
+    result = reapply(env, journal, checkpoint, include_uncommitted=True)
+    assert (result.outside, result.missing, result.mismatched) == ((), (), ())
+    assert len(result.uncommitted) == journal.rows - stamped
+    assert set(labels_of(env, models, 1)) == {None}
+    transactions = [t for t in env.transactions() if t["actor_id"] == "ann"]
+    assert transactions
+    assert all(t["actor_label"] is None for t in transactions)
+    assert all(
+        "actor_label" not in r["data"]["context"]
+        for r in env.activities()
+        if r["actor_id"] == "ann"
+    )
+    flags = sorted(
+        bool(p["reapplies"].get("uncommitted")) for p in reapplied_payloads(env)
+    )
+    assert flags == [False, False, True, True]
+    seal(env)
+    assert run(env, checkpoints=[checkpoint.to_note()], verifier=KEYS).failures == []
+
+
+def test_an_uncommitted_row_that_changed_is_left_alone(
+    upgraded: Env, models: Models
+) -> None:
+    env = upgraded
+    last_good = export(env)
+    sequences = backup(env)
+    env.trail.scrub("Doc", object_id_for(models.Doc, 3))
+    journal = journal_of(env)
+    checkpoint = export(env, journal=journal)
+    restore(env, sequences)
+    with env.engine.connect() as conn:
+        declare_fork(
+            conn, env.trail.tables, last_good, reason="restored", signer=SEALER
+        )
+    first, second, third = sorted(uncommitted_of(journal), key=lambda r: r.id)
+    activity = env.trail.tables.activity
+    with env.engine.begin() as conn:
+        conn.execute(
+            activity.update().where(activity.c.id == first.id).values(xid=1234)
+        )
+        conn.execute(activity.delete().where(activity.c.id == second.id))
+    result = reapply(env, journal, checkpoint, include_uncommitted=True)
+    assert result.mismatched == (first,)
+    assert result.missing == (second,)
+    assert (result.uncommitted, result.activity_rows) == ((third,), 1)
+
+
 # -- refusals --------------------------------------------------------------------
 
 
@@ -556,7 +797,12 @@ async def test_the_async_forms(
             conn, tables, signer=SEALER, journal=journal
         )
         result = await areapply_erasures(
-            conn, tables, journal, checkpoint=checkpoint, verifier=KEYS
+            conn,
+            tables,
+            journal,
+            checkpoint=checkpoint,
+            verifier=KEYS,
+            include_uncommitted=True,
         )
     assert result.already_erased == journal.rows
 
