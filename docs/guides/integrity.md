@@ -419,7 +419,7 @@ python -m audit_trail.integrity verify-bundle audit-2026-q1.zip \
 
 - `--keys` names a file of verifier keys, one per line, as `Ed25519Signer.vkey` and `EcdsaP256Signer.vkey` give them (`<name>+<key hash>+<base64>`); blank lines and lines starting with `#` are skipped.
 - `--checkpoint` names a file holding one checkpoint note; give it once per checkpoint.
-- `--key-history` names a JSON file `{key_id: {"valid_from": n, "retired_at": n or null, "compromised_from": n or null}}`, the form of `history` in a bundle's `keys.json`. `KeyHistory.to_json()` writes it.
+- `--key-history` names a JSON file `{key_id: {"valid_from": n, "retired_at": n or null, "compromised_from": n or null}}`, the form of `history` in a bundle's `keys.json`. `KeyHistory.to_json()` writes it, and `KeyHistory.from_json()` reads it back.
 - `--retention SEV=DAYS`, once per severity, and `--transaction-retention DAYS` give the retention `drop_expired()` runs with, as `verify_bundle(retention=..., transaction_retention=...)`, so that a partition retired inside it fails with `RETIRED_EARLY`. `SEV` is the integer severity; `DAYS` is a number of days (fractions allowed) or, for `--retention`, `KEEP`, kept forever as `maintenance.KEEP`. A severity not given is not checked, and the transaction table expires with the shortest retention given, as in `drop_expired()`. `--transaction-retention` alone checks only the transaction table.
 - `--manifest-sha256`, `--system-severity` and `--require-signatures` are `verify_bundle()`'s arguments; `--require-anchor` fails a bundle that no trusted checkpoint anchors; `--json` prints the report as JSON.
 
