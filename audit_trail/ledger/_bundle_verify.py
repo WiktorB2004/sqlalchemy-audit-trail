@@ -97,7 +97,7 @@ from audit_trail.ledger._verify import (
     read_body,
     read_timestamp,
     reapplies,
-    signature_problem,
+    trust_problem,
 )
 
 _MAX_LEVEL = 63
@@ -930,16 +930,16 @@ class _Run:
         """Whether a checkpoint's signatures let it be used."""
         checkpoint = item.checkpoint
         options = self.options
-        if not checkpoint.signatures:
-            if options.require_signatures:
-                fail(LedgerFailure.BAD_SIGNATURE, "an unsigned checkpoint")
-                return False
-            return item.given
-        problem = signature_problem(checkpoint, options.verifier, options.key_history)
+        problem = trust_problem(
+            checkpoint,
+            options.verifier,
+            options.key_history,
+            require_signatures=options.require_signatures,
+        )
         if problem is not None:
             fail(*problem)
             return False
-        return True
+        return item.given or bool(checkpoint.signatures)
 
     # The manifest.
 

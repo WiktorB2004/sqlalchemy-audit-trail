@@ -1006,6 +1006,40 @@ def test_verify_since_still_checks_the_checkpoints_given(
     assert findings(report) == [(LedgerNote.UNANCHORED_TAIL, 15)]
 
 
+def test_verify_can_require_signatures(
+    engine: Engine, tables: LedgerTables, chain: None
+) -> None:
+    """With ``require_signatures``, a checkpoint given must be signed by a
+    key the verifier knows, as ``verify_bundle`` requires; a recorded
+    ``ledger.checkpoint`` entry is not relied on, so stays a note."""
+    signed = signed_head(engine=engine, tables=tables)
+    unsigned = LedgerCheckpoint(signed.origin, signed.size, signed.root)
+    unknown = unsigned.signed([OTHER])
+    forged(engine, tables, unsigned.text)
+    strict = {"verifier": KEYS, "key_history": HISTORY, "require_signatures": True}
+    report = run(engine, tables, checkpoints=[unsigned], **strict)
+    assert report.anchor is ledger.Anchor.UNANCHORED
+    assert findings(report) == [
+        (LedgerFailure.BAD_SIGNATURE, 14),
+        (LedgerNote.UNCHECKED_SIGNATURES, 15),
+    ]
+    report = run(engine, tables, checkpoints=[unknown], **strict)
+    assert report.anchor is ledger.Anchor.UNANCHORED
+    assert (LedgerFailure.UNKNOWN_KEY, 14) in findings(report)
+    report = run(engine, tables, checkpoints=[signed], **strict)
+    assert report.anchor is ledger.Anchor.ANCHORED
+    assert findings(report) == [
+        (LedgerNote.UNCHECKED_SIGNATURES, 15),
+        (LedgerNote.UNANCHORED_TAIL, 15),
+    ]
+    # Without it, the unsigned one is taken on the caller's word.
+    report = run(engine, tables, checkpoints=[unsigned], verifier=KEYS)
+    assert report.anchor is ledger.Anchor.ANCHORED
+    assert not report.failures
+    with pytest.raises(ValueError, match="require_signatures needs a verifier"):
+        run(engine, tables, require_signatures=True)
+
+
 # --- async ------------------------------------------------------------------
 
 
@@ -1051,3 +1085,33 @@ async def test_async_forms(
         )
     assert report.anchor is ledger.Anchor.ANCHORED
     assert findings(report) == [(LedgerNote.UNANCHORED_TAIL, 15)]
+
+
+async def test_async_verify_can_require_signatures(
+    async_engine: AsyncEngine, engine: Engine, tables: LedgerTables, chain: None
+) -> None:
+    signed = signed_head(engine=engine, tables=tables)
+    unsigned = LedgerCheckpoint(signed.origin, signed.size, signed.root)
+    async with async_engine.connect() as conn:
+        refused = await ledger.averify(
+            conn,
+            tables,
+            CHAIN,
+            checkpoints=[unsigned],
+            verifier=KEYS,
+            require_signatures=True,
+        )
+        anchored = await ledger.averify(
+            conn,
+            tables,
+            CHAIN,
+            checkpoints=[signed],
+            verifier=KEYS,
+            require_signatures=True,
+        )
+        with pytest.raises(ValueError, match="require_signatures needs a verifier"):
+            await ledger.averify(conn, tables, CHAIN, require_signatures=True)
+    assert refused.anchor is ledger.Anchor.UNANCHORED
+    assert findings(refused) == [(LedgerFailure.BAD_SIGNATURE, 14)]
+    assert anchored.anchor is ledger.Anchor.ANCHORED
+    assert clean(anchored)

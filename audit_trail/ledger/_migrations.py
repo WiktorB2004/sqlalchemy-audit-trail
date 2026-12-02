@@ -1159,6 +1159,44 @@ def ledger_eraser_grant_statements(tables: LedgerTables, role: str) -> list[str]
     ]
 
 
+def ledger_reader_grant_statements(tables: LedgerTables, role: str) -> list[str]:
+    """The grants of a read-only role, such as a verifier or an auditor.
+
+    ``USAGE`` on the schema and ``SELECT`` on the five tables: enough for
+    ``verify``, the proofs, ``prepare_checkpoint``, ``erasure_journal`` and
+    ``export_bundle``, which only read. Nothing else: the role cannot
+    append, record a checkpoint or a bundle manifest, erase, create a chain
+    or change its config, or write a row itself. Like
+    ``ledger_grant_statements``, the statements first revoke ``EXECUTE`` on
+    every ledger function, and every privilege on the five tables, which
+    default privileges may have granted.
+
+    Run them as the owner of the ledger tables, after
+    ``create_ledger_tables``.
+
+    Args:
+        tables: The ledger tables.
+        role: The read-only role.
+
+    Returns:
+        The statements, without trailing semicolons.
+    """
+    grantee = _PREPARER.quote(role)
+    names = ", ".join(_table(table) for table in _tables(tables))
+    append = _name(tables, _schema.APPEND_FUNCTION)
+    return [
+        *_revoke_statements(tables, grantee),
+        f"REVOKE EXECUTE ON FUNCTION {append}({_schema.APPEND_ARGUMENTS}) "
+        f"FROM {grantee}",
+        f"REVOKE EXECUTE ON FUNCTION {_record_checkpoint(tables)} FROM {grantee}",
+        f"REVOKE EXECUTE ON FUNCTION {_record_bundle_manifest(tables)} FROM {grantee}",
+        _erase_privilege(tables, grantee, grant=False),
+        f"REVOKE ALL ON {names} FROM {grantee}",
+        f"GRANT USAGE ON SCHEMA {_PREPARER.quote_schema(tables.schema)} TO {grantee}",
+        f"GRANT SELECT ON {names} TO {grantee}",
+    ]
+
+
 def _revoke_statements(tables: LedgerTables, grantee: str) -> list[str]:
     """Revoke the functions no role but the owner calls."""
     return [

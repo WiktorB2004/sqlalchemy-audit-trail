@@ -665,6 +665,67 @@ def test_verify_fails_a_restore_under_an_untrusted_checkpoint(
     ]
 
 
+def forge_restore(
+    engine: Engine, tables: LedgerTables, history: History, note: str
+) -> tuple[int, int]:
+    """Record the restore, then forge a second ``ledger.restored`` entry
+    whose checkpoint is ``note``; the seqs of both."""
+    restore(engine, tables, history)
+    recorded = record_restore(engine, tables, history, proof=())
+    with engine.connect() as conn:
+        attributes = dict(entry_at(conn, tables, recorded.seq).attributes)
+    with engine.begin() as conn:
+        forged = forge(
+            conn,
+            tables,
+            Entry(
+                ledger.RESTORED,
+                attributes={**attributes, "checkpoint": note, "incarnation": 3},
+            ),
+            incarnation=3,
+        )
+    return recorded.seq, forged
+
+
+def test_verify_can_require_a_trusted_signature_on_a_restore(
+    engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    """A restore's checkpoint signed only by a key the verifier does not
+    know is noted without a key history; with ``require_signatures`` it
+    fails, as ``verify_bundle(require_signatures=True)`` fails it."""
+    note = history.checkpoint.signed([OTHER]).to_note()
+    recorded, forged = forge_restore(engine, tables, history, note)
+    with engine.connect() as conn:
+        noted = ledger.verify(conn, tables, CHAIN, verifier=KEYS)
+        required = ledger.verify(
+            conn, tables, CHAIN, verifier=KEYS, require_signatures=True
+        )
+    assert not noted.failures
+    assert (LedgerNote.UNCHECKED_SIGNATURES, forged) in [
+        (n.kind, n.seq) for n in noted.notes
+    ]
+    assert [(f.kind, f.seq) for f in required.failures] == [
+        (LedgerFailure.RESTORE_MISMATCH, forged)
+    ]
+    assert "no signature by a key the verifier knows" in required.failures[0].detail
+    # The restore record_restore recorded, under a signed checkpoint, passes.
+    assert recorded not in {f.seq for f in required.failures}
+
+
+async def test_async_verify_can_require_a_trusted_signature_on_a_restore(
+    async_engine: AsyncEngine, engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    unsigned = history.checkpoint.to_note()
+    _recorded, forged = forge_restore(engine, tables, history, unsigned)
+    async with async_engine.connect() as conn:
+        report = await ledger.averify(
+            conn, tables, CHAIN, verifier=KEYS, require_signatures=True
+        )
+    assert [(f.kind, f.seq) for f in report.failures] == [
+        (LedgerFailure.RESTORE_MISMATCH, forged)
+    ]
+
+
 def test_verify_fails_a_re_applied_receipt_outside_the_journal(
     engine: Engine, tables: LedgerTables, history: History
 ) -> None:
