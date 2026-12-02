@@ -85,6 +85,32 @@ After a `pg_restore`, the tables must be owned by `audit_maintenance` again, and
 
 Nobody gets `UPDATE` or `DELETE` on `audit_seal_block`. The maintenance role owns it, like the audit tables, so it could change both: run the sealer under its own role, and see the [limitations](../limitations.md#tamper-evidence) for what a table owner or superuser can still do.
 
+## The evidence ledger
+
+The [evidence ledger](ledger.md) has its own tables and `SECURITY DEFINER` functions, which run as the role that owns them. Run `create_ledger_tables()` as that role, such as `audit_maintenance`, in a schema it owns and where no other role has `CREATE`; it refuses ledger tables owned by another role. Then grant the other roles what the package lists, as the owner, and again after each upgrade that runs `create_ledger_tables()`:
+
+```python
+from sqlalchemy import text
+
+from audit_trail import ledger
+
+tables = ledger.build_ledger_tables(schema="audit")
+with owner_engine.begin() as conn:
+    for statement in (
+        *ledger.ledger_grant_statements(tables, "app_user"),
+        *ledger.ledger_eraser_grant_statements(tables, "ledger_eraser"),
+    ):
+        conn.execute(text(statement))
+```
+
+| Role | May | May not |
+|---|---|---|
+| the owner (`audit_maintenance`) | everything: `create_chain()`, `change_config()`, `record_maintenance()`, `record_restore()`, and what the others may | (owner of the tables and functions) |
+| `app_user`, with `ledger_grant_statements()` | `append()`, `append_many()`, `add()`, `record_checkpoint()`, `record_bundle_manifest()`, and every read: `verify()`, proofs, `prepare_checkpoint()`, `erasure_journal()`, `export_bundle()` | insert, update or delete rows; write a `ledger.` entry other than a checkpoint or bundle manifest; erase; create a chain or change its config |
+| `ledger_eraser`, with `ledger_eraser_grant_statements()` | `erase()` | append, record a checkpoint, delete payload rows itself, change the config |
+
+`ledger_grant_statements(tables, "app_user", erase=True)` lets the application erase instead of a separate role. Both helpers revoke `EXECUTE` on the functions the role must not call, in case `ALTER DEFAULT PRIVILEGES` granted it. A read-only verifier needs only `USAGE` on the schema and `SELECT` on the five `audit_ledger_*` tables.
+
 ## Using two roles from Python
 
 Each role gets its own engine and `AuditTrail`, with the same `schema`, severities and indexes:
