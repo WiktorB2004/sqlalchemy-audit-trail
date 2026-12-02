@@ -266,7 +266,14 @@ REVOKES = [
     "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_record_restore(text, text, text, "
     'bigint, bigint, bytea, text, text) FROM "app user"',
 ]
+TABLES = (
+    "ev.audit_ledger_state, ev.audit_ledger_entry, ev.audit_ledger_payload, "
+    "ev.audit_ledger_node, ev.audit_ledger_config"
+)
+# Before any grant on them: what default privileges granted goes first.
+REVOKE_TABLES = f'REVOKE ALL ON {TABLES} FROM "app user"'
 GRANTS = [
+    REVOKE_TABLES,
     'GRANT USAGE ON SCHEMA ev TO "app user"',
     "GRANT SELECT ON ev.audit_ledger_state, ev.audit_ledger_entry, "
     "ev.audit_ledger_payload, ev.audit_ledger_node, ev.audit_ledger_config "
@@ -301,6 +308,7 @@ def test_grants() -> None:
         'bytea) FROM "app user"',
         "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_record_bundle_manifest("
         'text, bytea, text) FROM "app user"',
+        REVOKE_TABLES,
         'GRANT USAGE ON SCHEMA ev TO "app user"',
         'GRANT SELECT ON ev.audit_ledger_entry TO "app user"',
         "GRANT EXECUTE " + ERASE.format("TO"),

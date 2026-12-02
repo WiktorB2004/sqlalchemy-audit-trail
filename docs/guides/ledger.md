@@ -56,13 +56,19 @@ The tables are `audit_ledger_state` (one row per chain: its size, root, frontier
 
 Run the DDL as the role that will own the ledger, such as `audit_maintenance` in [roles](permissions.md#the-evidence-ledger), in a schema that role owns and in which no other role has `CREATE`. The functions run as their owner, so whoever owns them can write the tables; nobody else should be able to.
 
-`CREATE TABLE IF NOT EXISTS` keeps a table that is already there, so a table another role created first under one of the ledger's names would be adopted. `create_ledger_tables()` therefore checks that `current_user` owns each of the five tables, and refuses otherwise.
+`CREATE TABLE IF NOT EXISTS` keeps a table that is already there, so a table another role created first under one of the ledger's names would be adopted, and a role that may create in the schema could add objects there for the functions to find. `create_ledger_tables()` therefore refuses, with a message that names the problem, when:
+
+- a ledger table is owned by another role than `current_user`;
+- the schema is owned by another role than `current_user`. Create it as the owner first, or let `create_ledger_tables()` create it;
+- another role, or `PUBLIC`, has `CREATE` on the schema. Revoke it (`REVOKE CREATE ON SCHEMA audit FROM PUBLIC`): `USAGE` is all the other roles need.
+
+Superusers, and roles that are members of the owner, can do what the owner can, and are not checked.
 
 The owner needs `CREATE` on the database (the DDL starts with `CREATE SCHEMA IF NOT EXISTS`), and creating a chain with restore detection on needs `pg_control_system()`, which PostgreSQL lets every role call.
 
 ### Grants
 
-The application role gets what `ledger_grant_statements(tables, role)` lists: `USAGE` on the schema, `SELECT` on the five tables, and `EXECUTE` on three functions: the append function, the record-checkpoint function and the bundle-manifest function. No `INSERT`, `UPDATE` or `DELETE`. The statements also revoke `EXECUTE` on every other ledger function from the role, in case `ALTER DEFAULT PRIVILEGES` granted it when the functions were created. Run them as the owner, after `create_ledger_tables()`, and again after each upgrade that runs it.
+The application role gets what `ledger_grant_statements(tables, role)` lists: `USAGE` on the schema, `SELECT` on the five tables, and `EXECUTE` on three functions: the append function, the record-checkpoint function and the bundle-manifest function. No `INSERT`, `UPDATE` or `DELETE`. The statements also revoke `EXECUTE` on every other ledger function from the role, and every privilege on the five tables before they grant `SELECT`, in case `ALTER DEFAULT PRIVILEGES` granted them when the functions and tables were created: a `TRIGGER` privilege, say, would let the role run its own code inside the functions, as the owner. The ledger has no sequences. Run them as the owner, after `create_ledger_tables()`, and again after each upgrade that runs it.
 
 Erasing is separate. Either give an **eraser role** what `ledger_eraser_grant_statements(tables, role)` lists, `USAGE`, `SELECT` on `audit_ledger_entry` and `EXECUTE` on the erase function and nothing else, or let the application erase with `ledger_grant_statements(tables, role, erase=True)`:
 
@@ -115,7 +121,7 @@ An `Entry` is a frozen dataclass:
 - `type`: your type, such as `case.document_received`, matching `^[A-Za-z][A-Za-z0-9_.-]{0,127}$`;
 - `attributes`: a JSON object, never erased. The package checks only that it encodes canonically; validate it yourself;
 - `payload`: group name (`^[a-z][a-z0-9_]{0,63}$`) to value, the erasable part. A group whose value is `None` is left out;
-- `actor`: who submitted it, or `None`;
+- `actor`: who submitted it, or `None`; at most `MAX_ACTOR_LENGTH` (1024) characters;
 - `declared_at`: the time you declare, an aware `datetime`, now by default. The append time is the database's, read under the lock; both are in the entry;
 - `type_version`: the version of your type's schema, 1 by default;
 - `entry_id`: a `uuid.UUID`, random by default. It is stable before the entry is appended, so your own tables can reference it.
@@ -179,6 +185,8 @@ latest = heads[-1]
 ```
 
 The lock is held until the transaction ends, so append **last**, just before the commit, and keep the transaction short. The heads are provisional until the commit: a rollback frees their numbers for the next append. An empty list touches nothing.
+
+One call takes at most `MAX_BATCH` (10,000) entries: `append_many()` refuses more with `ValueError`, and the append function, which the application role may call without the package, refuses more too, so no single call holds the chain for long. Append a larger batch in several calls; `add()` does that itself, one call per `MAX_BATCH` entries of a chain, in order and in the same transaction, each with its own append time.
 
 ### Async
 
@@ -264,6 +272,7 @@ CREATE FUNCTION audit.ledger_may_erase(chain text, entry_id uuid, reason_code te
 RETURNS boolean
 LANGUAGE sql
 STABLE
+SET search_path = pg_catalog, pg_temp
 AS $$
     SELECT NOT EXISTS (SELECT FROM public.legal_hold AS h WHERE h.entry_id = $2)
 $$;
@@ -271,8 +280,8 @@ $$;
 
 - A bare name is looked up in the ledger's schema; `schema.name` names another. The name is never pasted into SQL: it is resolved by its exact signature and called with bound arguments. Capitals must match the function's name as created.
 - It must be owned by the ledger owner, so that no other role can change what runs with the owner's rights, and it reads with the owner's privileges: grant the owner `SELECT` on the host tables it reads.
-- It runs with the search path `pg_catalog, pg_temp`, so qualify every name in it.
-- A missing function, or one with another signature or owner, refuses every erasure.
+- It must set its own `search_path`, ending in `pg_temp`, as `SET search_path = pg_catalog, pg_temp` does. PostgreSQL searches the caller's temporary schema first for tables unless the path lists it, so an eraser could otherwise create a temporary `legal_hold`, empty, and erase what is on hold. The erase function refuses every erasure while the function breaks this rule, and `create_chain()` and `change_config()` refuse a precondition whose function already exists and breaks it, with a `DBAPIError`. Qualify every name in it, or list its schema before `pg_temp`: a bare name in no schema of the path is still looked up in `pg_temp`.
+- A missing function, or one with another signature, owner or search path, refuses every erasure.
 
 ### Changing the config
 
@@ -580,7 +589,7 @@ Every ledger call works behind transaction pooling: the chain's lock is a row lo
 What the ledger cannot detect, or does not prevent:
 
 - **The application role can add entries, not alter them.** It may append any entry of its own types, with any `actor`, `declared_at` and attributes: the ledger proves what was written and when it was appended, not that it is true. It cannot change, reorder or delete an entry, write a package entry, or erase without the erase privilege.
-- **Signatures are not checked in SQL.** The application role may call the record-checkpoint function directly, with a note whose signatures are forged or of no known key: the function checks the head against the tree, not the signatures, which `record_checkpoint()` does in Python. `verify()` with a `verifier` fails such a checkpoint with `BAD_SIGNATURE`, or notes `UNCHECKED_SIGNATURES` when no known key signed it. A recorded checkpoint is never an anchor by itself. The same holds for the bundle-manifest function: any digest the application records is in the log, anchoring only what it registered.
+- **Signatures are not checked in SQL.** The application role may call the record-checkpoint function directly, with a note whose signatures are forged or of no known key: the function checks the head against the tree, and the note's form as the reader reads it (origin, journal line, extension lines, signature lines), so that no note it records stops later checkpoints, but not the signatures, which `record_checkpoint()` does in Python. `verify()` with a `verifier` fails such a checkpoint with `BAD_SIGNATURE`, or notes `UNCHECKED_SIGNATURES` when no known key signed it. A recorded checkpoint is never an anchor by itself. The same holds for the bundle-manifest function: any digest the application records is in the log, anchoring only what it registered.
 - **The owner and superusers can rewrite the chain.** They can change the tables directly and recompute every hash. `verify()` alone then finds nothing: only a checkpoint stored off the database shows it, for the history the checkpoint covers. Everything after the newest checkpoint can be rewritten undetected.
 - **Restores the database cannot see.** Restore detection compares the cluster identity, so it misses a rollback of a VM or file-system snapshot, a file-level copy started without archive recovery, and a data-only restore into the existing tables; and a restore followed by `pg_upgrade` before the next append shows only as `ledger.cluster_changed`. After any of these, compare the chain with your newest checkpoint and record the restore with `record_restore()`.
 - **Erasures in the lost range need a proof.** Without a restore kit, or a consistency proof, kept from before the restore, `record_restore()` erases nothing above the restored size again, and reports those entries in `unproven`.

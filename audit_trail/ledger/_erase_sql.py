@@ -19,18 +19,27 @@ capitals must match the function's name in those capitals.
 
 The function must return ``boolean``, not a set, and be owned by the
 ledger owner. It is called from inside the erase function, so a ``SECURITY
-INVOKER`` function runs as the ledger owner, with the search path
-``pg_catalog, pg_temp``: one another role owns could be changed by that
-role to run anything as the owner. Accepting another role's ``SECURITY
-DEFINER`` function would not close that, since its owner could make it an
-invoker function between the check and the call. Anything but ``true``
-refuses the erasure.
+INVOKER`` function runs as the ledger owner: one another role owns could be
+changed by that role to run anything as the owner. Accepting another role's
+``SECURITY DEFINER`` function would not close that, since its owner could
+make it an invoker function between the check and the call.
+
+It must also set its own ``search_path``, ending in ``pg_temp`` (``SET
+search_path = pg_catalog, pg_temp``, say). The caller's temporary schema is
+searched first for tables unless the path lists it, so a function with
+``SET search_path = audit``, or none, reading an unqualified ``legal_hold``
+would read a temporary table the eraser made under that name. The rule is
+read from the function's ``proconfig``: the setting's last name must be
+``pg_temp``. The create and change-config functions refuse a precondition
+whose function exists and breaks the rule; the erase function checks it
+again at every call, since the function can be created or replaced later.
+Anything but ``true`` refuses the erasure.
 """
 
 from __future__ import annotations
 
 # Fills: fn, head, definer, state, entry, payload, config, append_entries,
-# schema_literal, erased.
+# schema_literal, erased, precondition_path_ok, precondition_path_message.
 ERASE = """
 CREATE OR REPLACE FUNCTION @fn@(
     p_chain text,
@@ -150,6 +159,10 @@ BEGIN
                 'ledger: the precondition function % must return boolean and be '
                 'owned by %',
                 v_proc, current_user
+                USING ERRCODE = '55000';
+        END IF;
+        IF NOT @precondition_path_ok@ THEN
+            RAISE EXCEPTION '@precondition_path_message@', v_proc
                 USING ERRCODE = '55000';
         END IF;
         EXECUTE format('SELECT %I.%I($1, $2, $3)', v_schema, v_function)

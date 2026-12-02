@@ -67,7 +67,9 @@ def create_chain(
             is then aborted). Two transactions creating the same name: the
             second waits for the first and gets this error if it commits.
         DBAPIError: The database refused it, for example because the
-            identity functions cannot be called with detection on.
+            identity functions cannot be called with detection on, or the
+            config names a precondition function that exists and does not
+            set a ``search_path`` ending in ``pg_temp`` (see ``erase``).
     """
     _schema.check_chain(chain)
     _pg.check_transactional(connection, "create_chain")
@@ -160,8 +162,8 @@ def append_many(
         connection: Connection to run on; the caller commits.
         tables: The ledger tables.
         chain: The chain's name.
-        entries: The entries, in order. Their types may not start with
-            ``ledger.``.
+        entries: The entries, in order, at most ``MAX_BATCH``. Their types
+            may not start with ``ledger.``.
         lock_timeout: The ``lock_timeout`` for the call, such as ``"2s"``;
             ``None`` keeps the transaction's.
 
@@ -170,14 +172,18 @@ def append_many(
 
     Raises:
         LedgerBusyError: The lock was not granted within ``lock_timeout``.
-        ValueError: An entry or the chain name is refused, the connection
-            is in ``AUTOCOMMIT``, or there is no such chain (the transaction
-            is then aborted).
+        ValueError: An entry or the chain name is refused, there are more
+            than ``MAX_BATCH`` entries, the connection is in ``AUTOCOMMIT``,
+            or there is no such chain (the transaction is then aborted).
         TypeError: An entry field has the wrong type.
     """
     _schema.check_chain(chain)
     if not entries:
         return []
+    if len(entries) > _schema.MAX_BATCH:
+        raise ValueError(
+            f"append_many takes at most {_schema.MAX_BATCH} entries in one call"
+        )
     _pg.check_transactional(connection, "append_many")
     encoded = [_entry.encode_entry(entry) for entry in entries]
     payload = [
@@ -236,7 +242,8 @@ def record_maintenance(
         chain: The chain's name.
         reason: The host's reason code (``REASON_CODE_PATTERN``, not
             starting with ``ledger.``); no free text.
-        actor: The ``actor`` of the entry.
+        actor: The ``actor`` of the entry, at most ``MAX_ACTOR_LENGTH``
+            characters.
         lock_timeout: The ``lock_timeout`` for the call; ``None`` keeps the
             transaction's.
 
@@ -245,16 +252,15 @@ def record_maintenance(
 
     Raises:
         LedgerBusyError: The lock was not granted within ``lock_timeout``.
-        ValueError: The chain name or the reason code is refused, the
-            connection is in ``AUTOCOMMIT``, or there is no such chain (the
+        ValueError: The chain name, the reason code or the actor is
+            refused, the connection is in ``AUTOCOMMIT``, or there is no such chain (the
             transaction is then aborted).
         TypeError: ``actor`` is not a ``str`` or ``None``.
     """
     _schema.check_chain(chain)
     _schema.check_reason_code(reason)
+    _schema.check_actor(actor)
     if actor is not None:
-        if not isinstance(actor, str):
-            raise TypeError("actor must be a str or None")
         canonical(actor)  # refuses what has no canonical encoding
     _pg.check_transactional(connection, "record_maintenance")
     function = _migrations.function_name(tables, _schema.RECORD_MAINTENANCE_FUNCTION)

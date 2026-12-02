@@ -30,10 +30,13 @@ from audit_trail.ledger import _names
 CHAIN_PATTERN = _names.CHAIN_PATTERN
 FIRST_INCARNATION = _names.FIRST_INCARNATION
 GROUP_PATTERN = _names.GROUP_PATTERN
+MAX_ACTOR_LENGTH = _names.MAX_ACTOR_LENGTH
+MAX_BATCH = _names.MAX_BATCH
 PRECONDITION_PATTERN = _names.PRECONDITION_PATTERN
 REASON_CODE_PATTERN = _names.REASON_CODE_PATTERN
 RESERVED_PREFIX = _names.RESERVED_PREFIX
 TYPE_PATTERN = _names.TYPE_PATTERN
+check_actor = _names.check_actor
 check_chain = _names.check_chain
 check_group = _names.check_group
 check_precondition = _names.check_precondition

@@ -976,6 +976,88 @@ def test_tables_another_role_created_are_refused(
         ledger.create_ledger_tables(conn, tables)
 
 
+def test_a_schema_another_role_owns_is_refused(
+    engine: Engine, schema: str, other_role: str
+) -> None:
+    tables = ledger.build_ledger_tables(schema=schema)
+    with engine.begin() as conn:
+        conn.execute(text(f'ALTER SCHEMA "{schema}" OWNER TO "{other_role}"'))
+    try:
+        with (
+            engine.connect() as conn,
+            pytest.raises(
+                DBAPIError, match=f"schema {schema} is owned by {other_role}"
+            ),
+        ):
+            ledger.create_ledger_tables(conn, tables)
+    finally:
+        # Back to the owner the schema fixture drops it as.
+        with engine.begin() as conn:
+            conn.execute(text(f'ALTER SCHEMA "{schema}" OWNER TO CURRENT_USER'))
+
+
+@pytest.mark.parametrize("grantee", ["other", "PUBLIC"])
+def test_a_schema_another_role_may_create_in_is_refused(
+    engine: Engine, schema: str, other_role: str, grantee: str
+) -> None:
+    tables = ledger.build_ledger_tables(schema=schema)
+    name = "PUBLIC" if grantee == "PUBLIC" else other_role
+    with engine.begin() as conn:
+        conn.execute(text(f'GRANT USAGE, CREATE ON SCHEMA "{schema}" TO {name}'))
+    with (
+        engine.connect() as conn,
+        pytest.raises(DBAPIError, match=f"CREATE on schema {schema}: {name}"),
+    ):
+        ledger.create_ledger_tables(conn, tables)
+    # USAGE alone is what the grant statements give; it is no reason to refuse.
+    with engine.begin() as conn:
+        conn.execute(text(f'REVOKE CREATE ON SCHEMA "{schema}" FROM {name}'))
+        ledger.create_ledger_tables(conn, tables)
+
+
+def test_append_many_takes_at_most_max_batch_entries(
+    engine: Engine, tables: LedgerTables, chain: Head
+) -> None:
+    with (
+        engine.connect() as conn,
+        pytest.raises(ValueError, match=f"at most {ledger.MAX_BATCH} entries"),
+    ):
+        ledger.append_many(
+            conn, tables, CHAIN, [Entry("note.added")] * (ledger.MAX_BATCH + 1)
+        )
+
+
+def test_the_append_function_takes_at_most_max_batch_bodies(
+    engine: Engine, tables: LedgerTables, chain: Head, app_role: str
+) -> None:
+    """The app role calling the function itself cannot hold the lock for long."""
+    bodies = [canonical(body()) for _ in range(ledger.MAX_BATCH + 1)]
+    with engine.connect() as conn:
+        conn.execute(text(f'SET LOCAL ROLE "{app_role}"'))
+        with pytest.raises(DBAPIError, match=f"at most {ledger.MAX_BATCH} entries"):
+            call_append(conn, tables, bodies)
+        conn.rollback()
+
+
+def test_an_actor_is_at_most_max_actor_length(
+    engine: Engine, tables: LedgerTables, chain: Head, app_role: str
+) -> None:
+    longest = "a" * ledger.MAX_ACTOR_LENGTH
+    with engine.begin() as conn:
+        head = ledger.append(conn, tables, CHAIN, Entry("note.added", actor=longest))
+    assert head.seq == 2
+    with (
+        engine.connect() as conn,
+        pytest.raises(ValueError, match="actor is at most"),
+    ):
+        ledger.append(conn, tables, CHAIN, Entry("note.added", actor=longest + "a"))
+    with engine.connect() as conn:
+        conn.execute(text(f'SET LOCAL ROLE "{app_role}"'))
+        with pytest.raises(DBAPIError, match="actor of body 1 is longer"):
+            call_append(conn, tables, [canonical(body(actor=longest + "a"))])
+        conn.rollback()
+
+
 def test_the_identity_is_stored_whole_or_not_at_all(
     engine: Engine, tables: LedgerTables, chain: Head
 ) -> None:

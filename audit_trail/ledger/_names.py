@@ -31,6 +31,15 @@ PRECONDITION_PATTERN = r"^[A-Za-z_][A-Za-z0-9_]{0,62}(\.[A-Za-z_][A-Za-z0-9_]{0,
 RESERVED_PREFIX = "ledger."
 """The prefix of the package's own entry types and reason codes, in any case."""
 
+MAX_BATCH = 10_000
+"""Most entries one append call takes: ``append_many`` and the append
+function refuse more, and a session's buffer appends them in calls of at
+most this many. The chain's lock is held from the first call to the commit
+either way; the cap bounds what one statement does under it."""
+
+MAX_ACTOR_LENGTH = 1024
+"""Most characters in an entry's ``actor``."""
+
 _CHAIN = re.compile(CHAIN_PATTERN)
 _TYPE = re.compile(TYPE_PATTERN)
 _REASON_CODE = re.compile(REASON_CODE_PATTERN)
@@ -103,6 +112,22 @@ def check_precondition(value: str) -> None:
         raise ValueError(
             f"a precondition function name must match {PRECONDITION_PATTERN}"
         )
+
+
+def check_actor(actor: str | None) -> None:
+    """Refuse an ``actor`` that is not ``None`` or text of at most
+    ``MAX_ACTOR_LENGTH`` characters.
+
+    Raises:
+        TypeError: It is not a ``str`` or ``None``.
+        ValueError: It is longer.
+    """
+    if actor is None:
+        return
+    if not isinstance(actor, str):
+        raise TypeError("actor must be a str or None")
+    if len(actor) > MAX_ACTOR_LENGTH:
+        raise ValueError(f"an actor is at most {MAX_ACTOR_LENGTH} characters")
 
 
 def is_reserved(value: str) -> bool:

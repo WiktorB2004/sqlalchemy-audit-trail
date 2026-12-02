@@ -185,7 +185,8 @@ class Entry:
         payload: The erasable groups: group name (``GROUP_PATTERN``) to
             value. A group whose value is ``None`` is left out. Each value
             must encode canonically.
-        actor: The submitting principal, or ``None``.
+        actor: The submitting principal, or ``None``; at most
+            ``MAX_ACTOR_LENGTH`` characters.
         declared_at: The time the host declares for the entry; an aware
             ``datetime``, stored to the microsecond. Now, by default.
         type_version: The version of the type's schema, 1 or more.
@@ -315,8 +316,7 @@ def encode_entry(entry: Entry, *, package: bool = False) -> EncodedEntry:
         raise TypeError("attributes must be a mapping")
     if not isinstance(entry.payload, Mapping):
         raise TypeError("payload must be a mapping")
-    if entry.actor is not None and not isinstance(entry.actor, str):
-        raise TypeError("actor must be a str or None")
+    _schema.check_actor(entry.actor)
     if not isinstance(entry.declared_at, datetime):
         raise TypeError("declared_at must be a datetime")
     if (

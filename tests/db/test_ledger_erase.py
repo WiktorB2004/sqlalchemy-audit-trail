@@ -245,6 +245,10 @@ def test_the_erase_function_checks_the_receipt(
         assert len(payload_rows(conn, tables)) == 1
 
 
+PATH = "SET search_path = pg_catalog, pg_temp "
+"""The search path clause a precondition function must have."""
+
+
 @pytest.fixture
 def precondition(engine: Engine, tables: LedgerTables) -> str:
     """A host table of entries under legal hold, and a function that reads it."""
@@ -254,7 +258,8 @@ def precondition(engine: Engine, tables: LedgerTables) -> str:
         conn.execute(
             text(
                 f'CREATE FUNCTION "{schema}".may_erase(c text, e uuid, r text) '
-                "RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT NOT EXISTS "
+                "RETURNS boolean LANGUAGE sql STABLE "
+                "SET search_path = pg_catalog, pg_temp AS $$ SELECT NOT EXISTS "
                 f'(SELECT FROM "{schema}".hold AS h WHERE h.entry_id = e) '
                 "AND r <> 'RETENTION' $$"
             )
@@ -302,18 +307,23 @@ def test_a_bare_precondition_name_is_in_the_ledger_schema(
     [
         pytest.param(None, "no precondition function", id="missing"),
         pytest.param(
-            "(c text, e uuid) RETURNS boolean LANGUAGE sql AS $$ SELECT true $$",
+            "(c text, e uuid) RETURNS boolean LANGUAGE sql "
+            + PATH
+            + "AS $$ SELECT true $$",
             "no precondition function",
             id="signature",
         ),
         pytest.param(
-            "(c text, e uuid, r text) RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$",
+            "(c text, e uuid, r text) RETURNS integer LANGUAGE sql "
+            + PATH
+            + "AS $$ SELECT 1 $$",
             "must return boolean",
             id="returns",
         ),
         pytest.param(
             "(c text, e uuid, r text) RETURNS boolean LANGUAGE sql "
-            "AS $$ SELECT null::boolean $$",
+            + PATH
+            + "AS $$ SELECT null::boolean $$",
             "refused the erasure",
             id="null",
         ),
@@ -353,6 +363,99 @@ def test_a_precondition_name_is_never_run_as_sql(
         ledger.erase(conn, tables, CHAIN, target, "REQUEST")
 
 
+def hold_gate(engine: Engine, tables: LedgerTables, path: str) -> None:
+    """A precondition reading the hold table by its bare name, under ``path``."""
+    schema = tables.schema
+    with engine.begin() as conn:
+        conn.execute(
+            text(f'CREATE TABLE IF NOT EXISTS "{schema}".hold (entry_id uuid)')
+        )
+        # Under some of the paths the bare name resolves to nothing yet.
+        conn.execute(text("SET LOCAL check_function_bodies = off"))
+        conn.execute(
+            text(
+                f'CREATE FUNCTION "{schema}".gate(c text, e uuid, r text) '
+                f"RETURNS boolean LANGUAGE sql STABLE {path} AS $$ SELECT NOT EXISTS "
+                "(SELECT FROM hold AS h WHERE h.entry_id = e) $$"
+            )
+        )
+
+
+def held_entry(engine: Engine, tables: LedgerTables) -> uuid.UUID:
+    target = add(engine, tables, note())
+    with engine.begin() as conn:
+        conn.execute(
+            text(f'INSERT INTO "{tables.schema}".hold VALUES (:id)'), {"id": target}
+        )
+    return target
+
+
+# Search paths under which a temporary table is found before the ledger's
+# schema: pg_temp is searched first unless the path lists it.
+UNSAFE_PATHS = [
+    pytest.param("", id="none"),
+    pytest.param('SET search_path = "{schema}"', id="schema-only"),
+    pytest.param('SET search_path = pg_temp, "{schema}"', id="pg-temp-first"),
+    pytest.param('SET search_path = "{schema}, pg_temp"', id="one-quoted-name"),
+]
+
+
+@pytest.mark.parametrize("path", UNSAFE_PATHS)
+def test_a_temporary_table_cannot_answer_for_the_precondition(
+    engine: Engine, tables: LedgerTables, path: str
+) -> None:
+    # The config is recorded before the function exists, so only the erase
+    # function's own check stands between the eraser and the shadow table.
+    configure(engine, tables, precondition=f"{tables.schema}.gate")
+    with engine.begin() as conn:
+        conn.execute(text(f'CREATE TABLE "{tables.schema}".hold (entry_id uuid)'))
+    target = held_entry(engine, tables)
+    hold_gate(engine, tables, path.format(schema=tables.schema))
+    with engine.connect() as conn:
+        conn.execute(text("CREATE TEMPORARY TABLE hold (entry_id uuid)"))
+        with pytest.raises(ledger.ErasureRefusedError, match="search_path"):
+            ledger.erase(conn, tables, CHAIN, target, "REQUEST")
+        conn.rollback()
+    with engine.connect() as conn:
+        assert len(payload_rows(conn, tables)) == 1
+
+
+@pytest.mark.parametrize("path", UNSAFE_PATHS)
+def test_a_precondition_without_pg_temp_last_is_refused_in_the_config(
+    engine: Engine, tables: LedgerTables, path: str
+) -> None:
+    hold_gate(engine, tables, path.format(schema=tables.schema))
+    with engine.connect() as conn, pytest.raises(DBAPIError, match="search_path"):
+        ledger.change_config(
+            conn,
+            tables,
+            CHAIN,
+            dataclasses.replace(CONFIG, precondition=f"{tables.schema}.gate"),
+        )
+    with engine.connect() as conn, pytest.raises(DBAPIError, match="search_path"):
+        ledger.create_chain(
+            conn, tables, "box-2", dataclasses.replace(CONFIG, precondition="gate")
+        )
+
+
+def test_a_precondition_with_pg_temp_last_reads_its_own_table(
+    engine: Engine, tables: LedgerTables
+) -> None:
+    hold_gate(
+        engine, tables, f'SET search_path = pg_catalog, "{tables.schema}", pg_temp'
+    )
+    configure(engine, tables, precondition="gate")
+    held = held_entry(engine, tables)
+    free = add(engine, tables, note())
+    with engine.connect() as conn:
+        conn.execute(text("CREATE TEMPORARY TABLE hold (entry_id uuid)"))
+        with pytest.raises(ledger.ErasureRefusedError, match="refused the erasure"):
+            ledger.erase(conn, tables, CHAIN, held, "REQUEST")
+        conn.rollback()
+    with engine.begin() as conn:
+        ledger.erase(conn, tables, CHAIN, free, "REQUEST")
+
+
 @pytest.fixture
 def role(engine: Engine, tables: LedgerTables) -> Iterator[str]:
     name = f"ledger_role_{uuid.uuid4().hex[:8]}"
@@ -374,7 +477,7 @@ def test_a_precondition_another_role_owns_is_refused(
         conn.execute(
             text(
                 f'CREATE FUNCTION "{schema}".gate(c text, e uuid, r text) '
-                "RETURNS boolean LANGUAGE sql AS $$ SELECT true $$"
+                f"RETURNS boolean LANGUAGE sql {PATH}AS $$ SELECT true $$"
             )
         )
     configure(engine, tables, precondition=f"{schema}.gate")
@@ -603,6 +706,84 @@ def test_default_privileges_do_not_hand_over_erase(
                     conn.begin_nested(),
                 ):
                     call()
+            conn.rollback()
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{built.schema}" CASCADE'))
+
+
+TABLE_PRIVILEGES = (
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+)
+TABLE_NAMES = (
+    "audit_ledger_state",
+    "audit_ledger_entry",
+    "audit_ledger_payload",
+    "audit_ledger_node",
+    "audit_ledger_config",
+)
+
+
+def table_privileges(conn: Connection, schema: str, role: str) -> set[str]:
+    """``table:privilege`` for every privilege the role has on a ledger table."""
+    return {
+        f"{name}:{privilege}"
+        for name in TABLE_NAMES
+        for privilege in TABLE_PRIVILEGES
+        if conn.execute(
+            text("SELECT has_table_privilege(:role, :table, :privilege)"),
+            {"role": role, "table": f'"{schema}"."{name}"', "privilege": privilege},
+        ).scalar_one()
+    }
+
+
+@pytest.mark.parametrize("eraser", [False, True], ids=["app", "eraser"])
+def test_default_privileges_on_tables_are_revoked(
+    engine: Engine, schema: str, role: str, eraser: bool
+) -> None:
+    built = ledger.build_ledger_tables(schema=f"{schema}_dt")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{built.schema}"'))
+            conn.execute(
+                text(
+                    f'ALTER DEFAULT PRIVILEGES IN SCHEMA "{built.schema}" '
+                    f'GRANT ALL ON TABLES TO "{role}"'
+                )
+            )
+            ledger.create_ledger_tables(conn, built)
+            ledger.create_chain(conn, built, CHAIN, CONFIG)
+            statements = (
+                ledger.ledger_eraser_grant_statements(built, role)
+                if eraser
+                else ledger.ledger_grant_statements(built, role)
+            )
+            for statement in statements:
+                conn.execute(text(statement))
+        with engine.connect() as conn:
+            expected = (
+                {"audit_ledger_entry:SELECT"}
+                if eraser
+                else {f"{name}:SELECT" for name in TABLE_NAMES}
+            )
+            assert table_privileges(conn, built.schema, role) == expected
+            # A trigger on a ledger table would run inside the definer
+            # functions, as their owner.
+            conn.execute(text(f'SET LOCAL ROLE "{role}"'))
+            with pytest.raises(ProgrammingError, match="permission denied"):
+                conn.execute(
+                    text(
+                        f'CREATE TRIGGER t BEFORE INSERT ON "{built.schema}"'
+                        ".audit_ledger_entry FOR EACH ROW EXECUTE FUNCTION "
+                        "suppress_redundant_updates_trigger()"
+                    )
+                )
             conn.rollback()
     finally:
         with engine.begin() as conn:
