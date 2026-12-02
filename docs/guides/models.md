@@ -151,7 +151,12 @@ audit = AuditTrail(
 )
 ```
 
-`by_actor_type(..., models=Base)` reads the rules of every audited model once, when it is built, and adds each one to that actor type's `Visibility` as `types[object_type]`, with the `object_type` the model's entries are written with (a subclass that inherits `__audit__` gets the same rules under its own `object_type`). `audit.visibility_for(AuditContext(actor_type="user"))` shows the result. Model rules only hide more: an actor type that is not in the mapping still gets `by_actor_type`'s `default`, which shows nothing. Every hidden field must be an audited column or a collection relationship of the model, or `by_actor_type` raises a `ValueError` naming the model, the actor type and the field; the same check applies to the `types` rules of the mapping for a model's `object_type`. Build the resolver after all models are imported.
+`by_actor_type(..., models=Base)` adds each model's rules to that actor type's `Visibility` as `types[object_type]`, with the `object_type` the model's entries are written with. `models` also takes a registry, or a sequence of bases and registries when the models live in several. `audit.visibility_for(AuditContext(actor_type="user"))` shows the result.
+
+- **Rules are inherited.** A model's rules are those of every `__audit__` up its class hierarchy, narrowed together: a subclass that sets its own `__audit__` (say, only a `label`) keeps its bases' rules, under its own `object_type`.
+- **Rules only hide more.** A model rule also narrows an actor type mapped to `UNRESTRICTED` (in the example, an `admin` rule on `Invoice` would apply to admins). An actor type that is not in the mapping still gets `by_actor_type`'s `default`, which shows nothing.
+- **The models are read on the first read of the trail,** not when the resolver is built, so the order of imports does not matter; they are read again when a registry gains mappers.
+- **Hidden fields are checked.** Every hidden field must be an audited column or a tracked collection relationship (see [relationships](#relationships)) of the model. With `models=`, the same check applies to the mapping's (and `default`'s) `types` rules for a model's `object_type`, so a `types` rule naming a field that only a custom event of that `object_type` carries raises too. A field that fails makes the read raise a `ValueError` naming the model, the actor type and the field, until it is fixed; `check_models()` reports the model rules' fields as `unknown-hidden-field`, so CI catches them without building a resolver.
 
 ### JSON columns
 
@@ -205,6 +210,7 @@ def test_audited_models() -> None:
 | `sensitive-column` | error | a column whose name looks sensitive (`password`, `token`, `secret`, `*_key`, ...) has no explicit policy |
 | `relationship-both-sides` | error | both sides of one relationship are tracked |
 | `unknown-relationship` | error | `track_relationships` names something that is not a collection relationship |
+| `unknown-hidden-field` | error | a `visibility` rule hides a field that is not an audited column or tracked collection of the model (see [visibility rules](#visibility-rules)) |
 | `json-in-place` | warning | a JSON column is neither `Mutable` nor in `snapshot_on_load` |
 
 A column whose name only looks sensitive can be allowed with `check_models(Base, allow_names={"Invoice.token_count"})`.

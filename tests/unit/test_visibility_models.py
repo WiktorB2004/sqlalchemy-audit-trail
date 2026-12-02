@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
 from typing import Any
 
@@ -19,6 +22,7 @@ from sqlalchemy.orm import (
 )
 
 from audit_trail import AuditContext, Audited, AuditOptions, AuditTrail
+from audit_trail import visibility as visibility_module
 from audit_trail.visibility import UNRESTRICTED, TypeRule, Visibility, by_actor_type
 
 
@@ -247,16 +251,25 @@ def test_a_collection_relationship_may_be_hidden() -> None:
 def test_an_unknown_field_in_a_model_rule_raises(field: str, why: str) -> None:
     base = invoice_models({Role.SUPPORT: TypeRule(hidden_fields={field})})
 
+    resolve = by_actor_type({"support": UNRESTRICTED}, models=base)
+
     with pytest.raises(
         ValueError,
         match=rf"Invoice\.__audit__\.visibility\['support'\] "
         rf"hides '{field}', which {why}",
     ):
-        by_actor_type({"support": UNRESTRICTED}, models=base)
+        resolve(ctx("support"))
+    # It fails every read until it is fixed, not only the first one.
+    with pytest.raises(ValueError, match="hides"):
+        resolve(ctx("user"))
 
 
 def test_an_unknown_field_in_a_mapping_rule_for_a_model_raises() -> None:
     base = invoice_models({})
+    resolve = by_actor_type(
+        {Role.USER: Visibility(types={"Invoice": TypeRule(hidden_fields={"ibna"})})},
+        models=base,
+    )
 
     with pytest.raises(
         ValueError,
@@ -265,25 +278,20 @@ def test_an_unknown_field_in_a_mapping_rule_for_a_model_raises() -> None:
             "which is not an attribute of .*Invoice"
         ),
     ):
-        by_actor_type(
-            {
-                Role.USER: Visibility(
-                    types={"Invoice": TypeRule(hidden_fields={"ibna"})}
-                )
-            },
-            models=base,
-        )
+        resolve(ctx("user"))
 
 
 def test_an_unknown_field_in_the_default_for_a_model_raises() -> None:
     base = invoice_models({})
 
+    resolve = by_actor_type(
+        {},
+        default=Visibility(types={"Invoice": TypeRule(hidden_fields={"ibna"})}),
+        models=base,
+    )
+
     with pytest.raises(ValueError, match=r"by_actor_type: default\.types\['Invoice'\]"):
-        by_actor_type(
-            {},
-            default=Visibility(types={"Invoice": TypeRule(hidden_fields={"ibna"})}),
-            models=base,
-        )
+        resolve(ctx("user"))
 
 
 def test_mapping_rules_for_other_types_are_not_checked() -> None:
@@ -352,15 +360,18 @@ def test_inherited_single_table_models_use_their_own_object_type() -> None:
 
 
 def test_a_subclass_field_is_unknown_on_the_base_model() -> None:
+    base = single_table_models()
+    resolve = by_actor_type(
+        {"user": Visibility(types={"Employee": TypeRule(hidden_fields={"bonus"})})},
+        models=base,
+    )
+
     with pytest.raises(
         ValueError,
         match=r"mapping\['user'\]\.types\['Employee'\] hides 'bonus', which is not "
         "an attribute of .*Employee",
     ):
-        by_actor_type(
-            {"user": Visibility(types={"Employee": TypeRule(hidden_fields={"bonus"})})},
-            models=single_table_models(),
-        )
+        resolve(ctx("user"))
 
 
 def test_inherited_joined_models_use_their_own_object_type() -> None:
@@ -454,4 +465,255 @@ def test_visibility_for_shows_the_model_rules() -> None:
     assert (
         repr(audit.visibility_for(ctx("user")))
         == "Visibility(types={'Invoice': TypeRule(hidden_fields={'iban'})})"
+    )
+
+
+def test_a_subclass_with_its_own_audit_options_keeps_the_base_rules() -> None:
+    class Base(DeclarativeBase):
+        pass
+
+    class Employee(Base, Audited):
+        __tablename__ = "employee"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        kind: Mapped[str]
+        salary: Mapped[int]
+        __mapper_args__ = {"polymorphic_on": "kind", "polymorphic_identity": "e"}  # noqa: RUF012
+
+        __audit__ = AuditOptions(
+            visibility={"user": TypeRule(hidden_fields={"salary"})}
+        )
+
+    class Contractor(Employee):
+        # Sets only a label: the base's rules still apply.
+        __mapper_args__ = {"polymorphic_identity": "c"}  # noqa: RUF012
+
+        __audit__ = AuditOptions(label=lambda obj: "contractor")
+
+    resolve = by_actor_type({"user": UNRESTRICTED}, models=Base)
+
+    assert same(
+        resolve(ctx("user")),
+        Visibility(
+            types={
+                "Contractor": TypeRule(hidden_fields={"salary"}),
+                "Employee": TypeRule(hidden_fields={"salary"}),
+            }
+        ),
+    )
+
+
+def test_inherited_rules_are_narrowed_with_the_subclass_rules() -> None:
+    class Base(DeclarativeBase):
+        pass
+
+    class Account(Base, Audited):
+        __tablename__ = "account"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        kind: Mapped[str]
+        email: Mapped[str]
+        __mapper_args__ = {"polymorphic_on": "kind", "polymorphic_identity": "a"}  # noqa: RUF012
+
+        __audit__ = AuditOptions(
+            visibility={
+                "user": TypeRule(
+                    verbs={"entity.created", "entity.updated"},
+                    hidden_fields={"email"},
+                )
+            }
+        )
+
+    class Company(Account):
+        __mapper_args__ = {"polymorphic_identity": "c"}  # noqa: RUF012
+
+        __audit__ = AuditOptions(
+            visibility={"user": TypeRule(verbs={"entity.created", "entity.deleted"})}
+        )
+
+    resolve = by_actor_type({"user": UNRESTRICTED}, models=Base)
+
+    assert same(
+        Visibility(types={"Company": resolve(ctx("user")).types["Company"]}),
+        Visibility(
+            types={
+                "Company": TypeRule(verbs={"entity.created"}, hidden_fields={"email"})
+            }
+        ),
+    )
+
+
+def test_a_rule_on_an_unmapped_base_class_applies_to_its_models() -> None:
+    class Base(DeclarativeBase):
+        pass
+
+    class Billing(Audited):
+        __audit__ = AuditOptions(visibility={"user": TypeRule(hidden_fields={"iban"})})
+
+    class Invoice(Billing, Base):
+        __tablename__ = "invoice"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        iban: Mapped[str]
+
+        __audit__ = AuditOptions(object_type="invoice")
+
+    resolve = by_actor_type({"user": UNRESTRICTED}, models=Base)
+
+    assert same(
+        resolve(ctx("user")),
+        Visibility(types={"invoice": TypeRule(hidden_fields={"iban"})}),
+    )
+
+
+def test_models_mapped_after_the_resolver_is_built_are_read() -> None:
+    class Base(DeclarativeBase):
+        pass
+
+    resolve = by_actor_type({"user": UNRESTRICTED}, models=Base)
+
+    class Invoice(Base, Audited):
+        __tablename__ = "invoice"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        iban: Mapped[str]
+
+        __audit__ = AuditOptions(visibility={"user": TypeRule(hidden_fields={"iban"})})
+
+    assert same(
+        resolve(ctx("user")),
+        Visibility(types={"Invoice": TypeRule(hidden_fields={"iban"})}),
+    )
+
+    class Customer(Base, Audited):
+        # Mapped after the first read: read on the next one.
+        __tablename__ = "customer"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        phone: Mapped[str]
+
+        __audit__ = AuditOptions(visibility={"user": TypeRule(hidden_fields={"phone"})})
+
+    assert same(
+        resolve(ctx("user")),
+        Visibility(
+            types={
+                "Customer": TypeRule(hidden_fields={"phone"}),
+                "Invoice": TypeRule(hidden_fields={"iban"}),
+            }
+        ),
+    )
+
+
+def test_models_are_read_once_and_not_again_without_new_mappers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = invoice_models({"user": TypeRule(hidden_fields={"iban"})})
+    reads = 0
+    original = visibility_module._model_rules
+    barrier = threading.Barrier(8)
+
+    def counting(*args: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        time.sleep(0.05)  # let the other threads reach the lock
+        return original(*args)
+
+    monkeypatch.setattr(visibility_module, "_model_rules", counting)
+    resolve = by_actor_type({"user": UNRESTRICTED}, models=base)
+    assert reads == 0  # not read when built
+
+    def first_read() -> Visibility:
+        barrier.wait()
+        return resolve(ctx("user"))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: first_read(), range(8)))
+    resolve(ctx("user"))
+
+    assert reads == 1
+    expected = Visibility(types={"Invoice": TypeRule(hidden_fields={"iban"})})
+    assert all(same(result, expected) for result in results)
+
+
+def test_models_accepts_several_registries() -> None:
+    billing = invoice_models({"user": TypeRule(hidden_fields={"iban"})})
+    hr = single_table_models()
+    resolve = by_actor_type(
+        {"user": UNRESTRICTED}, models=[billing, hr.registry, billing]
+    )
+
+    assert same(
+        resolve(ctx("user")),
+        Visibility(
+            types={
+                "Director": TypeRule(hidden_fields={"salary", "budget"}),
+                "Employee": TypeRule(hidden_fields={"salary"}),
+                "Invoice": TypeRule(hidden_fields={"iban"}),
+                "Manager": TypeRule(hidden_fields={"salary"}),
+            }
+        ),
+    )
+
+
+def test_models_must_hold_registries_or_bases() -> None:
+    base = invoice_models({})
+
+    with pytest.raises(TypeError, match="expected a registry or a declarative base"):
+        by_actor_type({}, models=[base, "Base"])  # type: ignore[list-item]
+
+
+def test_an_untracked_collection_relationship_is_refused() -> None:
+    class Base(DeclarativeBase):
+        pass
+
+    class Customer(Base, Audited):
+        __tablename__ = "customer"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        invoices: Mapped[list[Invoice]] = relationship()
+
+        __audit__ = AuditOptions(
+            visibility={"user": TypeRule(hidden_fields={"invoices"})},
+        )
+
+    class Invoice(Base):
+        __tablename__ = "invoice"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        customer_id: Mapped[int] = mapped_column(ForeignKey("customer.id"))
+
+    resolve = by_actor_type({"user": UNRESTRICTED}, models=Base)
+
+    with pytest.raises(
+        ValueError,
+        match=r"Customer\.__audit__\.visibility\['user'\] hides 'invoices', which is "
+        r"a collection relationship of .*Customer that is not tracked",
+    ):
+        resolve(ctx("user"))
+
+
+def test_a_collection_tracked_by_a_base_class_may_be_hidden() -> None:
+    class Base(DeclarativeBase):
+        pass
+
+    class Customer(Base, Audited):
+        __tablename__ = "customer"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        kind: Mapped[str]
+        invoices: Mapped[list[Invoice]] = relationship()
+        __mapper_args__ = {"polymorphic_on": "kind", "polymorphic_identity": "c"}  # noqa: RUF012
+
+        __audit__ = AuditOptions(track_relationships={"invoices"})
+
+    class Company(Customer):
+        __mapper_args__ = {"polymorphic_identity": "co"}  # noqa: RUF012
+
+        __audit__ = AuditOptions(
+            visibility={"user": TypeRule(hidden_fields={"invoices"})},
+        )
+
+    class Invoice(Base):
+        __tablename__ = "invoice"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        customer_id: Mapped[int] = mapped_column(ForeignKey("customer.id"))
+
+    resolve = by_actor_type({"user": UNRESTRICTED}, models=Base)
+
+    assert same(
+        resolve(ctx("user")),
+        Visibility(types={"Company": TypeRule(hidden_fields={"invoices"})}),
     )

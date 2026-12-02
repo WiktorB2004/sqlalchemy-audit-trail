@@ -40,7 +40,7 @@ def test_model_rules_mask_the_entries_of_each_model(
         __mapper_args__ = {"polymorphic_identity": "manager"}  # noqa: RUF012
 
     class Contractor(Employee):
-        # Joined subclass with rules of its own.
+        # Joined subclass with rules of its own, added to the inherited ones.
         __tablename__ = "contractor"
         id: Mapped[int] = mapped_column(ForeignKey("employee.id"), primary_key=True)
         rate: Mapped[int] = mapped_column(default=0)
@@ -80,8 +80,10 @@ def test_model_rules_mask_the_entries_of_each_model(
     assert user["Employee"]["salary"] == [None, MASKED]
     assert user["Manager"]["salary"] == [None, MASKED]
     assert user["Manager"]["name"] == [None, "Bob"]
-    # Contractor has its own __audit__: only its rate is hidden.
+    # Contractor has its own __audit__: its rate is hidden, and so is the
+    # salary hidden by Employee's rules, which it inherits.
     assert user["Contractor"]["rate"] == [None, MASKED]
-    assert user["Contractor"]["salary"] == [None, 30]
+    assert user["Contractor"]["salary"] == [None, MASKED]
+    assert user["Contractor"]["name"] == [None, "Cy"]
     assert admin["Employee"]["salary"] == [None, 10]
     assert admin["Contractor"]["rate"] == [None, 5]
