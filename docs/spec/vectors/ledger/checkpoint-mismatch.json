@@ -1,0 +1,29 @@
+{
+  "description": "CHECKPOINT_MISMATCH: the checkpoint recorded at seq 5 states another root than the chain's at size 4",
+  "bundle": "checkpoint-mismatch.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i1\n6\nl0P+/X5yowdGNlngPkduq8ZgVbT31fVE8/ub31A/KxY=\n\n— audit.example/sealer Lyk2KjUqptI6rB88OK8spzBXCoxQdSFjpMz5wTkM1KDCqK28xRSmP37wbtLeb4IHeWld1au/vv1hen017/6ikFSjYgA=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 6,
+    "failures": [
+      {
+        "kind": "CHECKPOINT_MISMATCH",
+        "seq": 5,
+        "entry_id": "00000000-0000-0000-0000-000000001005"
+      }
+    ],
+    "notes": []
+  }
+}

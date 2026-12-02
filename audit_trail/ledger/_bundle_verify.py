@@ -129,7 +129,8 @@ def verify_bundle(
         verifier, key_history, checkpoints, require_signatures, manifest_sha256
     )
     with _archive(bundle) as archive:
-        if stream_type(archive) != STREAM_TYPE:
+        header = peek_header(archive)
+        if header is not None and header.get("stream_type") != STREAM_TYPE:
             raise BundleError(f"{HEADER}: stream_type is not {STREAM_TYPE!r}")
         return run(archive, options)
 
@@ -161,9 +162,9 @@ def options_of(
     return Options(verifier, key_history, given, require_signatures, wanted)
 
 
-def stream_type(archive: zipfile.ZipFile) -> object:
-    """The ``stream_type`` of ``header.json``, or ``None`` when it cannot be
-    read; the reader of the stream type checks the rest."""
+def peek_header(archive: zipfile.ZipFile) -> dict[str, Any] | None:
+    """``header.json``, read ahead of the rest to learn the stream type;
+    ``None`` when it cannot be read, which the reader then reports."""
     try:
         infos = archive.infolist()
         if (
@@ -179,7 +180,7 @@ def stream_type(archive: zipfile.ZipFile) -> object:
         value = _object(data, HEADER)
     except (BundleError, zipfile.BadZipFile, zlib.error, EOFError, OSError):
         return None
-    return value.get("stream_type")
+    return value
 
 
 def run(archive: zipfile.ZipFile, options: Options) -> LedgerReport:

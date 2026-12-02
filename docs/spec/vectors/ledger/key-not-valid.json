@@ -1,0 +1,35 @@
+{
+  "description": "KEY_NOT_VALID: the key that signed the checkpoint recorded at seq 5 is valid from seq 10 on",
+  "bundle": "key-not-valid.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i1\n6\nQq1lVaKdos88FPBnTrCI+v2ybksqu32jnDP6i38WZKA=\n"
+    ],
+    "key_history": {
+      "audit.example/sealer+2f29362a": {
+        "valid_from": 10,
+        "retired_at": null,
+        "compromised_from": null
+      }
+    },
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 6,
+    "failures": [
+      {
+        "kind": "KEY_NOT_VALID",
+        "seq": 5,
+        "entry_id": "00000000-0000-0000-0000-000000001005"
+      }
+    ],
+    "notes": []
+  }
+}

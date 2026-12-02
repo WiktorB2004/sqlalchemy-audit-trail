@@ -190,7 +190,16 @@ def verify_bundle(
 
     checkpoints = list(checkpoints)
     with _archive(bundle) as archive:
-        if _ledger.stream_type(archive) == LEDGER:
+        header = _ledger.peek_header(archive)
+        if header is not None:
+            version = header.get("bundle_version")
+            if version != BUNDLE_VERSION:
+                raise BundleError(f"bundle version {version!r} is not supported")
+            if header.get("stream_type") not in (STREAM_TYPE, LEDGER):
+                raise BundleError(
+                    f"{HEADER}: stream_type is not {STREAM_TYPE!r} or {LEDGER!r}"
+                )
+        if header is not None and header.get("stream_type") == LEDGER:
             if (
                 retention is not None
                 or transaction_retention is not None

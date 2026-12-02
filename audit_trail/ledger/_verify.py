@@ -63,6 +63,8 @@ What it checks, per entry:
   ``KEY_COMPROMISED``). A checkpoint whose signatures were not checked,
   for want of a verifier or of a signature by a key it knows, is an
   ``UNCHECKED_SIGNATURES`` note.
+  ``ledger.bundle_manifest`` has exactly a ``sha256``, canonical base64 of
+  32 bytes (``MALFORMED_ENTRY``).
   A ``ledger.`` type this version does not know is an ``UNKNOWN_TYPE``
   note.
 

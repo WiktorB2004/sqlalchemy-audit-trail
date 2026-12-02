@@ -48,6 +48,14 @@ row audit and write in the same transaction.
   checkpoint may commit to the erasure journal of its size
   (``LedgerJournal``, ``erasure_journal``). Async forms
   ``aprepare_checkpoint``, ``arecord_checkpoint`` and ``aerasure_journal``.
+- ``export_bundle`` writes a range of a chain to a bundle of stream type
+  ``"ledger"``, which ``audit_trail.integrity.verify_bundle`` and the
+  command line check without the database, with ``verify``'s findings;
+  ``verify_bundle`` here is the same check, typed for a ledger bundle.
+  ``record_bundle_manifest`` appends ``ledger.bundle_manifest``, the digest
+  of a bundle's host files, so that the log anchors them. Async forms
+  ``aexport_bundle`` and ``arecord_bundle_manifest``. The format is in
+  ``docs/spec/ledger-v1.md``.
 
 The entry body, the leaf input and the tree are described in
 ``audit_trail.ledger._entry``. Types and reason codes starting with

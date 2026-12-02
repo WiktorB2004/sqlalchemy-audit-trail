@@ -1,0 +1,316 @@
+# Ledger format, version 1
+
+This page specifies the ledger: the entries `audit_trail.ledger` appends, their leaves and tree, the package's own entry types, checkpoints and erasure journals, the checks `ledger.verify()` makes, and the bundle of stream type `"ledger"` that `ledger.export_bundle()` writes and `verify_bundle()` checks without the database. With it and the [test vectors](#test-vectors), a verifier can be written in another language.
+
+The canonical JSON encoding and the commitments are specified in the [canonical encoding spec](canonical.md), signed notes, key ids, key histories, host files and the manifest in the [bundle format spec](bundle-v1.md). This page relies on both and does not repeat them.
+
+## Conventions
+
+The key words MUST, MUST NOT, SHOULD and MAY are to be read as in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) and [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174) when, and only when, they appear in capitals. `SHA-256`, `||`, `canonical(v)`, base64, timestamps, JSON, numbers and integers are as in the [bundle format spec](bundle-v1.md#conventions). LF is the byte `0x0A`. **Failing** means adding a finding of a failure kind to the report, and **noting** adding a finding of a note kind; neither stops the verification.
+
+## Chains and entries
+
+A ledger holds named **chains**. A chain name matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`: it holds no space, line break or `/`. Each chain is a log of **entries** numbered by `seq`, gapless from 1, in **incarnations** numbered from 1: a restore of the database starts a new one, and the sequence and the tree go on across it.
+
+### The body
+
+An entry's **body** is the canonical encoding of a JSON object with exactly these members:
+
+| Member | Value |
+|---|---|
+| `actor` | Text, or `null`: the principal that submitted the entry |
+| `attributes` | An object: the fields never erased. The package checks only that they encode canonically |
+| `commitments` | An object from group name to base64 of 32 bytes: one commitment per erasable payload group |
+| `declared_at` | A timestamp: the time the writer declares |
+| `id` | A UUID, lowercase and hyphenated: the entry id, stable before the entry is appended |
+| `type` | Text matching `^[A-Za-z][A-Za-z0-9_.-]{0,127}$`. Types starting with `ledger.`, in any case, are the package's |
+| `type_version` | An integer from 1 to 999999999 |
+
+A group name matches `^[a-z][a-z0-9_]{0,63}$`. The body is stored as written, byte for byte; the queryable columns of the entry table are copies of it.
+
+### Payload and commitments
+
+Each payload group's value `v` is stored apart from the body, as `canonical(v)` with a fresh 16-byte salt, and the body commits to it as an integrity commitment does ([commitments](canonical.md#commitments)) over the stored bytes:
+
+```text
+SHA-256("sqlalchemy-audit-trail/commit/v1" || 0x00 || u8(len(group)) || group || salt || canonical(v))
+```
+
+Erasing an entry deletes its payload rows, value and salt. The commitment stays in the body, so the leaf does not change.
+
+### The leaf and the tree
+
+The **leaf input** of an entry is
+
+```text
+"sqlalchemy-audit-trail/ledger-entry/v1" LF chain LF incarnation LF seq LF append_time LF body
+```
+
+where `chain` is the chain name, `incarnation`, `seq` and `append_time` are decimal ASCII integers without sign or leading zeros, `append_time` in microseconds since 1970-01-01T00:00:00Z, and `body` the stored body bytes. The append time is the time the append function read under the chain's lock. The **leaf hash** is the RFC 6962 leaf, `SHA-256(0x00 || leaf input)`.
+
+A chain's **tree** is the RFC 6962 Merkle tree of its leaf hashes in `seq` order, `seq` 1 being leaf 0. Node `(level, index)` is the tree hash of leaves `[index * 2^level, (index + 1) * 2^level)`, level 0 being the leaf hash. The **head** of size `n` is `(n, root)`, the root of the tree of the first `n` entries; a new incarnation shares the tree with the one before it. Inclusion and consistency proofs are those of RFC 9162, section 2.1; the [Merkle vectors](https://github.com/WiktorB2004/sqlalchemy-audit-trail/tree/main/docs/spec/vectors/merkle) give roots, frontiers and proofs.
+
+## Package entry types
+
+Each package entry has no commitments and `type_version` 1. The entries the database functions write themselves (`ledger.incarnation_started`, `ledger.cluster_changed`, `ledger.maintenance` and `ledger.bundle_manifest`) have a `declared_at` not after their append time; the first two have a `null` actor.
+
+| Type | Attributes | Written by |
+|---|---|---|
+| `ledger.chain_started` | The chain's config, whole: `detect_restores` (boolean), `precondition` (text or `null`), `protected_types` (array of types), `reason_codes` (array of reason codes, none starting with `ledger.`), as `ChainConfig.as_dict()` gives it. Exactly entry 1 | `create_chain` |
+| `ledger.config_changed` | A whole config as above, with the `detect_restores` of the config before it | `change_config` |
+| `ledger.erased` | `entry_id`, `incarnation` and `seq` of the erased entry, and its `reason_code` | `erase` |
+| `ledger.incarnation_started` | `cause` (`new_cluster`, `recreated` or `new_timeline`), `from` and `to`, two cluster identities. The first entry of an incarnation | restore detection |
+| `ledger.cluster_changed` | `from` and `to`, two cluster identities that show a `pg_upgrade` | restore detection |
+| `ledger.maintenance` | `incarnation`, the one it was appended in, and `reason`, a reason code | `record_maintenance` |
+| `ledger.checkpoint` | `note`: a signed [checkpoint](#checkpoints) of a head of the chain | `record_checkpoint` |
+| `ledger.bundle_manifest` | `sha256`: canonical base64 of the 32-byte [host-files digest](#the-host-files-digest) of a bundle | `record_bundle_manifest` |
+| `ledger.restored` | The signed checkpoint the restore goes back to, the lost range and the incarnation. Defined by `record_restore` | `record_restore` |
+
+A cluster identity is `{"server_major": integer, "system_identifier": decimal text, "table_oid": integer, "timeline": integer}`. Restore detection compares the identity stored before with the one observed and applies the first rule that matches: the table OID changed, cause `new_cluster` when the system identifier changed too, else `recreated`; the system identifier changed and the major version is higher, `ledger.cluster_changed`; the system identifier changed, `new_cluster`; the timeline changed, `new_timeline`. A reason code matches `^[A-Za-z][A-Za-z0-9_.-]{0,63}$`.
+
+## Checkpoints
+
+A checkpoint is a [C2SP tlog-checkpoint](https://c2sp.org/tlog-checkpoint) carried as a signed note:
+
+```text
+<host origin>/<chain>/i<incarnation>
+<size>
+<base64 root>
+[sqlalchemy-audit-trail/ledger-journal/v1 <base64 journal commitment>]
+[extension lines]
+```
+
+- The **origin** names the host, the chain and the incarnation. The host origin is 1 to 200 printable ASCII characters without space or `+`, not ending in `/`; the chain holds no `/`, so the last two `/` split the origin. The incarnation is a decimal integer from 1 to 2<sup>31</sup> − 1 without leading zeros.
+- The **size** is a decimal integer of at least 1 without leading zeros, and the **root** the canonical base64 of the 32-byte root of the tree of that size.
+- The **journal line**, optional, states the commitment of the [erasure journal](#erasure-journals) of the size. It is a field of the package, not an extension line.
+- **Extension lines** belong to the host, under the rules of integrity's extension lines ([checkpoints](bundle-v1.md#checkpoints)); none starts with `sqlalchemy-audit-trail/` in any case.
+
+A note's signatures are checked as the bundle format spec says ([signed notes](bundle-v1.md#signed-notes)), and each key against its window in a key history at the checkpoint's size.
+
+## Erasure journals
+
+The journal of size `n` lists every `ledger.erased` receipt with a `seq` up to `n`, all incarnations together. Its canonical form is
+
+```text
+canonical({"chain": chain, "erasures": [item, ...], "size": n, "v": 1})
+```
+
+with one item per receipt, sorted by `receipt`: `{"entry_id", "incarnation", "reason_code", "receipt", "receipt_id", "seq"}`, where `receipt` and `receipt_id` are the receipt's `seq` and entry id and the others its attributes. A receipt whose attributes are not exactly the four of a receipt is left out. The **commitment** is `SHA-256("sqlalchemy-audit-trail/ledger-journal/v1" || 0x00 || form)`.
+
+## Verification
+
+### What is checked
+
+A verifier reads the entries in `seq` order and checks, for each entry:
+
+1. **Sequence.** `seq` follows the one before (`SEQ_GAP`, with the first `seq` missing), and the entries stop at the size the run is bounded by (`SEQ_GAP`).
+2. **Body.** It parses as an object with exactly the body members, each of its type (`MALFORMED_ENTRY`), and is its own canonical encoding, with a canonical `declared_at`, `id` and commitments (`NON_CANONICAL`).
+3. **Start.** Entry 1 is `ledger.chain_started` (`CHAIN_START_MISSING`). The chain starts in incarnation 1 and the incarnation goes up by one only at a `ledger.incarnation_started` entry, which always starts one (`INCARNATION_MISMATCH`). An append time earlier than the entry before's is noted (`CLOCK_BACK`).
+4. **Leaf.** The leaf hash of the leaf input is the stored leaf hash (`LEAF_MISMATCH`). The tree is built from the leaf hashes computed, not the stored ones.
+5. **Payload.** Each payload row's commitment is the body's for its group, the group is one the body commits to, the salt is 16 bytes (`COMMITMENT_MISMATCH`), and the value is canonical (`NON_CANONICAL`). A committed group without a row needs a `ledger.erased` receipt naming the entry (noted `ERASED`), or fails with `PAYLOAD_MISSING`.
+6. **Package entries**, by type:
+    - every one has no commitments and `type_version` 1, and, for those the functions write, the actor and `declared_at` above (`MALFORMED_ENTRY`);
+    - a config entry holds a whole config; `ledger.chain_started` is entry 1 only; `ledger.config_changed` keeps `detect_restores` (`MALFORMED_ENTRY`). It becomes the chain's config;
+    - a receipt has exactly its four attributes (`MALFORMED_ENTRY`), and names an earlier entry by its `seq`, with that entry's id and incarnation, not of a package type nor of a type the config protects, that had payload and has none left, that no earlier receipt erased, with a reason code the config allows (`RECEIPT_MISMATCH`). It explains its target's missing payload (`ERASED`);
+    - `ledger.incarnation_started` and `ledger.cluster_changed` have exactly their attributes and two identities; the cause, or the `pg_upgrade`, is what restore detection gives for them; their `from` is the `to` of the identity entry before (`MALFORMED_ENTRY`). `ledger.cluster_changed` is noted `CLUSTER_CHANGED`;
+    - `ledger.maintenance` has exactly its attributes, its incarnation the one it was appended in (`MALFORMED_ENTRY`); it explains that incarnation;
+    - `ledger.checkpoint` has exactly a `note` that reads as a checkpoint (`MALFORMED_ENTRY`); its origin names the chain and the entry's incarnation, its size is in that incarnation and below the entry's `seq`, its root is the tree's at that size, by a consistency proof to the tree read so far, and its journal line states the commitment of the journal of the receipts up to its size (`CHECKPOINT_MISMATCH`). Every signature of a known key verifies (`BAD_SIGNATURE`) inside its window (`KEY_NOT_VALID`, `KEY_COMPROMISED`); a checkpoint with no signature of a known key is noted `UNCHECKED_SIGNATURES`;
+    - `ledger.bundle_manifest` has exactly `sha256`, canonical base64 of 32 bytes (`MALFORMED_ENTRY`);
+    - a `ledger.` type the verifier does not know is noted `UNKNOWN_TYPE`.
+
+At the end, an incarnation that a `ledger.incarnation_started` started and no `ledger.maintenance` explains is noted `UNEXPLAINED_INCARNATION`. A database verifier also compares the stored nodes, the state row and the config table with what it rebuilt.
+
+### Findings
+
+| Kind | Failure or note | Raised when | Fields | In a bundle |
+|---|---|---|---|---|
+| `SEQ_GAP` | Failure | Entries are missing, in the middle or at the end | `seq` | Yes |
+| `LEAF_MISMATCH` | Failure | A stored leaf hash is not the leaf of the entry | `seq`, `entry_id` | Yes |
+| `MALFORMED_ENTRY` | Failure | A body, or a package entry, is not in its form | `seq`, `entry_id` | Yes |
+| `NON_CANONICAL` | Failure | A body or a payload value is not its canonical encoding | `seq`, `entry_id`, `group` | Yes |
+| `COLUMN_MISMATCH` | Failure | A queryable column is not the body's | `seq`, `entry_id` | No |
+| `COMMITMENT_MISMATCH` | Failure | A payload row does not match its commitment | `seq`, `entry_id`, `group` | Yes |
+| `PAYLOAD_MISSING` | Failure | A committed group has no row and no receipt | `seq`, `entry_id` | Yes |
+| `RECEIPT_MISMATCH` | Failure | A receipt does not match its target or the config | `seq`, `entry_id` | Yes |
+| `CHAIN_START_MISSING` | Failure | Entry 1 is not `ledger.chain_started` | `seq`, `entry_id` | Yes |
+| `INCARNATION_MISMATCH` | Failure | An incarnation is not started by its entry | `seq`, `entry_id` | Yes |
+| `NODE_MISMATCH` | Failure | A stored node is missing or wrong | `level`, `index` | No |
+| `ROOT_MISMATCH` | Failure | The state row's root is not the entries' | none | No |
+| `STATE_MISMATCH` | Failure | The state row's frontier or last append time is not the entries' | none | No |
+| `CONFIG_MISMATCH` | Failure | The config table is not the newest config entry's | none | No |
+| `TRUNCATED` | Failure | An earlier head, or a trusted checkpoint, is above the entries read | `seq` | Yes |
+| `CHAIN_MISMATCH` | Failure | An earlier head, a trusted checkpoint or a context entry is not of the tree | `seq` | Yes |
+| `CHECKPOINT_MISMATCH` | Failure | A `ledger.checkpoint` entry does not match the chain | `seq`, `entry_id` | Yes |
+| `BAD_SIGNATURE` | Failure | A signature of a known key does not verify | `seq` | Yes |
+| `KEY_NOT_VALID` | Failure | A key signed outside its window | `seq` | Yes |
+| `KEY_COMPROMISED` | Failure | A key signed at or after `compromised_from` | `seq` | Yes |
+| `MANIFEST_MISMATCH` | Failure | A bundle entry does not match the manifest, or the manifest is not of the hash given | none | Only |
+| `UNKNOWN_KEY` | Failure | A checkpoint given is signed only by unknown keys | `seq` | Only |
+| `CLOCK_BACK` | Note | An entry was appended earlier than the one before | `seq`, `entry_id` | Yes |
+| `ERASED` | Note | A receipt explains an entry's missing payload | `seq`, `entry_id` | Yes |
+| `UNEXPLAINED_INCARNATION` | Note | No `ledger.maintenance` explains an incarnation | `seq` | Yes |
+| `CLUSTER_CHANGED` | Note | A `ledger.cluster_changed` entry | `seq`, `entry_id` | Yes |
+| `UNKNOWN_TYPE` | Note | A package type this verifier does not check | `seq`, `entry_id` | Yes |
+| `UNCHECKED_SIGNATURES` | Note | A checkpoint entry has no signature of a known key | `seq`, `entry_id` | Yes |
+| `OUT_OF_SCOPE` | Note | A bundle cannot check something outside its scope | `seq`, and `entry_id` for a receipt | Only |
+| `UNANCHORED` | Note | A host file is under a manifest that is not anchored | none | Only |
+| `UNANCHORED_TAIL` | Note | Entries come after the newest trusted checkpoint that matched | `seq`, `count` | Only |
+
+A finding never holds a stored value or a salt. The order of findings and the wording of their `detail` are not part of the format.
+
+## Bundles of stream type `ledger`
+
+A ledger bundle is a bundle of [version 1](bundle-v1.md) whose `header.json` has `stream_type` `"ledger"`. The zip rules, the `.jsonl` and `.json` rules, the line limit, `keys.json`, the `host/<name>` files and `manifest.note` are those of the bundle format spec, with the chain name as the manifest's `chain`. Its entries MUST be these, in this order:
+
+| # | Entry | Holds |
+|---|---|---|
+| 1 | `header.json` | The version, the stream type, the chain and the scope |
+| 2 | `entries.jsonl` | The entries in scope |
+| 3 | `context.jsonl` | Entries outside the scope, or read out of order, that the checks need |
+| 4 | `nodes.jsonl` | Hashes of the tree before the scope |
+| 5 | `checkpoints.jsonl` | Checkpoints, as signed notes |
+| 6 | `keys.json` | Key ids and a key history |
+| 7 | `host/<name>` | Zero or more files of the writer |
+| 8 | `manifest.note` | The SHA-256 and size of every other entry |
+
+A reader needs random access: it reads `nodes.jsonl`, `context.jsonl` and `checkpoints.jsonl` before `entries.jsonl`.
+
+### `header.json`
+
+| Field | Value |
+|---|---|
+| `bundle_version` | `1` |
+| `stream_type` | `"ledger"` |
+| `chain` | The chain name |
+| `scope` | `{"first": integer, "last": integer}`: the `seq` of the first and last entry in scope, `1 <= first <= last` |
+| `created_at` | A timestamp; a reader does not read it |
+
+The **start** of the scope is `first - 1`.
+
+### Entry records
+
+`entries.jsonl` holds every entry from `first` to `last`, in `seq` order, and `context.jsonl` entries outside it, in `seq` order, one **entry record** per line:
+
+| Field | Value |
+|---|---|
+| `seq` | Integer, at least 1 |
+| `incarnation` | Integer, at least 1 |
+| `appended_at` | The append time, a timestamp |
+| `body` | base64 of the body bytes as stored |
+| `leaf_hash` | base64 of the stored leaf hash |
+| `payload` | The payload rows still stored, sorted by group: `{"group": text, "salt": base64, "value": base64 of the stored bytes}` |
+
+The columns a database stores as copies of the body are not carried: a reader takes them from the body.
+
+`context.jsonl` holds:
+
+- when the start is above 0, the entry at the start, the newest `ledger.chain_started` or `ledger.config_changed`, the newest `ledger.incarnation_started`, the newest `ledger.incarnation_started` or `ledger.cluster_changed`, and every `ledger.erased`, each up to the start; and the entry at the size of each checkpoint of `checkpoints.jsonl` below the start;
+- the entry each receipt in scope erases;
+- each receipt after `last` that erases an entry in scope.
+
+A context entry in scope MUST be byte for byte its line in `entries.jsonl`.
+
+### `nodes.jsonl`
+
+When the start is above 0: the hashes of the tree of the start's size that the checks need, as stored, sorted by `(level, index)`, one per line, `{"level": integer, "index": integer, "hash": base64 of 32 bytes}`, each node entirely before the start. They are the frontier of the start (one node per set bit of the start, largest first), the nodes of the inclusion proof of each context entry up to the start in the tree of the start, and the nodes before the start of the consistency proofs from the size of each checkpoint below the start: to the start for those of `checkpoints.jsonl`, to the entry's `seq` for `ledger.checkpoint` entries in scope. It is empty when the start is 0.
+
+### `checkpoints.jsonl`
+
+One checkpoint per line: `source`, `"given"` or `"chain"`; `seq`, the `seq` of the `ledger.checkpoint` entry that recorded it, or `null`; `note`, the checkpoint note. A writer includes the checkpoints it was given, the newest `ledger.checkpoint` entry up to the start, and the `ledger.checkpoint` entries after `last` of a size up to `last`. `source` and `seq` are informative.
+
+### The host-files digest
+
+The digest a `ledger.bundle_manifest` entry holds is
+
+```text
+SHA-256("sqlalchemy-audit-trail/ledger-host-files/v1" || 0x00 || canonical({"chain": chain, "files": [{"name": name, "sha256": base64, "size": integer}, ...]}))
+```
+
+over the host files in zip order, each with its entry name (`host/...`), the SHA-256 of its bytes and its size: what the manifest lists for them.
+
+### Malformed ledger bundles
+
+A ledger bundle is malformed, an error and not a report, when it is malformed as the bundle format spec says for the zip, the lines, the host files, `keys.json` and `manifest.note`, or when:
+
+- `header.json` has another `bundle_version`, no chain name, or a scope that is not a range of entries;
+- an entry record has a field of the wrong type, a payload whose groups are not distinct and sorted, or `entries.jsonl` is not in increasing `seq` order inside the scope; `context.jsonl` is not in increasing `seq` order; a context entry in scope is not its line in `entries.jsonl`;
+- a node is not at a position entirely before the start, is not 32 bytes, or comes twice;
+- when the start is above 0, `nodes.jsonl` lacks a node of the start's frontier, or `context.jsonl` lacks the entry at the start;
+- a checkpoint record has another `source`, a `seq` that is not an integer or `null`, or a note that is not a ledger checkpoint.
+
+### Verifying a ledger bundle
+
+The inputs are those of an audit bundle but retention and the system severity: trusted keys, trusted checkpoints (ledger checkpoints), a key history, *require signatures* (every checkpoint used must be signed), and a manifest hash.
+
+1. Read `manifest.note`, `header.json`, `nodes.jsonl`, `context.jsonl` and `checkpoints.jsonl`.
+2. When the start is above 0, the tree starts from the frontier of the start; the entry before the scope is the context entry at the start; the config, the start of its incarnation and the last identity are those of the newest context entries above, up to the start. Each context entry up to the start MUST be in the tree of the start: an inclusion proof from `nodes.jsonl` of its leaf hash, computed from its record, against the frontier's root; otherwise fail with `CHAIN_MISMATCH` (`seq`, `entry_id`).
+3. Check the entries of `entries.jsonl` as [above](#what-is-checked), the run bounded by `last`. An entry before the scope is read from `context.jsonl` when a receipt names it; the receipts up to the start, for journals and second receipts, are those of `context.jsonl`. A proof the checks need is built from the nodes the entries in scope close and from `nodes.jsonl`; a node that spans the start is folded from its halves.
+4. A receipt in `context.jsonl` after `last` that names an entry in scope whose payload is missing explains it with an `OUT_OF_SCOPE` note (`seq` of the entry, `entry_id`): it is outside the tree the bundle shows.
+5. Check the trusted checkpoints: the checkpoints given, those of `checkpoints.jsonl` with a signature line of a trusted key, and the notes of `ledger.checkpoint` entries in scope with one. Findings about the last group are those of step 3; for the others, as listed:
+    - a size above `last`: note `OUT_OF_SCOPE` (`seq`: the size), not used;
+    - unsigned: used if given and signatures are not required, else fail with `BAD_SIGNATURE` (`seq`) and do not use it; signed: verify the note, `UNKNOWN_KEY` or `BAD_SIGNATURE` (`seq`), and each verified key in its window at the size, `KEY_NOT_VALID` or `KEY_COMPROMISED` (`seq`); a failure means it is not used;
+    - another chain in the origin: `CHAIN_MISMATCH` (`seq`);
+    - a size below the start: its root must lead to the root of the start by a consistency proof from `nodes.jsonl`; when the bundle lacks a node of it, note `OUT_OF_SCOPE` (`seq`) and do not use it;
+    - a size above the last entry read: `TRUNCATED` (`seq`);
+    - otherwise its root must be the root of the tree of its size;
+    - and the incarnation of the origin must be that of the entry at its size, when the bundle holds it. A root or incarnation that does not match: `CHAIN_MISMATCH` (`seq`).
+
+    A checkpoint that passes **matches**. The report is `ANCHORED` when one matches. When the last entry read is after the largest size that matched, note `UNANCHORED_TAIL` (`seq`: one after that size, `count`: the entries after it).
+6. Check `keys.json` and [the manifest](bundle-v1.md#the-manifest-and-its-anchors) as an audit bundle's (`MANIFEST_MISMATCH`, `BAD_SIGNATURE`, `KEY_NOT_VALID`, `KEY_COMPROMISED`). The host files are anchored by a trusted signature of the manifest, by the manifest hash given, or by the log: a `ledger.bundle_manifest` entry in scope whose digest is the [host-files digest](#the-host-files-digest) of the host files read, at a `seq` up to the largest size a trusted checkpoint matched. Otherwise each host file is noted `UNANCHORED`.
+
+The report has `status` (`FAILED` with any failure, else `VALID_WITH_NOTES` with any note, else `VALID`), `anchor`, `verified_to` (the `seq` of the last entry read), `failures` and `notes`. The reference verifier also returns the head of the entries read and `since`, the start when it is above 0.
+
+### What a ledger bundle verifier cannot check
+
+- The stored columns, nodes, state row and config table: a bundle carries none of them, so it never reports `COLUMN_MISMATCH`, `NODE_MISMATCH`, `ROOT_MISMATCH`, `STATE_MISMATCH` or `CONFIG_MISMATCH`.
+- That the context entries before the scope are the newest of their types, or that every receipt before the scope is there: they are proven to be in the tree, not to be all of it. A missing receipt shows only where a journal line commits to it.
+- Receipts after the scope: they are outside the tree the bundle shows, so they explain a missing payload only as a note.
+- That the bundle is the real chain, without a trusted checkpoint.
+
+## Stability
+
+This format does not change within the 0.x minor releases after the one it ships in. A change to an encoding or a hash input gets a new domain tag; a change to the bundle layout gets a new bundle version. New package entry types are added as new types: a verifier that does not know one notes `UNKNOWN_TYPE`.
+
+## Reference command line
+
+`python -m audit_trail.integrity verify-bundle FILE --keys KEYFILE` reads the stream type and checks a ledger bundle too, with `--checkpoint` (a ledger checkpoint note), `--key-history`, `--manifest-sha256`, `--require-signatures`, `--require-anchor` and `--json`. `--retention`, `--transaction-retention` and `--system-severity` do not apply to a ledger bundle and exit with 2. A finding's `entry_id` prints as text. This section is informative.
+
+## Test vectors
+
+The vectors are under [`docs/spec/vectors/ledger/`](https://github.com/WiktorB2004/sqlalchemy-audit-trail/tree/main/docs/spec/vectors/ledger), each a bundle, `<name>.zip`, and a JSON file, `<name>.json`, with `description`, `bundle`, `options` (`keys`, `checkpoints`, `key_history`, `require_signatures`, `manifest_sha256`) and `expected` (`status`, `anchor`, `verified_to`, `failures`, `notes`, each finding with its kind and its fields that are not `null`, without `detail`). A verifier passes a vector when it gives the same status, anchor and `verified_to`, and the same failures and notes in any order. Keys, entry ids, times and salts are fixed and the zip entries stored, so `tests/unit/ledger_vectors.py` (`uv run python -m tests.unit.ledger_vectors`) rebuilds the files byte for byte; a test fails when they differ, when a vector does not give its expected report, or when a kind a ledger bundle verifier reports has no vector.
+
+Most vectors are built from one chain: `ledger.chain_started`, two notes with payload, a `ledger.bundle_manifest` of the host file, a `ledger.checkpoint` of size 4 signed by a trusted key, and a note.
+
+| Vector | Shows |
+|---|---|
+| `valid` | `VALID`, `ANCHORED`: the whole chain, a checkpoint of its last entry given, the host file anchored by the log |
+| `valid-range` | `VALID`: entries 3 to 6, from the frontier of size 2 and the context entries |
+| `recorded-checkpoint-before-scope` | `ANCHORED`, `UNANCHORED_TAIL`: entry 6 alone, anchored by the checkpoint recorded at 5, of size 4, by a consistency proof from `nodes.jsonl` |
+| `manifest-sha256` | `VALID`: another host file, anchored by the manifest hash given |
+| `manifest-signed` | `VALID`: another host file, under a manifest a trusted key signed |
+| `manifest-mismatch` | `MANIFEST_MISMATCH`, `UNANCHORED`: the host file changed after the manifest |
+| `unanchored` | `UNANCHORED`: another host file, under an unsigned manifest |
+| `unanchored-tail` | `UNANCHORED_TAIL`: only the checkpoint recorded at 5 |
+| `seq-gap` | `SEQ_GAP`: the entries end before the scope |
+| `truncated` | `TRUNCATED`, `SEQ_GAP`: a checkpoint given above the entries read |
+| `leaf-mismatch` | `LEAF_MISMATCH` |
+| `malformed-entry` | `MALFORMED_ENTRY` |
+| `non-canonical` | `NON_CANONICAL` |
+| `commitment-mismatch` | `COMMITMENT_MISMATCH` |
+| `payload-missing` | `PAYLOAD_MISSING` |
+| `erased` | `ERASED`: a receipt, and a checkpoint with a journal line |
+| `receipt-mismatch` | `RECEIPT_MISMATCH`, `ERASED` |
+| `chain-start-missing` | `CHAIN_START_MISSING` |
+| `incarnation-mismatch` | `INCARNATION_MISMATCH` |
+| `chain-mismatch` | `CHAIN_MISMATCH`, `UNANCHORED_TAIL`: a checkpoint given with another root |
+| `checkpoint-mismatch` | `CHECKPOINT_MISMATCH` |
+| `bad-signature` | `BAD_SIGNATURE` |
+| `key-not-valid` | `KEY_NOT_VALID` |
+| `key-compromised` | `KEY_COMPROMISED` |
+| `unknown-key` | `UNKNOWN_KEY` |
+| `clock-back` | `CLOCK_BACK` |
+| `unexplained-incarnation` | `UNEXPLAINED_INCARNATION` |
+| `cluster-changed` | `CLUSTER_CHANGED` |
+| `unknown-type` | `UNKNOWN_TYPE` |
+| `unchecked-signatures` | `UNCHECKED_SIGNATURES` |
+| `out-of-scope` | `OUT_OF_SCOPE`: a receipt after the scope, and a checkpoint given after it |

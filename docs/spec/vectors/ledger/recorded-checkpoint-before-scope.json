@@ -1,0 +1,27 @@
+{
+  "description": "ANCHORED, UNANCHORED_TAIL: entry 6 alone, anchored by the checkpoint recorded at seq 5, of size 4, before the scope, through a consistency proof from nodes.jsonl",
+  "bundle": "recorded-checkpoint-before-scope.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "VALID_WITH_NOTES",
+    "anchor": "ANCHORED",
+    "verified_to": 6,
+    "failures": [],
+    "notes": [
+      {
+        "kind": "UNANCHORED_TAIL",
+        "seq": 5,
+        "count": 2
+      }
+    ]
+  }
+}
