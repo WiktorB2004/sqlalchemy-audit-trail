@@ -29,10 +29,13 @@ third line, the commitment of an erasure journal (``_journal``)::
 A checkpoint without a journal is still written as version 1, byte for
 byte as before. The lines after the statement belong to the application
 (``export_checkpoint``'s ``extensions``): signed with the rest of the text,
-never read by ``verify``. Each is non-empty, at most 1024 bytes of UTF-8,
-without control or invisible format characters or line breaks, and lines
-starting with
-``sqlalchemy-audit-trail/`` are reserved for the package.
+never read by ``verify``. Each is at most 1024 bytes of UTF-8 and reads as
+what it says: not empty or whitespace only, without control, format,
+private-use or unassigned characters, invisible letters or line breaks, and
+not starting with ``sqlalchemy-audit-trail/`` in any case, which is reserved
+for the package. A reader keeps accepting the lines 0.5.0 wrote
+(``check_extension(..., reading=True)``), so its signed notes still
+read and verify.
 
 It travels as a C2SP signed note (``_note``), so existing note tooling can
 check the signatures. It is not a C2SP tlog-checkpoint: the head is a hash
@@ -44,10 +47,11 @@ this one. A checkpoint exported without a key is the text alone.
 
 from __future__ import annotations
 
+import copy
 import json
 import unicodedata
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from typing import Any
 
@@ -181,7 +185,8 @@ class Checkpoint:
 
         Raises:
             NoteError: ``MALFORMED``: not a note, its statement is not one of
-                a known version, or an extension line is not valid.
+                a known version, or an extension line is one no version
+                could write (``check_extension(..., reading=True)``).
         """
         parsed = parse_note(note)
         lines = parsed.text[:-1].split("\n")
@@ -191,46 +196,82 @@ class Checkpoint:
         size, read = reader
         if len(lines) < size:
             raise _malformed("the statement is cut short")
+        extensions = tuple(lines[size:])
         try:
-            checkpoint = replace(read(lines[:size]), extensions=tuple(lines[size:]))
+            statement = read(lines[:size])
+            for line in extensions:
+                check_extension(line, reading=True)
         except ValueError as exc:
             if isinstance(exc, NoteError):
                 raise
             raise _malformed(str(exc)) from None
+        checkpoint = _unchecked(statement, extensions=extensions)
         if checkpoint.text != parsed.text:
             raise NoteError("MALFORMED", "the checkpoint statement is not canonical")
         return _replace_signatures(checkpoint, parsed.signatures)
 
 
-def check_extension(line: str) -> None:
+def check_extension(line: str, *, reading: bool = False) -> None:
     """Refuse a line an application may not add to a checkpoint.
 
-    An extension line is non-empty text of at most ``MAX_EXTENSION_LENGTH``
-    UTF-8 bytes, with no control character (C0, DEL or C1), no line or
-    paragraph separator, no surrogate and no format character, and does not
-    start with ``RESERVED_PREFIX``. Format characters (Unicode ``Cf``: bidi
-    overrides such as U+202E, zero-width characters, the soft hyphen) are
-    refused because they hide or reorder text in a log or a terminal, and a
-    signed line should read as what it says.
+    An extension line is text of at most ``MAX_EXTENSION_LENGTH`` UTF-8
+    bytes that reads as what it says. It is refused when it:
+
+    - is empty, or only whitespace (a lone space, for example);
+    - has a control character (C0, DEL or C1), a line or paragraph
+      separator, a surrogate or a format character (Unicode ``Cf``: bidi
+      overrides such as U+202E, zero-width characters, the soft hyphen),
+      which hide or reorder text in a log or a terminal;
+    - has a private-use (``Co``) or unassigned (``Cn``, in the Unicode
+      version of the running Python) code point, which shows as nothing
+      or as whatever a font makes of it;
+    - has an invisible letter: U+115F, U+1160, U+3164 and U+FFA0 (the
+      Hangul fillers) or U+2800 (the braille blank);
+    - starts with ``RESERVED_PREFIX`` in any case
+      (``SQLAlchemy-Audit-Trail/``, for example).
+
+    ``reading`` checks a line read back from a note instead, by the
+    rules 0.5.0 wrote under: non-empty, no ``Cc``, ``Cf``, ``Cs``, ``Zl`` or
+    ``Zp`` character, and not starting with ``RESERVED_PREFIX`` exactly. A
+    line 0.5.0 could sign still reads, so its notes keep verifying.
 
     Raises:
         ValueError: The line is not one.
     """
     if not isinstance(line, str) or not line:
         raise ValueError("an extension line is non-empty text")
-    if any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in line):
+    refused = _REFUSED_0_5 if reading else _REFUSED
+    if any(unicodedata.category(c) in refused for c in line):
         raise ValueError(
-            f"extension line {line!r} has a control or format character or a line break"
+            f"extension line {line!r} has a control, format, private-use or "
+            "unassigned character or a line break"
         )
     if len(line.encode()) > MAX_EXTENSION_LENGTH:
         raise ValueError(
             f"an extension line is at most {MAX_EXTENSION_LENGTH} bytes of UTF-8"
         )
-    if line.startswith(RESERVED_PREFIX):
+    reserved = line if reading else line.casefold()
+    if reserved.startswith(RESERVED_PREFIX):
         raise ValueError(
             f"extension line {line!r} starts with {RESERVED_PREFIX}, which is "
             "reserved for the package"
         )
+    if reading:
+        return
+    if line.isspace():
+        raise ValueError(f"extension line {line!r} is only whitespace")
+    if any(c in INVISIBLE_LETTERS for c in line):
+        raise ValueError(f"extension line {line!r} has an invisible letter")
+
+
+INVISIBLE_LETTERS = frozenset("\u115f\u1160\u3164\uffa0\u2800")
+"""Letters and symbols that render as blank space, refused in extension lines."""
+
+_REFUSED_0_5 = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
+"""Unicode categories an extension line could not hold in 0.5.0."""
+
+_REFUSED = _REFUSED_0_5 | {"Co", "Cn"}
+"""Unicode categories an extension line may not hold."""
 
 
 def check_extensions(lines: Iterable[str]) -> tuple[str, ...]:
@@ -250,7 +291,22 @@ def check_extensions(lines: Iterable[str]) -> tuple[str, ...]:
 def _replace_signatures(
     checkpoint: Checkpoint, signatures: tuple[NoteSignature, ...]
 ) -> Checkpoint:
-    return replace(checkpoint, signatures=signatures)
+    return _unchecked(checkpoint, signatures=signatures)
+
+
+def _unchecked(checkpoint: Checkpoint, **changes: Any) -> Checkpoint:
+    """``checkpoint`` with ``changes``, without checking the extension lines again.
+
+    A checkpoint read from a note may hold lines only 0.5.0 could write;
+    adding a signature to it must not refuse them.
+    """
+    names = {field.name for field in fields(Checkpoint)}
+    if not names.issuperset(changes):
+        raise TypeError(f"not Checkpoint fields: {sorted(set(changes) - names)}")
+    changed = copy.copy(checkpoint)
+    for name, value in changes.items():
+        object.__setattr__(changed, name, value)
+    return changed
 
 
 def _malformed(why: str) -> NoteError:

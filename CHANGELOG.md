@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Checkpoint extension lines must read as what they say: `export_checkpoint()`, `prepare_checkpoint()` and `Checkpoint` also refuse a line that is only whitespace, has a private-use or unassigned code point or a blank-looking letter (U+115F, U+1160, U+3164, U+FFA0, U+2800), or starts with `sqlalchemy-audit-trail/` in another case. Notes signed by 0.5.0 with such lines still read and verify: `Checkpoint.from_note()` accepts every line 0.5.0 could write, and a read checkpoint can still be cosigned. The bundle specification states both rules
+
 ## 0.5.0 - 2026-12-01
 
 ### Changed

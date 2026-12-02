@@ -198,7 +198,15 @@ sqlalchemy-audit-trail/checkpoint/v2
 
 The second line is the version 1 line, with `v` still `1`. The third line is the canonical encoding of an object with exactly the member `erasure_journal`: base64 of 32 bytes, the SHA-256 commitment of the journal's canonical form. A reader MUST refuse a statement whose third line is not exactly that canonical encoding. A checkpoint without a journal is a version 1 statement. A bundle verifier reads a version 2 checkpoint as the version 1 checkpoint of its first two lines: the journal is not in the bundle, and the verifier does not check the commitment. `reapply_erasures()` checks it against the journal it is given.
 
-An extension line belongs to the application: it is signed with the statement and never interpreted. It is non-empty text of at most 1024 bytes of UTF-8, with no control character, format character (Unicode `Cf`, such as a bidi override), surrogate, line separator or paragraph separator, and does not start with `sqlalchemy-audit-trail/`, which is reserved for the package.
+An extension line belongs to the application: it is signed with the statement and never interpreted. A writer MUST NOT write a line that does not read as what it says. A line is at most 1024 bytes of UTF-8, and is refused when it:
+
+- is empty, or only whitespace (such as a lone space);
+- has a control character (Unicode `Cc`), format character (`Cf`, such as a bidi override), surrogate (`Cs`), line separator (`Zl`) or paragraph separator (`Zp`);
+- has a private-use (`Co`) or unassigned (`Cn`) code point, in the Unicode version the writer knows;
+- has U+115F, U+1160, U+3164 or U+FFA0 (the Hangul fillers) or U+2800 (the braille blank), which render as blank space;
+- starts with `sqlalchemy-audit-trail/` in any case (compared after Unicode case folding), which is reserved for the package.
+
+A reader MUST accept every line 0.5.0 could write, so that its signed notes keep verifying: a line that is non-empty, at most 1024 bytes of UTF-8, with no `Cc`, `Cf`, `Cs`, `Zl` or `Zp` character, and that does not start with `sqlalchemy-audit-trail/` exactly. A reader MUST refuse any other line as malformed. A checkpoint read with such a line still verifies; only a new checkpoint may not carry one.
 
 A reader accepts every statement version up to its own; a reader of bundle version 1 MUST accept statement versions 1 and 2. A checkpoint whose first line is a statement version the reader does not know is malformed.
 

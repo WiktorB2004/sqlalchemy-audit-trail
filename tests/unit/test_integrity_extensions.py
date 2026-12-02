@@ -177,6 +177,87 @@ def test_extensions_must_be_lines_not_one_string() -> None:
         replace(base(), extensions="example/a: b")  # type: ignore[arg-type]
 
 
+WRITTEN_BY_0_5 = [
+    "\u3164",
+    "example/blank: \u3164",
+    "example/blank: \u115f",
+    "example/blank: \u1160",
+    "example/blank: \uffa0",
+    "example/blank: \u2800",
+    " ",
+    "   ",
+    "\u3000",
+    "example/private: \ue000",
+    "example/private: \U000f0000",
+    "example/unassigned: \u0378",
+    "example/unassigned: \U0010fffe",
+    "SQLAlchemy-Audit-Trail/journal: x",
+    "SQLALCHEMY-AUDIT-TRAIL/checkpoint/v1",
+    "\u017fqlalchemy-audit-trail/x",
+]
+"""Lines 0.5.0 signed that are refused now when a checkpoint is built."""
+WRITTEN_BY_0_5_IDS = [
+    "Hangul filler alone",
+    "Hangul filler",
+    "Hangul choseong filler",
+    "Hangul jungseong filler",
+    "halfwidth Hangul filler",
+    "braille blank",
+    "lone space",
+    "spaces",
+    "ideographic space",
+    "private use",
+    "supplementary private use",
+    "unassigned",
+    "noncharacter",
+    "reserved, mixed case",
+    "reserved header, upper case",
+    "reserved, long s",
+]
+
+
+@pytest.mark.parametrize("line", WRITTEN_BY_0_5, ids=WRITTEN_BY_0_5_IDS)
+def test_a_line_that_does_not_read_as_what_it_says_is_refused(line: str) -> None:
+    with pytest.raises(ValueError, match=r"extension line"):
+        check_extension(line)
+    with pytest.raises(ValueError, match=r"extension line"):
+        replace(base(), extensions=(line,))
+
+
+@pytest.mark.parametrize("line", WRITTEN_BY_0_5, ids=WRITTEN_BY_0_5_IDS)
+def test_a_line_0_5_0_could_sign_still_reads(line: str) -> None:
+    check_extension(line, reading=True)
+    checkpoint = Checkpoint.from_note(GOLDEN["text"] + line + "\n")
+    assert checkpoint.extensions == (line,)
+    assert checkpoint.text == GOLDEN["text"] + line + "\n"
+
+
+def test_a_0_5_0_note_with_such_lines_still_verifies() -> None:
+    vector = VECTOR["read_only"]
+    checkpoint = Checkpoint.from_note(vector["signed_note"])
+    assert checkpoint.extensions == tuple(vector["extensions"])
+    assert checkpoint.to_note() == vector["signed_note"]
+    assert checkpoint.verify(verifier()) == [KEY["key_id"]]
+    for line in vector["extensions"]:
+        with pytest.raises(ValueError, match=r"extension line"):
+            check_extension(line)
+
+
+def test_a_0_5_0_note_with_such_lines_can_be_cosigned() -> None:
+    p256 = EcdsaP256Signer.generate("audit.example/p256")
+    note = Checkpoint.from_note(VECTOR["read_only"]["signed_note"]).signed([p256])
+    parsed = Checkpoint.from_note(note.to_note())
+    both = KeyVerifier([KEY["vkey"], p256.vkey])
+    assert parsed.verify(both) == [KEY["key_id"], p256.key_id]
+    assert parsed.extensions == tuple(VECTOR["read_only"]["extensions"])
+
+
+def test_a_read_checkpoint_rebuilt_with_such_lines_is_refused() -> None:
+    checkpoint = Checkpoint.from_note(VECTOR["read_only"]["signed_note"])
+    with pytest.raises(ValueError, match=r"extension line"):
+        replace(checkpoint, signatures=())
+
+
 @pytest.mark.parametrize("line", [line for line in BAD_LINES if line])
 def test_a_note_with_an_invalid_extension_line_is_malformed(line: str) -> None:
     text = GOLDEN["text"] + line + "\n"

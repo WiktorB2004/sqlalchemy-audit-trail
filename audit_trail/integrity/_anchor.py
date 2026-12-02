@@ -186,10 +186,12 @@ def export_checkpoint(
         replication_timeout: How long to wait for that.
         extensions: The application's own lines, added after the statement
             and signed with it; ``Checkpoint.extensions`` gives them back.
-            Each is non-empty, at most 1024 bytes of UTF-8, without control
-            or format characters or line breaks, and does not start with
-            ``sqlalchemy-audit-trail/``. They are not stored in the block:
-            keep them with the checkpoint.
+            Each is at most 1024 bytes of UTF-8 and reads as what it says
+            (``check_extension``): not only whitespace, without control,
+            format, private-use or unassigned characters, blank-looking
+            letters or line breaks, and not starting with
+            ``sqlalchemy-audit-trail/`` in any case. They are not stored in
+            the block: keep them with the checkpoint.
         journal: An erasure journal (``erasure_journal``) to commit to: the
             statement becomes version 2, with its commitment. Each block it
             states must be in the chain, with that hash, at or before the
