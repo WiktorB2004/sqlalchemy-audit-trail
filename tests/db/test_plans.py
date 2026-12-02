@@ -17,6 +17,7 @@ from sqlalchemy.pool import NullPool
 
 from audit_trail.maintenance import ensure_partitions
 from audit_trail.query import AuditQuery, Cursor
+from audit_trail.visibility import Visibility
 from tests.conftest import with_driver
 from tests.db.listener_support import Sev, create_trail
 from tests.db.plan_support import (
@@ -195,6 +196,38 @@ def test_sixth_execution_psycopg(
     )
 
     check_plans(notices)
+
+
+def marked_page(query: AuditQuery, session: Session) -> None:
+    visibility = Visibility(exclude_verbs={"shop.y"}, mark_hidden=True)
+    page = query.list_groups(
+        session,
+        severities={Sev.HIGH},
+        cursor=CURSOR,
+        limit=LIMIT,
+        visibility=visibility,
+    )
+    assert len(page.groups) == LIMIT
+    assert not [group for group in page.groups if group.partial]
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_marked_sixth_execution_psycopg(
+    query: AuditQuery, database_url: str, mode: str
+) -> None:
+    notices = sixth_execution(
+        database_url, mode, lambda session: marked_page(query, session)
+    )
+
+    # The query for hidden entries reads the page's month only, like stage 2.
+    (hidden,) = [
+        plan for statement, plan in explained(notices) if "IS NOT true" in statement
+    ]
+    check_custom(hidden)
+    assert relations(hidden) == {
+        "audit_activity_10_p2026_02",
+        "audit_activity_40_p2026_02",
+    }
 
 
 @pytest.fixture(params=["asyncpg", "psycopg"])
