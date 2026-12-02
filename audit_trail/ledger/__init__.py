@@ -16,8 +16,13 @@ row audit and write in the same transaction.
   the grants of the application role.
 - ``create_chain`` starts a chain with its ``ledger.chain_started`` entry,
   which records its config.
-- ``append`` and ``append_many`` append entries, ``acreate_chain``,
-  ``aappend`` and ``aappend_many`` on an ``AsyncConnection``.
+- ``add`` buffers an entry in a session, sync or async, to be appended
+  at its commit; the returned ``PendingHead`` gets the head once the
+  transaction has committed. It is the recommended way to write from a
+  session.
+- ``append`` and ``append_many`` append entries on a connection,
+  ``acreate_chain``, ``aappend`` and ``aappend_many`` on an
+  ``AsyncConnection``.
 - ``erase`` deletes an entry's payload through a second definer function
   and appends its receipt, ``ledger.erased``; ``change_config`` replaces a
   chain's config, recorded in ``ledger.config_changed``; ``aerase`` and
@@ -40,6 +45,7 @@ from audit_trail.ledger._append import (
     append_many,
     create_chain,
 )
+from audit_trail.ledger._buffer import PendingHead, add
 from audit_trail.ledger._entry import (
     CHAIN_STARTED,
     CONFIG_CHANGED,
@@ -89,10 +95,12 @@ __all__ = [
     "Head",
     "LedgerBusyError",
     "LedgerTables",
+    "PendingHead",
     "aappend",
     "aappend_many",
     "achange_config",
     "acreate_chain",
+    "add",
     "aerase",
     "append",
     "append_many",
