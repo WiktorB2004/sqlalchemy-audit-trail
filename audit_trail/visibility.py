@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import threading
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, ClassVar, Final, TypeAlias, cast
@@ -47,6 +48,10 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+# How many unknown actor types a `by_actor_type` resolver warns about; later
+# ones get the default without a warning.
+_MAX_WARNED_TYPES: Final = 1024
 
 # The ``TransactionHeader`` fields that may be hidden: all but ``id``,
 # ``issued_at`` and ``from_snapshot``.
@@ -298,7 +303,8 @@ def by_actor_type(
 
     The resolver looks ``ctx.actor_type`` up in ``mapping``. An actor type
     that is not in it gets ``default``, which shows nothing unless given, and
-    a warning is logged the first time each such type is seen.
+    a warning is logged the first time each such type is seen (for the
+    first 1024 such types; later ones get no warning).
 
     Example::
 
@@ -350,14 +356,21 @@ def by_actor_type(
     by_type = dict(mapping)
     free = frozenset(unscoped)
     unknown: set[str] = set()
+    lock = threading.Lock()
+
+    def first_seen(actor_type: str) -> bool:
+        with lock:
+            if actor_type in unknown or len(unknown) >= _MAX_WARNED_TYPES:
+                return False
+            unknown.add(actor_type)
+            return True
 
     def resolve(ctx: AuditContext) -> Visibility:
         actor_type = ctx.actor_type
         visibility = by_type.get(actor_type)
         if visibility is None:
             visibility = default
-            if actor_type not in unknown:
-                unknown.add(actor_type)
+            if first_seen(actor_type):
                 logger.warning(
                     "by_actor_type: no visibility for actor type %r, using the default",
                     actor_type,
@@ -453,14 +466,19 @@ def _show(value: object) -> str:
     return repr(value)
 
 
-def _mask_activity(row: ActivityRow, visibility: Visibility) -> ActivityRow:
-    # A copy of `row` with the values `visibility` hides masked; `row` and
-    # the values it shares with other rows are left as they are.
+def _hidden_fields(visibility: Visibility, object_type: str | None) -> frozenset[str]:
+    # The fields `visibility` hides in the entries on objects of this type.
     fields = frozenset(visibility.hidden_fields)
-    object_type = row["object_type"]
     rule = None if object_type is None else visibility.types.get(object_type)
     if rule is not None:
         fields |= frozenset(rule.hidden_fields)
+    return fields
+
+
+def _mask_activity(row: ActivityRow, visibility: Visibility) -> ActivityRow:
+    # A copy of `row` with the values `visibility` hides masked; `row` and
+    # the values it shares with other rows are left as they are.
+    fields = _hidden_fields(visibility, row["object_type"])
     header = frozenset(visibility.hidden_header_fields)
     if not fields and not header:
         return row

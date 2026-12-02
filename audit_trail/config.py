@@ -34,10 +34,11 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-    from sqlalchemy.orm import Session, sessionmaker
+    from sqlalchemy.orm import Session, registry, sessionmaker
 
     from audit_trail.integrity._options import Integrity
     from audit_trail.privacy import ScrubbedRecord, ScrubResult
+    from audit_trail.query import LabelResolver
     from audit_trail.visibility import Visibility, VisibilityResolver
     from audit_trail.writer import Entry, TransactionValues
 
@@ -182,7 +183,8 @@ class AuditTrail:
         maintenance: Partition management on ``engine``, for example
             ``audit.maintenance.ensure_partitions()``.
         query: Read queries, for example ``audit.query.list_groups(session)``.
-        visibility: The default visibility resolver, or ``None``.
+        visibility: The default visibility resolver, or ``None``. Read-only:
+            it is ``query.visibility``.
         durable_engine: The engine durable writes use.
 
     Raises:
@@ -267,7 +269,39 @@ class AuditTrail:
             visibility=visibility,
             context_provider=context_provider,
         )
-        self.visibility = visibility
+
+    @property
+    def visibility(self) -> VisibilityResolver | None:
+        # Read-only, so it cannot differ from the resolver `query` applies.
+        return self.query.visibility
+
+    def label_resolver(self, base: registry | type[Any]) -> LabelResolver:
+        """Return a ``LabelResolver`` that applies this trail's default visibility.
+
+        It gets the trail's ``tables``, ``visibility`` resolver and
+        ``context_provider``. A ``LabelResolver`` built by hand gets no
+        default unless it is given one, so it labels objects of entries a
+        caller may not see.
+
+        Args:
+            base: The registry of the models, or a declarative base class
+                using it, as for ``LabelResolver``.
+
+        Returns:
+            The resolver.
+
+        Raises:
+            TypeError: ``base`` is neither a registry nor a declarative base
+                class.
+        """
+        from audit_trail.query import LabelResolver
+
+        return LabelResolver(
+            self.tables,
+            base,
+            visibility=self.visibility,
+            context_provider=self.context_provider,
+        )
 
     def install(
         self,

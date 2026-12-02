@@ -75,6 +75,11 @@ ROWS = [
     Row("v1", "T5", "Invoice", "6", "invoice.viewed", {"payload": {}}),
     Row("v2", "T6", "Invoice", "6", "invoice.viewed", {"payload": {}}),
     Row("v3", "T7", "Invoice", "6", "invoice.viewed", {"payload": {}}, "bob"),
+    # Rows that differ only in the hidden iban: merged as when nothing is hidden.
+    Row("c1", "T8", "Invoice", "7", UPDATED, {"changes": {"iban": ["A", "B"]}}),
+    Row("c2", "T8", "Invoice", "7", UPDATED, {"changes": {"iban": ["B", "C"]}}),
+    Row("c3", "T8", "Invoice", "8", UPDATED, {"changes": {"iban": ["A", "B"]}}),
+    Row("c4", "T8", "Invoice", "8", UPDATED, {"changes": {"iban": ["B", "A"]}}),
 ]
 
 
@@ -183,6 +188,18 @@ def test_hidden_field_that_changes_nothing_is_dropped(data: Data) -> None:
     (row,) = groups(data, Visibility(hidden_fields={"iban"}))["T1"].activities
 
     assert row["data"]["changes"] == {"amount": [1, 2]}
+
+
+def test_hidden_fields_do_not_change_compaction(data: Data) -> None:
+    shown = groups(data, None)["T8"].activities
+    hidden = groups(data, Visibility(hidden_fields={"iban"}))["T8"].activities
+
+    # Invoice 7 merges into one row, invoice 8 changes back and is dropped,
+    # with or without the hidden field.
+    assert [row["id"] for row in hidden] == [row["id"] for row in shown]
+    assert [row["object_id"] for row in shown] == ["7"]
+    assert shown[0]["data"]["changes"] == {"iban": ["A", "C"]}
+    assert hidden[0]["data"]["changes"] == {"iban": [MASKED, MASKED]}
 
 
 @pytest.mark.parametrize("reader", READERS)

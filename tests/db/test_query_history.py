@@ -21,7 +21,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 
-from audit_trail import UNRESTRICTED, Audited, AuditOptions
+from audit_trail import UNRESTRICTED, Audited, AuditOptions, AuditTrail
 from audit_trail.maintenance import ensure_partitions
 from audit_trail.query import (
     AccessCount,
@@ -34,6 +34,7 @@ from audit_trail.query import (
     Page,
     Visibility,
 )
+from audit_trail.visibility import TypeRule
 from tests.db.listener_support import Env, Sev, make_env, record_statements
 
 CORRELATION = UUID("00000000-0000-0000-0000-00000000000c")
@@ -859,6 +860,61 @@ async def test_resolver_applies_its_default_visibility(
     }
     assert shown[updated]["board_id"] == ["Alpha", "Beta"]
     assert narrowed[updated]["tags"] == {"added": [], "removed": ["#4"]}
+
+
+def test_trail_label_resolver_applies_the_trail_default(
+    labelled: Env, models: Models
+) -> None:
+    activities = card_activities(labelled)
+    reader = AuditTrail(
+        labelled.engine,
+        schema=labelled.trail.schema,
+        severities=Sev,
+        events=[],
+        visibility=lambda ctx: Visibility(object_types={"Card", "Tag"}),
+    )
+    try:
+        by_hand = LabelResolver(reader.tables, models.Base)
+        from_trail = reader.label_resolver(models.Base)
+        with Session(labelled.engine) as session:
+            shown = by_hand.resolve(session, activities)
+            hidden = from_trail.resolve(session, activities)
+    finally:
+        reader.dispose()
+
+    updated = activities[1]["id"]
+    assert shown[updated]["board_id"] == ["Alpha", "Beta"]
+    assert hidden[updated]["board_id"] == ["#1", "#2"]
+
+
+def test_resolver_leaves_hidden_fields_unresolved(
+    labelled: Env, models: Models
+) -> None:
+    # The entries are read unmasked; the visibility given to the resolver
+    # still hides the fields.
+    global_rule = resolve(
+        labelled, models, visibility=Visibility(hidden_fields={"board_id"})
+    )
+    type_rule = resolve(
+        labelled,
+        models,
+        visibility=Visibility(types={"Card": TypeRule(hidden_fields={"tags"})}),
+    )
+    other_type = resolve(
+        labelled,
+        models,
+        visibility=Visibility(types={"Board": TypeRule(hidden_fields={"board_id"})}),
+    )
+
+    assert [labels.keys() for labels in global_rule] == [
+        {"home", "folder_id", "tags"},
+        {"tags"},
+    ]
+    assert [labels.keys() for labels in type_rule] == [
+        {"board_id", "home", "folder_id"},
+        {"board_id"},
+    ]
+    assert other_type == resolve(labelled, models)
 
 
 def test_resolver_skips_entries_without_a_label(labelled: Env, models: Models) -> None:

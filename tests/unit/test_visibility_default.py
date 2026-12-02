@@ -4,6 +4,7 @@ every read and ``by_actor_type``."""
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -164,7 +165,7 @@ async def test_async_read_resolves_once_before_the_sync_method(
 ) -> None:
     resolver = Recorder()
     sync_read = SyncRead()
-    monkeypatch.setattr(AuditQuery, read, sync_read)
+    monkeypatch.setattr(AuditQuery, f"_{read}", sync_read)
     query = AuditQuery(build_tables(), [10], visibility=resolver)
 
     async with (
@@ -179,7 +180,7 @@ async def test_async_read_resolves_once_before_the_sync_method(
 
 async def test_async_read_narrows_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
     sync_read = SyncRead()
-    monkeypatch.setattr(AuditQuery, "get", sync_read)
+    monkeypatch.setattr(AuditQuery, "_get", sync_read)
     query = AuditQuery(build_tables(), [10], visibility=Recorder())
 
     async with AsyncSession() as session:
@@ -196,7 +197,7 @@ async def test_async_label_resolver_resolves_once(
 ) -> None:
     resolver = Recorder()
     sync_read = SyncRead()
-    monkeypatch.setattr(LabelResolver, "resolve", sync_read)
+    monkeypatch.setattr(LabelResolver, "_resolve", sync_read)
     labels = LabelResolver(build_tables(), Base, visibility=resolver)
 
     async with AsyncSession() as session:
@@ -205,6 +206,39 @@ async def test_async_label_resolver_resolves_once(
     assert result == "result"
     assert len(resolver.contexts) == 1
     assert sync_read.visibility == [INVOICES]
+
+
+async def test_nested_read_during_an_async_read_resolves_its_own_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A read that runs inside another one's sync part, e.g. from an event
+    # listener, on the same trail or another, still applies its default.
+    outer = AuditQuery(build_tables(), [10], visibility=Recorder())
+    nested_resolver = Recorder(Visibility(verbs={"v"}))
+    nested = AuditQuery(build_tables(), [10], visibility=nested_resolver)
+    labels_resolver = Recorder(Visibility(verbs={"w"}))
+    labels = LabelResolver(build_tables(), Base, visibility=labels_resolver)
+    nested_read = SyncRead()
+    labels_read = SyncRead()
+    monkeypatch.setattr(nested, "_get", nested_read)
+    monkeypatch.setattr(labels, "_resolve", labels_read)
+
+    def outer_get(session: Session, *args: object, **kwargs: object) -> str:
+        nested.get(session, 1, AWARE)
+        labels.resolve(session, [])
+        return "result"
+
+    monkeypatch.setattr(outer, "_get", outer_get)
+
+    async with AsyncSession() as session:
+        result: object = await outer.aget(session, 1, AWARE)
+
+    assert result == "result"
+
+    assert len(nested_resolver.contexts) == 1
+    assert len(labels_resolver.contexts) == 1
+    assert nested_read.visibility == [Visibility(verbs={"v"})]
+    assert labels_read.visibility == [Visibility(verbs={"w"})]
 
 
 # The context the resolver is given
@@ -277,6 +311,41 @@ def test_audit_trail_passes_the_resolver_and_provider_to_query() -> None:
     assert audit.query.visibility is resolver
     assert audit.query.context_provider is provider
     assert trail().query.visibility is None
+
+
+def test_audit_trail_visibility_is_read_only() -> None:
+    resolver = Recorder()
+    audit = trail(visibility=resolver)
+
+    with pytest.raises(AttributeError):
+        audit.visibility = Recorder()  # type: ignore[misc]
+
+    audit.query.visibility = None
+    assert audit.visibility is None
+
+
+def test_label_resolver_gets_the_trail_resolver_and_provider() -> None:
+    def provider() -> AuditContext:
+        return AuditContext()
+
+    resolver = Recorder()
+    audit = trail(visibility=resolver, context_provider=provider)
+
+    labels = audit.label_resolver(Base)
+
+    assert labels.tables is audit.tables
+    assert labels.visibility is resolver
+    assert labels.context_provider is provider
+    assert trail().label_resolver(Base).visibility is None
+
+
+def test_resolver_names_exported_from_the_package() -> None:
+    import audit_trail
+    from audit_trail import visibility
+
+    assert audit_trail.by_actor_type is by_actor_type
+    assert audit_trail.VisibilityResolver is visibility.VisibilityResolver
+    assert {"by_actor_type", "VisibilityResolver"} <= set(audit_trail.__all__)
 
 
 def test_visibility_for_without_a_resolver_is_none() -> None:
@@ -360,6 +429,40 @@ def test_by_actor_type_unknown_types_get_the_default(
         message % "bot",
         message % "bot",
     ]
+
+
+def test_by_actor_type_warns_about_a_bounded_number_of_types(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("audit_trail.visibility._MAX_WARNED_TYPES", 2)
+    resolve = by_actor_type({"user": INVOICES})
+
+    with caplog.at_level(logging.WARNING, logger="audit_trail.visibility"):
+        for actor_type in ["a", "b", "c", "a", "d"]:
+            assert resolve(AuditContext(actor_type=actor_type)) is Visibility.NOTHING
+
+    assert [record.args for record in caplog.records] == [("a",), ("b",)]
+
+
+def test_by_actor_type_warns_once_across_threads(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    resolve = by_actor_type({"user": INVOICES})
+    start = threading.Barrier(8)
+
+    def read() -> None:
+        start.wait()
+        for _ in range(100):
+            resolve(AuditContext(actor_type="bot"))
+
+    with caplog.at_level(logging.WARNING, logger="audit_trail.visibility"):
+        threads = [threading.Thread(target=read) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    assert len(caplog.records) == 1
 
 
 def test_by_actor_type_same_scope() -> None:
