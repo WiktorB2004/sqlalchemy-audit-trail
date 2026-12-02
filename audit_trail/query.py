@@ -263,10 +263,16 @@ class Group:
             compacted unless the listing asked for raw rows, with the values
             that the read's ``Visibility`` hides masked (see ``Visibility``).
             Never empty.
+        partial: Whether the read's ``Visibility`` hides some entries of the
+            transaction that the group would otherwise show. Only computed
+            when that ``Visibility`` has ``mark_hidden`` set (one more query
+            per page); ``False`` otherwise. Entries that only compaction or
+            the scope of ``object_history`` leaves out do not count.
     """
 
     transaction: TransactionHeader
     activities: list[ActivityRow]
+    partial: bool = False
 
     @property
     def change_count(self) -> int:
@@ -1405,6 +1411,21 @@ class AuditQuery:
                 )
             ).mappings()
         }
+        hidden: frozenset[int] = frozenset()
+        if visibility is not None and visibility.mark_hidden:
+            # The same bounds without the visibility predicate: the rows in
+            # scope that it does not let through (`IS NOT true` also counts
+            # the rows for which it is NULL, which it hides too).
+            hiding: list[ColumnElement[bool]] = [
+                a.c.transaction_id.in_(ids),
+                a.c.created_at.between(low, high),
+                visibility.predicate(a).is_not(true()),
+            ]
+            if scope is not None:
+                hiding.append(scope)
+            hidden = frozenset(
+                connection.scalars(select(a.c.transaction_id).distinct().where(*hiding))
+            )
 
         groups: list[Group] = []
         for transaction_id in ids:
@@ -1421,7 +1442,13 @@ class AuditQuery:
 
                 activities = [_mask_activity(row, visibility) for row in activities]
                 header = _mask_header(header, visibility)
-            groups.append(Group(transaction=header, activities=activities))
+            groups.append(
+                Group(
+                    transaction=header,
+                    activities=activities,
+                    partial=transaction_id in hidden,
+                )
+            )
         return groups
 
 
