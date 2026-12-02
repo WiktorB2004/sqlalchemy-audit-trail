@@ -50,7 +50,17 @@ def downgrade() -> None:
 
 Every statement is idempotent: running `create_ledger_tables()` again, after an upgrade of the package, replaces the functions with the new version's and keeps the tables and their rows. `create_ledger_statements()` and `create_ledger_sql()` give the same DDL as a list or a script, for a migration tool other than Alembic.
 
-The tables are `audit_ledger_state` (one row per chain: its size, root, frontier, incarnation and cluster identity), `audit_ledger_entry` (one row per entry: the body bytes as written, the leaf hash, and copies of the body's fields for queries), `audit_ledger_payload` (the erasable groups, with their salts), `audit_ledger_node` (the closed subtrees of the tree) and `audit_ledger_config` (one row per chain).
+The tables are `audit_ledger_state` (one row per chain: its size, root, frontier, incarnation and cluster identity), `audit_ledger_entry` (one row per entry: the body bytes as written, the leaf hash, and copies of the body's fields for queries), `audit_ledger_payload` (the erasable groups, with their salts), `audit_ledger_node` (the closed subtrees of the tree) and `audit_ledger_config` (one row per chain). Their keys:
+
+| Table | Primary key | Notes |
+|---|---|---|
+| `audit_ledger_state` | `chain` | `size`, `root`, `frontier`, `incarnation`, and the cluster identity |
+| `audit_ledger_entry` | `(chain, seq)` | `entry_id` is unique across all chains; `incarnation`, `type`, `actor`, `declared_at`, `appended_at` and `attributes` are there for queries |
+| `audit_ledger_payload` | `(chain, seq, group_name)` | no `entry_id`: join it to the entry on `(chain, seq)`; `salt` and `value` are bytes |
+| `audit_ledger_node` | `(chain, level, index)` | `hash` |
+| `audit_ledger_config` | `chain` | the chain's current config |
+
+You may query them for your own reports, but read evidence through the API: `verify()`, the proofs and `export_bundle()` check what they read, a plain `SELECT` does not. Nobody but the owner writes them.
 
 ### Ownership
 
@@ -81,6 +91,8 @@ with owner_engine.begin() as conn:
 ```
 
 A **read-only role**, for a verifier or an auditor, gets what `ledger_reader_grant_statements(tables, role)` lists: `USAGE` on the schema and `SELECT` on the five tables, and nothing else. That is enough for `verify()`, the proofs, `prepare_checkpoint()`, `erasure_journal()` and `export_bundle()`, which only read; it cannot append, record a checkpoint or a bundle manifest, erase, create a chain or write a row. Like the other helpers, its statements first revoke `EXECUTE` on every ledger function and every privilege on the tables, which default privileges may have granted.
+
+The eraser grant reads `audit_ledger_entry` only, so an eraser cannot run `verify()`, `erasure_journal()` or the other reads. If it should, give it the reader grant through a role of its own: run `ledger_reader_grant_statements()` for a role such as `ledger_reader`, then `GRANT ledger_reader TO ledger_eraser`. Do not run two helpers for one role: each revokes what the other grants, so the last one run wins.
 
 Creating a chain, changing its config, recording maintenance and recording a restore stay with the owner. The [roles page](permissions.md#the-evidence-ledger) sums up who may do what.
 
@@ -118,7 +130,7 @@ Types and reason codes starting with `ledger.`, in any case, are the package's. 
 
 ## Writing entries
 
-An `Entry` is a frozen dataclass:
+An `Entry` is a frozen dataclass. Building one checks nothing: `add()`, `append()` and `append_many()` check it, and refuse it with `ValueError` or `TypeError` before anything is written.
 
 - `type`: your type, such as `case.document_received`, matching `^[A-Za-z][A-Za-z0-9_.-]{0,127}$`;
 - `attributes`: a JSON object, never erased. The package checks only that it encodes canonically; validate it yourself;
@@ -241,9 +253,23 @@ assert consistency.verify(first.root, latest.root)
 
 The tree is the RFC 6962 tree, so any RFC 9162 verifier checks these proofs too; the [Merkle vectors](https://github.com/WiktorB2004/sqlalchemy-audit-trail/tree/main/docs/spec/vectors/merkle) give roots and proofs to test one against.
 
+### Three kinds of head
+
+- **`Head`** is what an append returns, one per entry: `incarnation`, `seq`, `leaf_hash`, `size` and `root`. `(seq, leaf_hash)` is the writer's receipt for its entry, and `(size, root)` the tree just after it. It is provisional until the transaction commits.
+- **`PendingHead`** is what `add()` returns: the `chain`, the `entry`, and `head`, the entry's `Head` once its transaction has committed, else `None`. `discarded` is `True` when a rollback dropped the entry.
+- **`LedgerHead`** is a head of the chain as a whole: `chain`, `incarnation`, `size` and `root`. `verify()` returns one as `report.head`, and a checkpoint signs one.
+
+To read a chain's current head, run `verify()` and take `report.head`: the head it read first and then verified. To keep that cheap, pass an earlier report as `since=` (see [catching up](#verifying)), so that it reads only the entries after it:
+
+```python
+with engine.connect() as conn:
+    report = ledger.verify(conn, tables, "evidence", since=nightly)
+current = report.head  # LedgerHead(chain, incarnation, size, root)
+```
+
 ## Erasure
 
-`erase()` deletes an entry's payload rows, values and salts, and appends a receipt, `ledger.erased`, in one call:
+`erase()` deletes an entry's payload rows, values and salts, and appends a receipt, `ledger.erased`, in one call. It is the ledger's own erasure; the row audit's is `scrub()`, in [privacy](privacy.md#scrubbing).
 
 ```python
 from audit_trail.ledger import ErasureRefusedError
@@ -262,7 +288,7 @@ except ErasureRefusedError as exc:
     logging.warning("not erased: %s", exc)
 ```
 
-The erase function locks the chain, then checks, under the chain's current config, that the reason code is one of the chain's, that the entry's type is not protected and not a package type (a receipt is never erased), that the entry has payload left (a second erasure is refused, not repeated), and that the precondition returns `true`. Any refusal raises `ErasureRefusedError` and aborts the transaction: roll it back.
+The erase function locks the chain, then checks, under the chain's current config, that the reason code is one of the chain's, that the entry's type is not protected and not a package type (a receipt is never erased), that the entry has payload left (a second erasure is refused, not repeated), and that the precondition returns `true`. Any refusal raises `ErasureRefusedError` and aborts the transaction: roll it back. An `entry_id` that is not in the chain raises a plain `ValueError` instead, before the erase function runs, as does a chain name or reason code that does not match its pattern. `ErasureRefusedError` is a `ValueError` too, so catch it first.
 
 The receipt's attributes are the erased entry's `entry_id`, `incarnation` and `seq`, and the `reason_code`; no free text. The entry's body and its commitments stay, so the tree, every head and every proof are unchanged. `verify()` reports the missing payload as an `ERASED` note, explained by the receipt, and fails with `PAYLOAD_MISSING` for payload missing without one.
 
@@ -368,6 +394,8 @@ with engine.begin() as conn:
 store_off_the_box(recorded.kit.to_json())
 ```
 
+`Ed25519Signer.generate(name)` makes the signing key: keep its `skey` secret (here in `LEDGER_SIGNER_KEY`) and give its `vkey` to the verifiers, as in [integrity's keys](integrity.md#checkpoints).
+
 1. **`prepare_checkpoint()`** runs `verify()` now (`verify=`, its keyword arguments, `{}` for none) or takes a report you kept (`verified=report`), refuses with `CheckpointRefusedError` when the report has failures, and returns a `PreparedCheckpoint`: the unsigned `LedgerCheckpoint` of the verified head, the journal, the report, and the consistency proof from the checkpoint before (see [the restore kit](#the-restore-kit)). A kept report's head must still be a head of the chain as it is now, and of its current incarnation; `verify(since=report)` brings an old report up to date quickly. It reads committed data in short `READ ONLY` transactions, writes nothing, and needs a connection without a transaction.
 2. **Sign** it with any `Signer` (`checkpoint.signed([...])`), or with any C2SP note tool over `checkpoint.text`. Entries appended meanwhile are not covered; the next checkpoint covers them.
 3. **`record_checkpoint()`** checks the note (signed, every signature of a key the verifier knows verifies, at least one does, each such key valid in the key history, the origin of this chain, the journal line against the chain's receipts), then appends a `ledger.checkpoint` entry holding it, and returns a `RecordedCheckpoint` with the journal, the proof and the `kit`. The application role may call it. The same note recorded again returns the entry that holds it (`created` is `False`) and writes nothing, so a retry after a lost connection is safe: keep the signed note text and retry with it, do not sign again.
@@ -424,7 +452,16 @@ A `RestoreKit` keeps the three together: the signed note, its journal and the pr
 
 ## Recording a restore
 
-After the database is restored from a backup, the chain is back at the size the backup held, the **restored size**. Your newest checkpoint may name a larger size: the entries in between are the **lost range**, and their erasure receipts are lost with them, so the payload they erased is readable again. Recording the restore is a step of your restore runbook: the operator runs `record_restore()` as the ledger owner, with the newest checkpoint's restore kit:
+After the database is restored from a backup, the chain is back at the size the backup held, the **restored size**. Your newest checkpoint may name a larger size: the entries in between are the **lost range**, and their erasure receipts are lost with them, so the payload they erased is readable again. Recording the restore is a step of your restore runbook:
+
+1. Restore the backup **keeping ownership**: do not pass `--no-owner` to `pg_restore`. The `SECURITY DEFINER` functions write as their owner, so they must stay owned by the ledger owner (see [ownership](#ownership)).
+2. Check that the grants came back (`--no-privileges` drops them), or run the [grant helpers](#grants) again as the owner.
+3. Let the application append again if it must. With restore detection on, its first append starts the new incarnation, which `record_restore()` then explains. With detection off, or after a restore it cannot see, read **The incarnation** below first.
+4. Run `record_restore()` as the ledger owner, with the newest restore kit, as below.
+5. Review `restored.unproven`, and erase again what your [log of erasures](#erasures-after-the-newest-kit) lists after the newest kit.
+6. Take a new checkpoint with `journal=True`, store its kit, and [anchor on it](#checking-a-stored-checkpoint) from then on.
+
+The operator runs `record_restore()` as the ledger owner, with the newest checkpoint's restore kit:
 
 ```python
 with owner_engine.begin() as conn:
@@ -444,6 +481,8 @@ for erasure in restored.unproven:
 
 Without a kit, pass `checkpoint_note=` and `journal=` (the journal, or `None` to erase nothing again), and the steps as `proof=`.
 
+`restored.lost` is the lost range as `(first, last)`, both included: the `seq` numbers above the restored size, up to the checkpoint's size, that the chain held before the restore. It is `None` when the checkpoint is at or below the restored size, so nothing it covered was lost. The chain goes on from the restored size, so the new incarnation gives those same `seq` numbers to new entries: name an entry by its `entry_id`, or by its `seq` with its incarnation, not by `seq` alone.
+
 It appends `ledger.restored`, which holds the checkpoint, the incarnation it explains, the restored size, the lost range, and what was proven, then erases again what the journal says was erased, in the same transaction. Appends may run between the restore and this call.
 
 **The incarnation.** When restore detection started the current incarnation and nothing explains it yet, the entry explains that one, and the restored size is the `seq` before it started. Otherwise (detection off, or a restore it cannot see, such as a snapshot rollback) the entry starts a new incarnation itself, and the restored size is the chain's size before it. If entries were appended after such a restore and before this call, pass `restored_size=` with the size the backup held, so that the lost range is not understated. Without it, once the appends reach the checkpoint's size, the call takes the checkpoint as one the chain holds and refuses it, saying to pass `restored_size`.
@@ -459,7 +498,7 @@ When the checkpoint is at or below the restored size, the chain still holds the 
 
 Of the journal's erasures, each whose entry is in the proven prefix, still has payload and has no receipt is erased again, with a receipt that carries the original reason code and `reapplies`, the id of the receipt it re-applies. The chain's current config and precondition are not asked again: the erasure was checked when it was made. A journal erasure inside the proven prefix that names another entry than the one stored there refuses the whole call.
 
-Erasures outside the proven prefix are returned in `restored.unproven` and left alone: that payload is readable again. Review them and erase them with `erase()` if you decide to. With no proof and a checkpoint above the restored size, that is every erasure in the lost range, so keep the kits.
+Erasures outside the proven prefix are returned in `restored.unproven` and left alone: that payload is readable again. Review them and erase them with `erase()` if you decide to. `unproven` lists only erasures whose entry the restored database still holds, with payload and without a receipt: entries above the proven prefix and at or below the restored size. An erasure of an entry in the lost range is not listed: the entry is gone, payload and all. With no proof and a checkpoint above the restored size, the proven prefix is empty, so `unproven` holds every erasure of a restored entry whose receipt was lost: keep the kits.
 
 `erase()` checks the chain's current config, and the restore lost every `ledger.config_changed` in the lost range too. When a lost change added the reason code an erasure uses, or changed the precondition, `erase()` may refuse it under the restored config: run `change_config()` again first.
 
@@ -499,7 +538,7 @@ Without `verifier`, each recorded checkpoint is an `UNCHECKED_SIGNATURES` note. 
 
 **Requiring signatures.** `verify(require_signatures=True)` (and `averify()`) means what it means for `verify_bundle()`: every checkpoint the run relies on must carry a valid signature of a key `verifier` knows, inside its window of `key_history`. An unsigned checkpoint given as `checkpoints=` fails with `BAD_SIGNATURE` and is not used, and a `ledger.restored` entry whose checkpoint no known key signed fails with `RESTORE_MISMATCH`. A recorded `ledger.checkpoint` entry is not relied on, since the application role can record unsigned ones: without a signature of a known key it stays an `UNCHECKED_SIGNATURES` note. It needs `verifier`, and raises `ValueError` without one.
 
-**Catching up.** `verify(since=report)` takes an earlier report without failures and reads only the entries after its head, after checking that the head is still a head of the stored tree (`TRUNCATED` or `CHAIN_MISMATCH` otherwise). Keep running full verifications on a schedule, and catch up between them:
+**Catching up.** `verify(since=report)` takes an earlier report without failures and reads only the entries after its head, after checking that the head is still a head of the stored tree (`TRUNCATED` or `CHAIN_MISMATCH` otherwise). It reports only what it finds in the entries it reads: findings about entries before `since`, such as the `ERASED` note of an erasure recorded before it or the `UNCHECKED_SIGNATURES` note of an earlier checkpoint, are not repeated. Keep the full run's report for them. Keep running full verifications on a schedule, and catch up between them:
 
 ```python
 with engine.connect() as conn:
@@ -566,7 +605,8 @@ print(result.first, result.last, result.entries, result.manifest_sha256)
 - The scope, `EntryRange(first, last)`, picks entries by `seq`; the whole chain, up to the size the state row names, when it is left out or `None`. It comes after the destination, as integrity's scope does. The bundle also carries the entries and hashes before the scope that its checks need.
 - It reads as `verify()` does, without a lock, and writes entries as it reads them. It does not verify: run `verify()` first, or let the reader find what is wrong.
 - `checkpoints=` are included as given; checkpoints recorded in the chain that can anchor the scope are included as well. Before the scope, that is the newest one, and the newest trusted one when the newest is not: the application role can record unsigned checkpoints, which must not push your signed one out. Pass `verifier=` so that trusted means signatures that verify; with only `key_history=`, a signature line of a key it names is taken on its word.
-- `host_files=` are your own files under `host/`, covered by the manifest. `signer=` signs the manifest, as in integrity's `export_bundle()`. `aexport_bundle()` takes an `AsyncEngine`.
+- `host_files=` are your own files under `host/`, covered by the manifest. `signer=` signs the manifest, as in integrity's `export_bundle()`.
+- It takes an `Engine` or a `Connection`; a connection already in a transaction is read in that transaction. `aexport_bundle()` takes an `AsyncEngine` or an `AsyncConnection`.
 - A bundle holds the payload still stored, personal data among it: keep it as you keep the ledger.
 
 ### Anchoring host files in the log
@@ -600,6 +640,8 @@ assert report.anchor is Anchor.ANCHORED
 
 Everything in scope gets the same findings as from `verify()`, except what needs the stored rows (columns, nodes, state and config). Trust comes only from the arguments: the keys and the checkpoints you give, never the key ids a bundle brings. The report is `ANCHORED` when a trusted checkpoint matches a head of the bundle's entries; entries after the newest one that matched are noted `UNANCHORED_TAIL`, and host files under a manifest nothing anchors `UNANCHORED`. A bundle that cannot be read as one raises `BundleError`.
 
+`verifier` is a required keyword of `verify_bundle()`: leaving it out raises `TypeError`. The database `verify()` takes it as optional, and raises `ValueError` when `require_signatures=True` or `key_history=` comes without it.
+
 The same check from the command line, with only this package and `cryptography` (the `[integrity]` extra) installed:
 
 ```sh
@@ -607,6 +649,18 @@ python -m audit_trail.integrity verify-bundle evidence-2026-114.zip \
     --keys trusted.keys --checkpoint evidence-head.note \
     --key-history key-history.json --require-signatures --require-anchor
 ```
+
+Write the input files from what you already hold. `--keys` is required: a file of verifier keys, one per line. `--key-history` takes the JSON that `KeyHistory.to_json()` writes, and `--checkpoint` a note:
+
+```python
+from pathlib import Path
+
+Path("trusted.keys").write_text(SIGNER.vkey + "\n")
+Path("key-history.json").write_text(HISTORY.to_json())
+Path("evidence-head.note").write_text(signed.to_note())
+```
+
+For a ledger bundle, the positions in the key history (`valid_from`, `retired_at`, `compromised_from`) are the chain's `seq` numbers, as in [key history](#key-history).
 
 The flags are [integrity's](integrity.md#verifying-a-bundle-offline): `--keys`, `--checkpoint` (a ledger checkpoint note, once per checkpoint), `--key-history`, `--manifest-sha256`, `--require-signatures`, `--require-anchor` and `--json`. `--retention`, `--transaction-retention` and `--system-severity` do not apply to a ledger bundle and exit with 2. It exits with 0 when the bundle verified, 1 when it did not, and 2 when it could not be checked. An auditor should pass `--require-anchor` and `--require-signatures`: without them, 0 means only that the bundle is consistent with itself.
 
@@ -631,7 +685,22 @@ Every ledger call works behind transaction pooling: the chain's lock is a row lo
 - **`verify()`** reads `chunk_rows` entries (2000 by default) per `READ ONLY` transaction. Its memory grows with the number of erasures, not with the chain. Each recorded checkpoint costs one consistency proof from the stored nodes.
 - **`verify_bundle()`** keeps every node the entries in scope close, about 64 bytes per entry.
 
+### Permission errors
+
+| Error | Who may do it | Fix |
+|---|---|---|
+| `permission denied for function audit_ledger_append`, `audit_ledger_record_checkpoint` or `audit_ledger_record_bundle_manifest` | the application role | run `ledger_grant_statements()` for the role, as the owner |
+| `permission denied for function audit_ledger_erase` | the eraser role, or the application with `erase=True` | run `ledger_eraser_grant_statements()`, or `ledger_grant_statements(..., erase=True)` |
+| `permission denied for function audit_ledger_create_chain`, `audit_ledger_change_config`, `audit_ledger_record_maintenance` or `audit_ledger_record_restore` | the owner only | run the call as the ledger owner |
+| `permission denied for function audit_ledger_append_entries`, `audit_ledger_detect_restore` or `audit_ledger_cluster_identity` | only the other ledger functions | call the package, not the function |
+| `permission denied for schema audit` | every role that uses the ledger | run the grant helper for the role: each grants `USAGE` |
+| `permission denied for table audit_ledger_...` on a read | the application and reader roles; the eraser reads `audit_ledger_entry` only | run `ledger_grant_statements()` or `ledger_reader_grant_statements()`; for an eraser, see [grants](#grants) |
+| `permission denied for table audit_ledger_...` on a write | the owner only | write through the package's calls |
+| `permission denied for database ...` from `create_ledger_tables()` | the owner, with `CREATE` on the database | `GRANT CREATE ON DATABASE ...` to the owner |
+
 ## Limitations
+
+The [limitations page](../limitations.md#evidence-ledger) sums these up with the rest of the package's.
 
 What the ledger cannot detect, or does not prevent:
 
@@ -639,6 +708,6 @@ What the ledger cannot detect, or does not prevent:
 - **Signatures are not checked in SQL.** The application role may call the record-checkpoint function directly, with a note whose signatures are forged or of no known key: the function checks the head against the tree, and the note's form as the reader reads it (origin, journal line, extension lines, signature lines), so that no note it records stops later checkpoints, but not the signatures, which `record_checkpoint()` does in Python. `verify()` with a `verifier` fails such a checkpoint with `BAD_SIGNATURE`, or notes `UNCHECKED_SIGNATURES` when no known key signed it. A recorded checkpoint is never an anchor by itself. The same holds for the bundle-manifest function: any digest the application records is in the log, anchoring only what it registered.
 - **The owner and superusers can rewrite the chain.** They can change the tables directly and recompute every hash. `verify()` alone then finds nothing: only a checkpoint stored off the database shows it, for the history the checkpoint covers. Everything after the newest checkpoint can be rewritten undetected.
 - **Restores the database cannot see.** Restore detection compares the cluster identity, so it misses a rollback of a VM or file-system snapshot, a file-level copy started without archive recovery, and a data-only restore into the existing tables; and a restore followed by `pg_upgrade` before the next append shows only as `ledger.cluster_changed`. After any of these, compare the chain with your newest checkpoint and record the restore with `record_restore()`.
-- **Erasures in the lost range need a proof.** Without a restore kit, or a consistency proof, kept from before the restore, `record_restore()` erases nothing above the restored size again, and reports those entries in `unproven`.
+- **Erasures across a restore need a proof.** Without a restore kit, or a consistency proof, kept from before the restore, a checkpoint above the restored size proves nothing: `record_restore()` erases nothing again, and reports in `unproven` the erasures of entries the database still holds.
 - **Erased payload lives on elsewhere.** Erasing deletes the rows in the ledger, not copies in backups, bundles already exported, logs or replicas that have not caught up. A restore brings it back until `record_restore()` runs, and, for erasures made after the newest restore kit, until you [erase them again](#erasures-after-the-newest-kit).
 - **A checkpoint's window, not its time.** A key history limits which positions a key may attest, not when it signed: whoever holds a retired key can still sign an earlier head inside its window.

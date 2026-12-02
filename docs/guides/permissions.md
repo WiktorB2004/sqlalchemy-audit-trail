@@ -108,10 +108,12 @@ with owner_engine.begin() as conn:
 |---|---|---|
 | the owner (`audit_maintenance`) | everything: `create_chain()`, `change_config()`, `record_maintenance()`, `record_restore()`, and what the others may | (owner of the tables and functions) |
 | `app_user`, with `ledger_grant_statements()` | `append()`, `append_many()`, `add()`, `record_checkpoint()`, `record_bundle_manifest()`, and every read: `verify()`, proofs, `prepare_checkpoint()`, `erasure_journal()`, `export_bundle()` | insert, update or delete rows; write a `ledger.` entry other than a checkpoint or bundle manifest; erase; create a chain or change its config |
-| `ledger_eraser`, with `ledger_eraser_grant_statements()` | `erase()` | append, record a checkpoint, delete payload rows itself, change the config |
+| `ledger_eraser`, with `ledger_eraser_grant_statements()` | `erase()` | append, record a checkpoint, delete payload rows itself, change the config; `verify()`, `erasure_journal()` and the other reads, which need `SELECT` on all five tables |
 | `ledger_verifier`, with `ledger_reader_grant_statements()` | every read: `verify()`, proofs, `prepare_checkpoint()`, `erasure_journal()`, `export_bundle()` | append, `add()`, record a checkpoint or a bundle manifest, erase, create a chain or change its config, insert, update or delete rows |
 
 `ledger_grant_statements(tables, "app_user", erase=True)` lets the application erase instead of a separate role. All three helpers revoke `EXECUTE` on the functions the role must not call, and every privilege on the five tables before they grant `SELECT`, in case `ALTER DEFAULT PRIVILEGES` granted them. A read-only verifier or auditor needs only `USAGE` on the schema and `SELECT` on the five `audit_ledger_*` tables: give it what `ledger_reader_grant_statements()` lists, which also revokes `EXECUTE` on every ledger function.
+
+An eraser that should also verify or read the journal gets the reader grant through a role: run `ledger_reader_grant_statements()` for a role such as `ledger_verifier`, then `GRANT ledger_verifier TO ledger_eraser`. Do not run two helpers for one role: each revokes what the other grants.
 
 ## Using two roles from Python
 

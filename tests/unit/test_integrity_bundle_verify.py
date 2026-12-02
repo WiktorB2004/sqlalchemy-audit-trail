@@ -760,3 +760,49 @@ def test_the_key_history_json_form_round_trips() -> None:
     for bad in ([], {"a": []}, {"a": {"x": 1}}, {"a": {"valid_from": "1"}}, {1: {}}):
         with pytest.raises(ValueError, match=r"window|key history|seq"):
             history_from_mapping(bad)
+
+
+def test_the_key_history_to_json_is_what_the_cli_and_a_bundle_read(
+    files: dict[str, Path],
+) -> None:
+    from audit_trail.integrity import KeyHistory, KeyWindow
+    from audit_trail.integrity._bundle import _keys
+    from audit_trail.integrity._canonical import canonical
+    from audit_trail.integrity._cli import _history
+    from audit_trail.integrity._history import (
+        history_from_mapping,
+        history_to_mapping,
+    )
+
+    assert KeyHistory({}).to_json() == "{}"
+    rotated = KeyHistory(
+        {
+            SEALER.key_id: KeyWindow(),
+            OTHER.key_id: KeyWindow(2, retired_at=5, compromised_from=4),
+        }
+    )
+    text = rotated.to_json()
+    assert json.loads(text) == history_to_mapping(rotated)
+    assert history_from_mapping(json.loads(text)) == rotated
+    # The bundle writes the same text as the history in keys.json.
+    written = canonical(_keys({SEALER.key_id}, rotated))
+    assert f'"history":{text}'.encode() in written
+    path = files["history"]
+    path.write_text(rotated.to_json())
+    assert _history(str(path)) == rotated
+    history = KeyHistory.from_vkeys([SEALER.vkey, ARCHIVE.vkey])
+    path.write_text(history.to_json())
+    assert (
+        cli(
+            "verify-bundle",
+            files["bundle"],
+            "--keys",
+            files["keys"],
+            "--checkpoint",
+            files["checkpoint"],
+            "--key-history",
+            path,
+            "--require-anchor",
+        )
+        == 0
+    )

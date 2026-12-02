@@ -19,6 +19,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
+from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._codec import is_int
 from audit_trail.integrity._sign import parse_vkey
 
@@ -130,6 +131,16 @@ class KeyHistory:
     def windows(self) -> dict[str, KeyWindow]:
         """The windows, by ``key_id``; a copy."""
         return dict(self._windows)
+
+    def to_json(self) -> str:
+        """The history as JSON text, for a file kept with the keys.
+
+        ``{key_id: {"valid_from": n, "retired_at": n | null,
+        "compromised_from": n | null}}``, canonically encoded: the form the
+        command line's ``--key-history`` file holds, and ``history`` in a
+        bundle's ``keys.json``.
+        """
+        return canonical(history_to_mapping(self)).decode("utf-8")
 
     def check(self, key_id: str, position: int) -> tuple[KeyProblem, str] | None:
         """Why ``key_id``'s signature at ``position`` does not count, and a
