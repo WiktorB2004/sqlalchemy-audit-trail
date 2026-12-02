@@ -37,6 +37,7 @@ IssueCode: TypeAlias = Literal[
     "json-in-place",
     "relationship-both-sides",
     "unknown-relationship",
+    "unknown-hidden-field",
 ]
 """What a ``ModelIssue`` is about."""
 
@@ -65,7 +66,10 @@ class ModelIssue:
         """``"error"`` for a leak or a corrupt trail, ``"warning"`` otherwise."""
         match self.code:
             case (
-                "sensitive-column" | "relationship-both-sides" | "unknown-relationship"
+                "sensitive-column"
+                | "relationship-both-sides"
+                | "unknown-relationship"
+                | "unknown-hidden-field"
             ):
                 return "error"
             case "json-in-place":
@@ -108,6 +112,13 @@ def check_models(
     - ``unknown-relationship`` (error): ``AuditOptions.track_relationships``
       names something that is not a collection relationship of the model
       (a missing name, a column or a scalar relationship).
+    - ``unknown-hidden-field`` (error): a ``hidden_fields`` entry of an
+      ``AuditOptions.visibility`` rule, on the model or a base class, that
+      is not an audited attribute of the model (a column that is not
+      excluded, or a collection relationship the model tracks). It is the
+      check ``by_actor_type(..., models=...)`` raises ``ValueError`` for; a
+      rule declared on a base class is reported once, on the first model
+      it fails for.
 
     Whether a column is ``Mutable`` is found by assigning ``{}`` and ``[]``
     to the attribute of a throwaway instance created without ``__init__``;
@@ -142,6 +153,7 @@ def check_models(
         if issubclass(mapper.class_, Audited):
             issues.extend(_check_columns(mapper, allowed, seen_columns))
     issues.extend(_check_relationships(mappers))
+    issues.extend(_check_hidden_fields(mappers))
     issues.sort(key=lambda i: (i.model.__qualname__, i.attribute, i.code))
     return issues
 
@@ -153,6 +165,23 @@ def _registry_of(base: registry | type[Any]) -> registry:
     if isinstance(reg, registry):
         return reg
     raise TypeError(f"expected a registry or a declarative base, got {base!r}")
+
+
+def _check_hidden_fields(mappers: list[Mapper[Any]]) -> Iterator[ModelIssue]:
+    # Imported here: `audit_trail.visibility` imports this module.
+    from audit_trail.visibility import _audited_keys, _hidden_field_problems
+
+    reported: set[tuple[type[Any], str, str]] = set()
+    for mapper in mappers:
+        if not issubclass(mapper.class_, Audited):
+            continue
+        audited = _audited_keys(mapper)
+        problems = _hidden_field_problems(mapper, audited)
+        for owner, actor_type, hidden, message in problems:
+            if (owner, actor_type, hidden) in reported:
+                continue
+            reported.add((owner, actor_type, hidden))
+            yield ModelIssue("unknown-hidden-field", mapper.class_, hidden, message)
 
 
 def _check_columns(
