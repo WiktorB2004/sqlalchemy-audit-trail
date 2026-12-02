@@ -1,4 +1,4 @@
-"""Recording a restore from the live app: ``ledger.restored``.
+"""Recording a database restore in a chain: ``ledger.restored``.
 
 After a database is restored from a backup, the chain is back at the size
 the backup held, the *restored size*. A signed checkpoint kept off the
@@ -8,7 +8,9 @@ with them, and the restored payload rows bring back what those erasures
 deleted. ``record_restore`` appends ``ledger.restored`` with the checkpoint,
 the lost range and the incarnation it explains, and erases again what the
 checkpoint's journal (``_journal``) says was erased, in the same
-transaction. Appends may run between the restore and ``record_restore``.
+transaction. The operator runs it as the ledger owner, as a step of the
+restore runbook. Appends may run between the restore and
+``record_restore``.
 
 The incarnation
 ---------------
@@ -92,6 +94,15 @@ checked when it was made, under the config of then, which the restore may
 have lost too. Erasures whose target is outside the proven prefix are
 returned as ``unproven`` when the entry is still in the chain with
 payload, for the host to erase by hand, with ``erase``, if it decides to.
+``erase`` checks the current config: when the lost range held a
+``ledger.config_changed`` that the erasure's reason code or the
+precondition relied on, run ``change_config`` again first.
+
+An erasure made after the kit's checkpoint is in no journal, and its
+receipt was lost: its payload is back, and nothing here reports it, not
+even ``unproven``. The host keeps a log of erasures off the database, and
+a new checkpoint and kit after erasures, and erases again by hand what the
+log lists after the newest kit.
 
 The receipts follow ``ledger.restored`` in the same call, so they are
 consecutive and the entry counts them; a later journal lists them as
@@ -106,6 +117,10 @@ also when two transactions record it at once. Another note, or the same
 note after another restore that detection saw, records another restore;
 when the current incarnation holds a ``ledger.restored`` already, that
 starts a new one. A ``ledger.maintenance`` entry does not count here.
+So record the newest kit first, once (older kits' steps go in ``proof``):
+a second call with another note records a second restore, and its
+restored size is the chain's current size unless ``restored_size`` says
+what the backup held.
 """
 
 from __future__ import annotations
@@ -229,11 +244,15 @@ def record_restore(
 ) -> RecordedRestore:
     """Record a database restore in a chain, and erase again what it lost.
 
-    Run it from the live app after a restore, with the newest signed
-    checkpoint kept off the database, its journal and its proof: its
-    ``RestoreKit`` as ``kit``, or each as its own argument. Appends before
-    it are fine. See ``audit_trail.ledger._restore`` for what is proven and
-    what is erased again. Before it writes, it checks:
+    The operator runs it as the ledger owner after a restore, as a step of
+    the restore runbook, with the newest signed checkpoint kept off the
+    database, its journal and its proof: its ``RestoreKit`` as ``kit``, or
+    each as its own argument. Record the newest kit first: a second call
+    with another note records a second restore (pass ``restored_size``).
+    Appends before it are fine. Erasures made after the kit's checkpoint
+    are not erased again or reported: erase them again from your own log.
+    See ``audit_trail.ledger._restore`` for what is proven and what is
+    erased again. Before it writes, it checks:
 
     - the note reads as a ledger checkpoint of this chain, signed, every
       signature of a key ``verifier`` knows verifies, and each such key is
@@ -288,7 +307,7 @@ def record_restore(
             incarnation, it must be the size before.
         actor: The ``actor`` of the entries appended.
         lock_timeout: The ``lock_timeout`` for the call; ``None`` keeps the
-            transaction's.
+            transaction's. It bounds each lock wait, not the whole call.
 
     Returns:
         The ``ledger.restored`` entry, what it records, and the erasures.

@@ -213,9 +213,11 @@ async def record_view(case: str, viewer: str) -> None:
 
 ### The chain's lock
 
-Appends to one chain are serialized by a row lock on its state row. Each call waits at most the transaction's `lock_timeout`, or the one given as `lock_timeout=` (`"2s"`); when the lock is not granted in time it raises `LedgerBusyError`. The transaction is then aborted: roll it back and retry later. Without a `lock_timeout` anywhere, a writer waits for as long as another transaction holds the chain, so set one.
+Appends to one chain are serialized by a row lock on its state row. Each wait for a lock is bounded by the transaction's `lock_timeout`, or the one given as `lock_timeout=` (`"2s"`); when a wait runs out, the call raises `LedgerBusyError`. The transaction is then aborted: roll it back and retry later. Without a `lock_timeout` anywhere, a writer waits for as long as another transaction holds the chain, so set one.
 
-Different chains do not wait for each other. A chain per tenant, case or box spreads the writers.
+`lock_timeout` bounds each wait, not the total. A call can wait for the row's lock, then for the transaction of each writer that held the row before it, and each of these waits may last up to `lock_timeout`. To bound the whole call, also set `statement_timeout` in the transaction (`SET LOCAL statement_timeout = '5s'`). It cancels the statement with SQLSTATE `57014` (`query_canceled`), raised as a `DBAPIError`, not `LedgerBusyError`: roll back and retry as for a busy chain.
+
+The lock is not fair: waiters are not served in the order they came. With 16 writers on one chain, the 99th percentile of append latency was 10 to 40 times the median. Different chains do not wait for each other, so spread the load: a chain per tenant, case or box keeps the waits short.
 
 ## Heads and proofs
 
@@ -265,6 +267,8 @@ The erase function locks the chain, then checks, under the chain's current confi
 The receipt's attributes are the erased entry's `entry_id`, `incarnation` and `seq`, and the `reason_code`; no free text. The entry's body and its commitments stay, so the tree, every head and every proof are unchanged. `verify()` reports the missing payload as an `ERASED` note, explained by the receipt, and fails with `PAYLOAD_MISSING` for payload missing without one.
 
 The attributes are never erased: keep personal data in the payload.
+
+A restore undoes erasures made after the backup. `record_restore()` erases again only what the journal of the restore kit it is given lists, so after erasures take a new checkpoint and keep its kit, and keep a log of erasures off the database: see [erasures after the newest kit](#erasures-after-the-newest-kit).
 
 ### The precondition
 
@@ -420,7 +424,7 @@ A `RestoreKit` keeps the three together: the signed note, its journal and the pr
 
 ## Recording a restore
 
-After the database is restored from a backup, the chain is back at the size the backup held, the **restored size**. Your newest checkpoint may name a larger size: the entries in between are the **lost range**, and their erasure receipts are lost with them, so the payload they erased is readable again. Record the restore from the live application, as the owner, with the newest checkpoint's restore kit:
+After the database is restored from a backup, the chain is back at the size the backup held, the **restored size**. Your newest checkpoint may name a larger size: the entries in between are the **lost range**, and their erasure receipts are lost with them, so the payload they erased is readable again. Recording the restore is a step of your restore runbook: the operator runs `record_restore()` as the ledger owner, with the newest checkpoint's restore kit:
 
 ```python
 with owner_engine.begin() as conn:
@@ -444,6 +448,8 @@ It appends `ledger.restored`, which holds the checkpoint, the incarnation it exp
 
 **The incarnation.** When restore detection started the current incarnation and nothing explains it yet, the entry explains that one, and the restored size is the `seq` before it started. Otherwise (detection off, or a restore it cannot see, such as a snapshot rollback) the entry starts a new incarnation itself, and the restored size is the chain's size before it. If entries were appended after such a restore and before this call, pass `restored_size=` with the size the backup held, so that the lost range is not understated. Without it, once the appends reach the checkpoint's size, the call takes the checkpoint as one the chain holds and refuses it, saying to pass `restored_size`.
 
+**Record the newest kit first.** Record one restore once, with the newest kit; when the restore went below where its proof starts, add older kits' steps with `proof=`, not with another call. A second call with another kit records a second restore: the incarnation holds a `ledger.restored` already, so the call starts a new incarnation and takes the chain's current size as the restored size. If you must record again, pass `restored_size=` with the size the backup held, or the lost range is wrong.
+
 **What can be erased again: the proven prefix.** Erasing again is safe only for an entry known to be the one the journal names: the same entry at the same position of the tree the checkpoint signed. In plain words:
 
 - When the checkpoint's size is at or below the restored size, the restored database still holds the whole of it: its stored tree must have the checkpoint's root, and then every entry up to the checkpoint's size is proven.
@@ -455,9 +461,21 @@ Of the journal's erasures, each whose entry is in the proven prefix, still has p
 
 Erasures outside the proven prefix are returned in `restored.unproven` and left alone: that payload is readable again. Review them and erase them with `erase()` if you decide to. With no proof and a checkpoint above the restored size, that is every erasure in the lost range, so keep the kits.
 
+`erase()` checks the chain's current config, and the restore lost every `ledger.config_changed` in the lost range too. When a lost change added the reason code an erasure uses, or changed the precondition, `erase()` may refuse it under the restored config: run `change_config()` again first.
+
 It refuses with `RestoreRefusedError`, changing nothing, when the checkpoint is unsigned, signed outside a key window or of another chain, the journal is not the one its journal line commits to, a proof step does not lead to it, or the checkpoint is not of the chain's history. The same note recorded again in the incarnation it explained returns the entry holding it, with `created` false.
 
 **It runs as the owner.** The record-restore function deletes payload, and SQL cannot check the note's signatures, which the Python side does. So only the ledger owner may call it, unless you grant `EXECUTE` on `audit_ledger_record_restore` separately; do not grant it to the application role. A role that can call it can record a restore under a checkpoint nobody signed, and erase what its journal names in the proven prefix: `verify()` given `verifier` fails such an entry with `RESTORE_MISMATCH` when its checkpoint is unsigned, and given `key_history` too when no known key signed it, and each re-applied receipt that is not in the journal the checkpoint commits to with `RECEIPT_MISMATCH`.
+
+### Erasures after the newest kit
+
+A kit's journal lists the erasures up to its checkpoint's size. An erasure made after the newest kit is in no journal, and its receipt is lost with the lost range: on any restore its payload comes back, and `record_restore()` does not report it, not even in `unproven`. So:
+
+- After erasures, take a checkpoint with `journal=True` and store its new restore kit off the database.
+- Keep a log of erasures off the database too: the chain, the `entry_id`, the reason code and the time of each, written once its transaction commits.
+- After a restore, once `record_restore()` has run, erase again with `erase()` each entry in that log erased after the newest kit's checkpoint. It may need `change_config()` first, as above.
+
+For the row audit's scrubs, see [restores undo erasures](privacy.md#scrubbing-with-integrity).
 
 ## Verifying
 
@@ -520,7 +538,7 @@ if report.status is Status.FAILED or report.anchor is not Anchor.ANCHORED:
 - `report.anchor` is `ANCHORED` when one matched, else `UNANCHORED`; the entries after the largest one that matched are an `UNANCHORED_TAIL` note, to be covered by the next checkpoint.
 - It works with `since=` too: the checkpoints are checked against the stored tree, whatever the run reads.
 
-A restore to before a checkpoint fails this for good, as it should: record it with `record_restore()`, then take a new checkpoint and check against that one from then on. A bundle checks the same with `checkpoints=` (below).
+A restore to before a checkpoint fails this for good, as it should: the newest checkpoint from before the restore fails with `TRUNCATED` while the chain is shorter, and with `CHAIN_MISMATCH` once the restored chain grows past its size. Record the restore with `record_restore()`, then anchor on a checkpoint at or below `restored.proven_size`, or take a new checkpoint after the restore and check against that one from then on. A bundle checks the same with `checkpoints=` (below).
 
 ## Bundles
 
@@ -561,6 +579,8 @@ with engine.begin() as conn:
         conn, tables, "evidence", {"case/request.pdf": Path("request.pdf")}
     )
 ```
+
+The log anchors less than a signature does. The application role may record any digest, so a `ledger.bundle_manifest` entry proves only that a role allowed to append recorded that digest, not that the files are genuine. A signed checkpoint, kept off the database, that covers the entry adds that the entry was in the log by the checkpoint's size and that nobody, the owner included, has changed it since. To show that someone you trust vouched for the files, sign the manifest with `signer=` too.
 
 ### Verifying a bundle offline
 
@@ -619,5 +639,5 @@ What the ledger cannot detect, or does not prevent:
 - **The owner and superusers can rewrite the chain.** They can change the tables directly and recompute every hash. `verify()` alone then finds nothing: only a checkpoint stored off the database shows it, for the history the checkpoint covers. Everything after the newest checkpoint can be rewritten undetected.
 - **Restores the database cannot see.** Restore detection compares the cluster identity, so it misses a rollback of a VM or file-system snapshot, a file-level copy started without archive recovery, and a data-only restore into the existing tables; and a restore followed by `pg_upgrade` before the next append shows only as `ledger.cluster_changed`. After any of these, compare the chain with your newest checkpoint and record the restore with `record_restore()`.
 - **Erasures in the lost range need a proof.** Without a restore kit, or a consistency proof, kept from before the restore, `record_restore()` erases nothing above the restored size again, and reports those entries in `unproven`.
-- **Erased payload lives on elsewhere.** Erasing deletes the rows in the ledger, not copies in backups, bundles already exported, logs or replicas that have not caught up. A restore brings it back until `record_restore()` runs.
+- **Erased payload lives on elsewhere.** Erasing deletes the rows in the ledger, not copies in backups, bundles already exported, logs or replicas that have not caught up. A restore brings it back until `record_restore()` runs, and, for erasures made after the newest restore kit, until you [erase them again](#erasures-after-the-newest-kit).
 - **A checkpoint's window, not its time.** A key history limits which positions a key may attest, not when it signed: whoever holds a retired key can still sign an earlier head inside its window.

@@ -162,10 +162,11 @@ def add(
         chain: The chain's name.
         entry: The entry. Its type may not start with ``ledger.``.
         lock_timeout: The ``lock_timeout`` of the chain's append, such as
-            ``"2s"``; ``None`` keeps the transaction's. A chain's entries of
-            one transaction are appended in one call, under one lock: when
-            they give different values, the last one given (not ``None``)
-            of the entries still pending at the commit applies.
+            ``"2s"``; ``None`` keeps the transaction's. It bounds each lock
+            wait, not the whole commit. A chain's entries of one transaction
+            are appended in one call, under one lock: when they give
+            different values, the last one given (not ``None``) of the
+            entries still pending at the commit applies.
 
     Returns:
         The entry's pending head.

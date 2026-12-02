@@ -59,7 +59,7 @@ row audit and write in the same transaction.
   of a bundle's host files, so that the log anchors them. Async forms
   ``aexport_bundle`` and ``arecord_bundle_manifest``. The format is in
   ``docs/spec/ledger-v1.md``.
-- ``record_restore`` records a database restore from the live app: it
+- ``record_restore`` records a database restore, run by the owner: it
   appends ``ledger.restored`` with a trusted signed checkpoint, the lost
   range and the incarnation it explains, and erases again what the
   checkpoint's journal erased, within the prefix proven shared with it

@@ -43,7 +43,8 @@ def erase(
     """Erase an entry's payload, and append the receipt, ``ledger.erased``.
 
     ``audit_ledger_erase``, a ``SECURITY DEFINER`` function, locks the
-    chain's state row (waiting at most ``lock_timeout``), then checks, under
+    chain's state row (each lock wait bounded by ``lock_timeout``, not the
+    total), then checks, under
     the chain's current config:
 
     1. that ``reason`` is one of the chain's reason codes;
@@ -60,6 +61,15 @@ def erase(
     the receipt, whose ``attributes`` are the entry's ``entry_id``,
     ``incarnation`` and ``seq`` and the ``reason_code``; no free text. The
     entry's body and its commitments stay, so the tree is unchanged.
+
+    A restore brings the payload back. ``record_restore`` erases it again
+    only when the journal of the restore kit it is given lists the
+    erasure, and does not report an erasure made after that kit's
+    checkpoint. After erasures, take a checkpoint with ``journal=True`` and
+    keep its new kit; keep a log of erasures off the database too, and
+    after a restore erase again what it lists after the newest kit. The
+    restore may have lost a ``change_config`` that the reason code needs:
+    run it again first.
 
     The precondition is the name of a function, never SQL text: the erase
     function quotes its parts with ``format('%I')``, resolves the exact
@@ -95,7 +105,8 @@ def erase(
         reason: A reason code of the chain's config.
         actor: The ``actor`` of the receipt.
         lock_timeout: The ``lock_timeout`` for the call, such as ``"2s"``;
-            ``None`` keeps the transaction's.
+            ``None`` keeps the transaction's. It bounds each lock wait, not
+            the whole call.
 
     Returns:
         The head after the receipt.
@@ -180,7 +191,7 @@ def change_config(
         config: The new config, whole.
         actor: The ``actor`` of the entry.
         lock_timeout: The ``lock_timeout`` for the call; ``None`` keeps the
-            transaction's.
+            transaction's. It bounds each lock wait, not the whole call.
 
     Returns:
         The head after the entry.
