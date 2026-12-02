@@ -393,11 +393,24 @@ def test_add_refuses_bad_input_at_once(env: Env) -> None:
             ledger.add(object(), env.tables, CHAIN, note())  # type: ignore[arg-type]
         ledger.add(session, env.tables, CHAIN, note(), lock_timeout="2s")
         ledger.add(session, env.tables, OTHER, note())
-        with pytest.raises(ValueError, match="lock_timeout"):
-            ledger.add(session, env.tables, CHAIN, note())
-        ledger.add(session, env.tables, CHAIN, note(), lock_timeout="2s")
+        ledger.add(session, env.tables, CHAIN, note())
+        ledger.add(session, env.tables, CHAIN, note(), lock_timeout="3s")
         session.commit()
-    assert seqs(env.engine, env.tables) == [1, 2, 3]
+    assert seqs(env.engine, env.tables) == [1, 2, 3, 4]
+
+
+def test_the_last_lock_timeout_given_for_a_chain_applies(env: Env) -> None:
+    with env.engine.connect() as holder:
+        ledger.append(holder, env.tables, CHAIN, note())
+        with env.factory() as session:
+            ledger.add(session, env.tables, CHAIN, note(), lock_timeout="1h")
+            ledger.add(session, env.tables, CHAIN, note(), lock_timeout="100ms")
+            ledger.add(session, env.tables, CHAIN, note())
+            with pytest.raises(ledger.LedgerBusyError):
+                session.commit()
+            session.rollback()
+        holder.rollback()
+    assert seqs(env.engine, env.tables) == [1]
 
 
 def test_an_unknown_chain_aborts_the_commit(env: Env) -> None:

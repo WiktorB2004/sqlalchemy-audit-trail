@@ -1,6 +1,6 @@
 {
-  "description": "UNCHECKED_SIGNATURES, ERASED: the same bundle verified without a key history or signatures required: the restore's checkpoint is noted",
-  "bundle": "restore-unsigned-unchecked.zip",
+  "description": "RESTORE_MISMATCH, ERASED: the same bundle verified with a key history",
+  "bundle": "restore-unsigned-history.zip",
   "options": {
     "keys": [
       "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
@@ -9,21 +9,29 @@
     "checkpoints": [
       "audit.example/ledger/box-1/i2\n7\nHmf/LVzfGy7YdQVJ6CvAVk/MAiIO1ShHN5nhJi5Zrak=\n\n— audit.example/sealer Lyk2KkWFeGfX7X6u5rRddrqeuWJGy17nqCAkrLAOzHQ2v0gO5xpcQ2m8qBRAHfwk/rhI7yknV8CWN29j2t0qImWIGAA=\n"
     ],
-    "key_history": null,
+    "key_history": {
+      "audit.example/sealer+2f29362a": {
+        "valid_from": 1
+      },
+      "audit.example/archive+8b902965": {
+        "valid_from": 1
+      }
+    },
     "require_signatures": false,
     "manifest_sha256": null
   },
   "expected": {
-    "status": "VALID_WITH_NOTES",
+    "status": "FAILED",
     "anchor": "ANCHORED",
     "verified_to": 7,
-    "failures": [],
-    "notes": [
+    "failures": [
       {
-        "kind": "UNCHECKED_SIGNATURES",
+        "kind": "RESTORE_MISMATCH",
         "seq": 5,
         "entry_id": "00000000-0000-0000-0000-000000002005"
-      },
+      }
+    ],
+    "notes": [
       {
         "kind": "ERASED",
         "seq": 2,

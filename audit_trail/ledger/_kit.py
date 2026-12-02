@@ -45,6 +45,7 @@ from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._codec import b64, decode_canonical, is_int
 from audit_trail.integrity._note import NoteError
 from audit_trail.ledger._checkpoint import LedgerCheckpoint
+from audit_trail.ledger._display import readable_repr
 from audit_trail.ledger._journal import LedgerJournal, journal_from_value
 from audit_trail.ledger._tree import ConsistencyProof
 
@@ -83,6 +84,9 @@ class RestoreKit:
     checkpoint: LedgerCheckpoint
     journal: LedgerJournal | None = None
     proof: tuple[ConsistencyProof, ...] = ()
+
+    def __repr__(self) -> str:
+        return readable_repr(self)
 
     def __post_init__(self) -> None:
         checkpoint = self.checkpoint

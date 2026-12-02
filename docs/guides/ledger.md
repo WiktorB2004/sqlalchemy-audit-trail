@@ -155,6 +155,7 @@ print(receipt.seq, receipt.leaf_hash.hex())
 - The returned `PendingHead` gets its `head` once the transaction has **committed**: a head handed out before could name an entry that a rollback undoes. A rollback, of the transaction or of the savepoint the entry was added in, or closing the session without committing, discards the entry: `discarded` is then `True` and `head` stays `None`.
 - The chain's lock is held only from the append to the commit. Chains are appended in a fixed order (by schema and name), so two sessions writing the same chains cannot deadlock.
 - An empty buffer runs no SQL and takes no lock, and sessions that never call `add()` run no extra code.
+- A chain's entries of one transaction are appended in one call, under one `lock_timeout`: when they give different ones, the last one given (not `None`) applies.
 - The commit raises what the append raises and does not commit: `LedgerBusyError` (below), `ValueError` for an unknown chain, `IntegrityError` for an `entry_id` used before, or the error of the final flush. Roll the session back.
 
 `pending.entry.entry_id` and `pending.head` (`seq`, `leaf_hash`, `size`, `root`) are the writer's receipt. Keep them where the person or system that submitted the entry can find them.
@@ -326,12 +327,12 @@ It takes three steps, so that signing holds no lock and no transaction, for a si
 ```python
 import os
 
-from audit_trail.integrity import KeyHistory, KeyWindow
 from audit_trail.integrity.ed25519 import Ed25519Signer, Ed25519Verifier
+from audit_trail.ledger import KeyHistory
 
 SIGNER = Ed25519Signer.from_skey(os.environ["LEDGER_SIGNER_KEY"])
 KEYS = Ed25519Verifier([SIGNER.vkey])
-HISTORY = KeyHistory({SIGNER.key_id: KeyWindow(valid_from=1)})
+HISTORY = KeyHistory.from_vkeys([SIGNER.vkey])
 ORIGIN = "audit.example.org/ledger"
 
 with engine.connect() as conn:
@@ -379,7 +380,20 @@ The host origin is yours: a schema-less URL of 1 to 200 printable ASCII characte
 
 A retired or stolen key still verifies. `KeyHistory` gives each key the window of chain positions it may attest, by `seq`, as in [integrity's key history](integrity.md#key-history): a checkpoint signature counts at the size the checkpoint names. A signature outside its window fails as `KEY_NOT_VALID` (before `valid_from`, from `retired_at`, or a key the history does not name) or `KEY_COMPROMISED` (from `compromised_from`). `record_checkpoint()` and `record_restore()` require a key history and refuse a note signed outside a window; `verify()` takes one with `verifier=`.
 
-Give every key the verifier knows a window: a key the history does not name does not count.
+Give every key the verifier knows a window: a key the history does not name does not count. While no key was ever rotated out, `KeyHistory.from_vkeys(vkeys)`, given the verifier's keys, gives each one a window from 1 with no end. After a rotation, give each key its window:
+
+```python
+from audit_trail.ledger import KeyHistory, KeyWindow
+
+HISTORY = KeyHistory(
+    {
+        OLD_SIGNER.key_id: KeyWindow(valid_from=1, retired_at=5000),
+        SIGNER.key_id: KeyWindow(valid_from=5000),
+    }
+)
+```
+
+`KeyHistory`, `KeyWindow`, `Status`, `Anchor`, `Signer`, `SignatureVerifier` and the errors `NoteError`, `BundleError` and `CanonicalEncodingError` are integrity's, re-exported by `audit_trail.ledger`, so a ledger-only application imports them from there.
 
 ### The erasure journal
 
@@ -432,14 +446,14 @@ Erasures outside the proven prefix are returned in `restored.unproven` and left 
 
 It refuses with `RestoreRefusedError`, changing nothing, when the checkpoint is unsigned, signed outside a key window or of another chain, the journal is not the one its journal line commits to, a proof step does not lead to it, or the checkpoint is not of the chain's history. The same note recorded again in the incarnation it explained returns the entry holding it, with `created` false.
 
-**It runs as the owner.** The record-restore function deletes payload, and SQL cannot check the note's signatures, which the Python side does. So only the ledger owner may call it, unless you grant `EXECUTE` on `audit_ledger_record_restore` separately; do not grant it to the application role. A role that can call it can record a restore under a checkpoint nobody signed, and erase what its journal names in the proven prefix: `verify()` given `verifier` and `key_history` fails such an entry with `RESTORE_MISMATCH`, and each re-applied receipt that is not in the journal the checkpoint commits to with `RECEIPT_MISMATCH`.
+**It runs as the owner.** The record-restore function deletes payload, and SQL cannot check the note's signatures, which the Python side does. So only the ledger owner may call it, unless you grant `EXECUTE` on `audit_ledger_record_restore` separately; do not grant it to the application role. A role that can call it can record a restore under a checkpoint nobody signed, and erase what its journal names in the proven prefix: `verify()` given `verifier` fails such an entry with `RESTORE_MISMATCH` when its checkpoint is unsigned, and given `key_history` too when no known key signed it, and each re-applied receipt that is not in the journal the checkpoint commits to with `RECEIPT_MISMATCH`.
 
 ## Verifying
 
 Run `verify()` on a schedule, ideally from another machine, under a role that can read the ledger tables:
 
 ```python
-from audit_trail.integrity import Status
+from audit_trail.ledger import Status
 
 with engine.connect() as conn:
     report = ledger.verify(conn, tables, "evidence", verifier=KEYS, key_history=HISTORY)
@@ -452,7 +466,7 @@ It reads the state row first and checks the chain up to the size it names, so it
 
 The `LedgerReport` has a `status` (`VALID`, `VALID_WITH_NOTES` or `FAILED`), the `head` (`chain`, `incarnation`, `size`, `root`), and `failures` and `notes`, each a `LedgerFinding` with a `kind`, a `detail` sentence, and the `seq` and `entry_id` it concerns. A finding never holds a stored value or a salt. The kinds and when each is raised are listed in the [spec's findings table](../spec/ledger-v1.md#findings).
 
-Without `verifier`, each recorded checkpoint is an `UNCHECKED_SIGNATURES` note. With one, a signature of a known key must verify, inside its window. The checkpoint of a `ledger.restored` entry is what its re-applied erasures are trusted through: given both `verifier` and `key_history`, one that no known key signed fails with `RESTORE_MISMATCH`; `verify_bundle(require_signatures=True)` and `--require-signatures` fail it too.
+Without `verifier`, each recorded checkpoint is an `UNCHECKED_SIGNATURES` note. With one, a signature of a known key must verify, inside its window. The checkpoint of a `ledger.restored` entry is what its re-applied erasures are trusted through: given `verifier`, an unsigned one fails with `RESTORE_MISMATCH`, since `record_restore()` never records one; given both `verifier` and `key_history`, so does one that no known key signed; `verify_bundle(require_signatures=True)` and `--require-signatures` fail it too.
 
 **Catching up.** `verify(since=report)` takes an earlier report without failures and reads only the entries after its head, after checking that the head is still a head of the stored tree (`TRUNCATED` or `CHAIN_MISMATCH` otherwise). Keep running full verifications on a schedule, and catch up between them:
 
@@ -469,23 +483,31 @@ assert report.since == nightly.verified_to
 
 ### Checking a stored checkpoint
 
-`verify()` checks the chain against itself, and takes no checkpoints: a chain rewritten whole, hashes and all, verifies. Only a checkpoint kept off the database shows that the chain the database holds is the one you signed. Check your newest stored note against the head `verify()` rebuilt, with its signatures and a consistency proof:
+Without checkpoints, `verify()` checks the chain only against itself: a chain rewritten whole, hashes and all, verifies. Only a checkpoint kept off the database shows that the chain the database holds is the one you signed. Give your stored notes as `checkpoints=`, as integrity's `verify()` takes them:
 
 ```python
-from audit_trail.ledger import LedgerCheckpoint
+from audit_trail.ledger import Anchor, RestoreKit
 
-stored = LedgerCheckpoint.from_note(note)
-assert stored.verify(KEYS)  # raises NoteError for a bad signature
+newest = RestoreKit.from_json(kit_text)  # the newest kit, stored off the box
 with engine.connect() as conn:
-    report = ledger.verify(conn, tables, "evidence", verifier=KEYS, key_history=HISTORY)
-    proof = ledger.consistency_proof(
-        conn, tables, "evidence", stored.size, report.head.size
+    report = ledger.verify(
+        conn,
+        tables,
+        "evidence",
+        checkpoints=[newest.checkpoint],
+        verifier=KEYS,
+        key_history=HISTORY,
     )
-if report.failures or not proof.verify(stored.root, report.head.root):
-    logging.error("the chain is not the one checkpoint %s signed", stored.size)
+if report.status is Status.FAILED or report.anchor is not Anchor.ANCHORED:
+    logging.error("the chain is not the one the checkpoints signed")
 ```
 
-The head's root is rebuilt from the entries, so a proof that leads from the signed root to it shows the first `stored.size` entries are the ones you signed. A restore to before the checkpoint fails this for good, as it should: record it with `record_restore()`, then take a new checkpoint and check against that one from then on. A bundle checks the same with `checkpoints=` (below).
+- Each checkpoint, a `LedgerCheckpoint` or its note text, must name this chain and a head of the stored tree in the incarnation its origin names, checked by the stored frontier of its size and a consistency proof from the stored nodes: a chain shorter than one fails with `TRUNCATED`, another root or incarnation at its size with `CHAIN_MISMATCH`.
+- With `verifier`, a signed checkpoint must verify (`BAD_SIGNATURE`, `UNKNOWN_KEY`), each key inside its window of `key_history` (`KEY_NOT_VALID`, `KEY_COMPROMISED`), or it is not used. An unsigned one is taken on your word: you gave it.
+- `report.anchor` is `ANCHORED` when one matched, else `UNANCHORED`; the entries after the largest one that matched are an `UNANCHORED_TAIL` note, to be covered by the next checkpoint.
+- It works with `since=` too: the checkpoints are checked against the stored tree, whatever the run reads.
+
+A restore to before a checkpoint fails this for good, as it should: record it with `record_restore()`, then take a new checkpoint and check against that one from then on. A bundle checks the same with `checkpoints=` (below).
 
 ## Bundles
 
@@ -501,19 +523,19 @@ result = ledger.export_bundle(
     tables,
     "evidence",
     "evidence-2026-114.zip",
-    scope=EntryRange(first=1, last=signed.size),
+    EntryRange(first=1, last=signed.size),
     checkpoints=[signed.to_note()],
     key_history=HISTORY,
     host_files={"case/request.pdf": Path("request.pdf")},
-    manifest_signer=SIGNER,
+    signer=SIGNER,
 )
 print(result.first, result.last, result.entries, result.manifest_sha256)
 ```
 
-- `scope=EntryRange(first, last)` picks entries by `seq`; the whole chain, up to the size the state row names, by default. The bundle also carries the entries and hashes before the scope that its checks need.
+- The scope, `EntryRange(first, last)`, picks entries by `seq`; the whole chain, up to the size the state row names, when it is left out or `None`. It comes after the destination, as integrity's scope does. The bundle also carries the entries and hashes before the scope that its checks need.
 - It reads as `verify()` does, without a lock, and writes entries as it reads them. It does not verify: run `verify()` first, or let the reader find what is wrong.
 - `checkpoints=` are included as given; checkpoints recorded in the chain that can anchor the scope are included as well. Before the scope, that is the newest one, and the newest trusted one when the newest is not: the application role can record unsigned checkpoints, which must not push your signed one out. Pass `verifier=` so that trusted means signatures that verify; with only `key_history=`, a signature line of a key it names is taken on its word.
-- `host_files=` are your own files under `host/`, covered by the manifest. `manifest_signer=` signs the manifest. `aexport_bundle()` takes an `AsyncEngine`.
+- `host_files=` are your own files under `host/`, covered by the manifest. `signer=` signs the manifest, as in integrity's `export_bundle()`. `aexport_bundle()` takes an `AsyncEngine`.
 - A bundle holds the payload still stored, personal data among it: keep it as you keep the ledger.
 
 ### Anchoring host files in the log
@@ -532,8 +554,6 @@ with engine.begin() as conn:
 `ledger.verify_bundle()` checks a bundle without the database, and without SQLAlchemy; `audit_trail.integrity.verify_bundle()` does the same for either kind of bundle, by its stream type:
 
 ```python
-from audit_trail.integrity import Anchor
-
 report = ledger.verify_bundle(
     "evidence-2026-114.zip",
     verifier=KEYS,

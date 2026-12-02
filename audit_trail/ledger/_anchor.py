@@ -52,6 +52,7 @@ from audit_trail.ledger._checkpoint import (
     checkpoint_origin,
     split_origin,
 )
+from audit_trail.ledger._display import readable_repr
 from audit_trail.ledger._entry import CHECKPOINT, ERASED, Entry, Head
 from audit_trail.ledger._journal import LedgerJournal, journal_of
 from audit_trail.ledger._kit import RestoreKit, kit_of
@@ -108,6 +109,9 @@ class PreparedCheckpoint:
     report: LedgerReport
     proof: ConsistencyProof | None = None
 
+    def __repr__(self) -> str:
+        return readable_repr(self)
+
     def kit(self, signed_note: LedgerCheckpoint | str) -> RestoreKit:
         """The restore kit of the checkpoint once signed: the signed note,
         the journal and the proof. Keep its ``to_json()`` off the database.
@@ -157,6 +161,9 @@ class RecordedCheckpoint:
     head: Head | None
     journal: LedgerJournal | None = None
     proof: ConsistencyProof | None = None
+
+    def __repr__(self) -> str:
+        return readable_repr(self)
 
     @property
     def kit(self) -> RestoreKit:

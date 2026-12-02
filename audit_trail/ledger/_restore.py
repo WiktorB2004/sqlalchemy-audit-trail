@@ -129,6 +129,7 @@ from audit_trail.ledger import _migrations, _schema
 from audit_trail.ledger._anchor import CheckpointRefusedError, trusted_checkpoint
 from audit_trail.ledger._append import LedgerBusyError, _head, _lock_timeout
 from audit_trail.ledger._checkpoint import LedgerCheckpoint
+from audit_trail.ledger._display import readable_repr
 from audit_trail.ledger._entry import ERASED, REAPPLIES, Head
 from audit_trail.ledger._journal import JournalErasure, LedgerJournal
 from audit_trail.ledger._kit import RestoreKit
@@ -206,6 +207,9 @@ class RecordedRestore:
     reapplied: tuple[JournalErasure, ...]
     unproven: tuple[JournalErasure, ...]
     head: Head | None
+
+    def __repr__(self) -> str:
+        return readable_repr(self)
 
 
 def record_restore(

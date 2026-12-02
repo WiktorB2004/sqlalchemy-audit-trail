@@ -55,6 +55,7 @@ from audit_trail.integrity._note import (
 )
 from audit_trail.integrity._sign import SignatureVerifier, Signer
 from audit_trail.ledger import _names as _schema
+from audit_trail.ledger._display import readable_repr
 from audit_trail.ledger._journal import JOURNAL_CONTEXT
 
 MAX_ORIGIN_LENGTH = 200
@@ -142,6 +143,9 @@ class LedgerCheckpoint:
     journal: bytes | None = None
     extensions: tuple[str, ...] = ()
     signatures: tuple[NoteSignature, ...] = ()
+
+    def __repr__(self) -> str:
+        return readable_repr(self)
 
     def __post_init__(self) -> None:
         split_origin(self.origin)

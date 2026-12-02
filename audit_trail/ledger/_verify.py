@@ -87,12 +87,13 @@ What it checks, per entry:
   signatures are checked as a checkpoint's, but given both ``verifier``
   and ``key_history``, or ``require_signatures``, a checkpoint with no
   signature of a known key fails (``RESTORE_MISMATCH``): what it re-applies
-  is trusted through it. A re-applied receipt (one with ``reapplies``) is
-  checked as a receipt, but under the config of the history it re-applies,
-  not the current one, and must follow such an entry, stay in its proven
-  prefix, and be an erasure of its committed journal: the one whose
-  receipt id it names, with the same target and reason code
-  (``RECEIPT_MISMATCH``).
+  is trusted through it. Given a ``verifier`` alone, a checkpoint with no
+  signature at all fails too: ``record_restore`` never records one. A
+  re-applied receipt (one with ``reapplies``) is checked as a receipt,
+  but under the config of the history it re-applies, not the current one,
+  and must follow such an entry, stay in its proven prefix, and be an
+  erasure of its committed journal: the one whose receipt id it names,
+  with the same target and reason code (``RECEIPT_MISMATCH``).
   A ``ledger.`` type this version does not know is an ``UNKNOWN_TYPE``
   note.
 
@@ -106,6 +107,12 @@ And for the chain:
 - Given an earlier report (``since``): its head must be a head of the
   stored tree (``TRUNCATED``, ``CHAIN_MISMATCH``), checked by the stored
   frontier of its size and a consistency proof from the stored nodes.
+- Given trusted checkpoints (``checkpoints``): each is checked as an
+  earlier head is, of its origin's chain and incarnation, after its
+  signatures (``BAD_SIGNATURE``, ``UNKNOWN_KEY``, ``KEY_NOT_VALID``,
+  ``KEY_COMPROMISED``). The report is ``ANCHORED`` when one matched, and
+  the entries after the largest that matched are an ``UNANCHORED_TAIL``
+  note.
 
 Every failure is collected, never only the first. Findings name entries by
 ``seq`` and ``entry_id`` and payload by group, never by a value or a salt.
@@ -146,6 +153,7 @@ from audit_trail.integrity._sign import SignatureVerifier
 from audit_trail.integrity._verify import Anchor, Status
 from audit_trail.ledger import _names as _schema
 from audit_trail.ledger._checkpoint import LedgerCheckpoint, split_origin
+from audit_trail.ledger._display import readable_repr
 from audit_trail.ledger._entry import (
     BODY_KEYS,
     BUNDLE_MANIFEST,
@@ -279,6 +287,9 @@ class LedgerHead:
     size: int
     root: bytes
 
+    def __repr__(self) -> str:
+        return readable_repr(self)
+
 
 @dataclass(frozen=True)
 class LedgerReport:
@@ -296,8 +307,9 @@ class LedgerReport:
             only the entries after it (``verify(since=...)``); ``None`` for a
             full run.
         entries: How many entries this run read.
-        anchor: For a bundle, ``ANCHORED`` when a trusted checkpoint
-            matched a head of its entries; ``None`` for a database run.
+        anchor: ``ANCHORED`` when a trusted checkpoint given (or, in a
+            bundle, found) matched a head of the entries, else
+            ``UNANCHORED``.
     """
 
     status: Status
@@ -627,7 +639,8 @@ class ChainVerifier:
             signature is judged at the checkpoint's size.
         require_signatures: A ``ledger.restored`` checkpoint without a
             signature of a key ``verifier`` knows fails, as it does when
-            both ``verifier`` and ``key_history`` are given.
+            both ``verifier`` and ``key_history`` are given; one without any
+            signature fails whenever ``verifier`` is given.
     """
 
     check_columns = True
@@ -1410,15 +1423,29 @@ class ChainVerifier:
         self, entry: StoredEntry, checkpoint: LedgerCheckpoint, *, restore: bool = False
     ) -> None:
         # A restore's erasures are trusted through its checkpoint: given the
-        # keys to trust, a checkpoint none of them signed fails.
+        # keys to trust, a checkpoint none of them signed fails. One without
+        # any signature fails as soon as there are keys to trust:
+        # record_restore never records one.
         strict = restore and (
             self.require_signatures
             or (self.verifier is not None and self.key_history is not None)
         )
-        if strict and (self.verifier is None or not checkpoint.signatures):
+        if (
+            restore
+            and not checkpoint.signatures
+            and (strict or self.verifier is not None)
+        ):
             self.fail(
                 LedgerFailure.RESTORE_MISMATCH,
                 "the restore's checkpoint is not signed",
+                entry,
+            )
+            return
+        if strict and self.verifier is None:
+            self.fail(
+                LedgerFailure.RESTORE_MISMATCH,
+                "the restore's checkpoint is not signed by a trusted key: "
+                "signatures are required and no verifier was given",
                 entry,
             )
             return
@@ -1598,6 +1625,57 @@ def reapplies(entry: StoredEntry | None) -> bool:
         and isinstance(entry.attributes, dict)
         and REAPPLIES in entry.attributes
     )
+
+
+def signature_problem(
+    checkpoint: LedgerCheckpoint,
+    verifier: SignatureVerifier,
+    key_history: KeyHistory | None,
+) -> tuple[LedgerFailure, str] | None:
+    """Why the signatures of a signed checkpoint do not let it be trusted:
+    one does not verify (``BAD_SIGNATURE``), no key ``verifier`` knows
+    signed it (``UNKNOWN_KEY``), or a key that did is outside its window
+    (``KEY_NOT_VALID``, ``KEY_COMPROMISED``); ``None`` when they do."""
+    try:
+        keys = checkpoint.verify(verifier)
+    except NoteError as exc:
+        if exc.reason == "UNKNOWN_KEY":
+            return LedgerFailure.UNKNOWN_KEY, f"the checkpoint: {exc}"
+        return LedgerFailure.BAD_SIGNATURE, f"the checkpoint: {exc}"
+    if key_history is None:
+        return None
+    for key_id in keys:
+        found = key_history.check(key_id, checkpoint.size)
+        if found is not None:
+            problem, detail = found
+            kind = (
+                LedgerFailure.KEY_COMPROMISED
+                if problem is KeyProblem.COMPROMISED
+                else LedgerFailure.KEY_NOT_VALID
+            )
+            return kind, f"the checkpoint's signature: {detail}"
+    return None
+
+
+def read_checkpoints(checkpoints: Iterable[object]) -> list[LedgerCheckpoint]:
+    """Trusted checkpoints given as ``LedgerCheckpoint`` objects or note
+    texts.
+
+    Raises:
+        ValueError: One is neither, or a text is not a ledger checkpoint (a
+            ``NoteError``).
+    """
+    if isinstance(checkpoints, str | LedgerCheckpoint):
+        raise ValueError("checkpoints is a list of ledger checkpoints")
+    given: list[LedgerCheckpoint] = []
+    for checkpoint in checkpoints:
+        if isinstance(checkpoint, str):
+            given.append(LedgerCheckpoint.from_note(checkpoint))
+        elif isinstance(checkpoint, LedgerCheckpoint):
+            given.append(checkpoint)
+        else:
+            raise ValueError("checkpoints are ledger checkpoints")
+    return given
 
 
 def make_report(

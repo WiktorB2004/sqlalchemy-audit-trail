@@ -424,7 +424,7 @@ def test_host_files_are_anchored_by_the_logged_manifest(
     unanchored = [n for n in report.notes if n.kind is LedgerNote.UNANCHORED]
     assert len(unanchored) == 2
     assert "no ledger.bundle_manifest entry" in unanchored[0].detail
-    signed = check(export(engine, tables, host_files=other, manifest_signer=ED))
+    signed = check(export(engine, tables, host_files=other, signer=ED))
     assert LedgerNote.UNANCHORED not in kinds(signed)
     result = io.BytesIO()
     written = ledger.export_bundle(engine, tables, CHAIN, result, host_files=other)
@@ -489,7 +489,7 @@ def test_export_refuses_bad_arguments(
 ) -> None:
     path = tmp_path / "x.zip"
     with pytest.raises(ValueError, match="ends at seq 19"):
-        ledger.export_bundle(engine, tables, CHAIN, path, scope=EntryRange(1, 20))
+        ledger.export_bundle(engine, tables, CHAIN, path, EntryRange(1, 20))
     assert not path.exists()
     with pytest.raises(ValueError, match="chunk_rows"):
         ledger.export_bundle(engine, tables, CHAIN, path, chunk_rows=0)

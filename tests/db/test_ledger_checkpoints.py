@@ -828,6 +828,97 @@ def test_an_identity_entry_must_follow_the_one_before(
         assert "not the to identity of the entry at seq 15" in result.failures[0].detail
 
 
+# --- verify(checkpoints=...) -----------------------------------------------
+
+
+def findings(report: LedgerReport) -> list[tuple[Any, int | None]]:
+    return [
+        (f.kind, f.seq)
+        for f in (*report.failures, *report.notes)
+        if f.kind is not LedgerNote.ERASED
+    ]
+
+
+def test_verify_anchors_on_a_trusted_checkpoint(
+    engine: Engine, tables: LedgerTables, chain: None
+) -> None:
+    stored = signed_head(engine=engine, tables=tables)
+    append(engine, tables, 2)
+    assert run(engine, tables).anchor is ledger.Anchor.UNANCHORED
+    for given in (stored, stored.to_note()):
+        report = run(
+            engine, tables, checkpoints=[given], verifier=KEYS, key_history=HISTORY
+        )
+        assert report.anchor is ledger.Anchor.ANCHORED
+        assert findings(report) == [(LedgerNote.UNANCHORED_TAIL, 15)]
+        tail = report.notes[-1]
+        assert tail.count == 2
+    at_head = signed_head(size=16, engine=engine, tables=tables)
+    report = run(engine, tables, checkpoints=[stored, at_head])
+    assert report.anchor is ledger.Anchor.ANCHORED
+    assert clean(report)
+    # Unsigned, it is taken on the caller's word.
+    unsigned = LedgerCheckpoint(stored.origin, stored.size, stored.root)
+    report = run(engine, tables, checkpoints=[unsigned], verifier=KEYS)
+    assert report.anchor is ledger.Anchor.ANCHORED
+
+
+def test_verify_fails_a_checkpoint_the_chain_does_not_hold(
+    engine: Engine, tables: LedgerTables, chain: None
+) -> None:
+    good = signed_head(engine=engine, tables=tables)
+    cases = {
+        LedgerFailure.TRUNCATED: signed_head(size=20, root=good.root),
+        LedgerFailure.CHAIN_MISMATCH: signed_head(root=bytes(32)),
+    }
+    for kind, checkpoint in cases.items():
+        report = run(engine, tables, checkpoints=[checkpoint])
+        assert report.anchor is ledger.Anchor.UNANCHORED
+        assert findings(report) == [(kind, checkpoint.size)]
+    for origin in (f"{ORIGIN}/box-2/i1", f"{ORIGIN}/{CHAIN}/i2"):
+        report = run(
+            engine, tables, checkpoints=[signed_head(origin=origin, root=good.root)]
+        )
+        assert findings(report) == [(LedgerFailure.CHAIN_MISMATCH, 14)]
+    # One that fails does not keep another from anchoring.
+    report = run(engine, tables, checkpoints=[cases[LedgerFailure.TRUNCATED], good])
+    assert report.anchor is ledger.Anchor.ANCHORED
+    assert findings(report) == [(LedgerFailure.TRUNCATED, 20)]
+
+
+def test_verify_checks_the_signatures_of_a_checkpoint_given(
+    engine: Engine, tables: LedgerTables, chain: None
+) -> None:
+    good = signed_head(engine=engine, tables=tables)
+    plain = LedgerCheckpoint(good.origin, good.size, good.root)
+    unknown = plain.signed([OTHER])
+    report = run(engine, tables, checkpoints=[unknown], verifier=KEYS)
+    assert report.anchor is ledger.Anchor.UNANCHORED
+    assert findings(report) == [(LedgerFailure.UNKNOWN_KEY, 14)]
+    late = KeyHistory({ED.key_id: KeyWindow(valid_from=20)})
+    report = run(engine, tables, checkpoints=[good], verifier=KEYS, key_history=late)
+    assert report.anchor is ledger.Anchor.UNANCHORED
+    assert (LedgerFailure.KEY_NOT_VALID, 14) in findings(report)
+    # Without a verifier, a signed checkpoint is taken on the caller's word.
+    assert run(engine, tables, checkpoints=[unknown]).anchor is ledger.Anchor.ANCHORED
+    with pytest.raises(NoteError):
+        run(engine, tables, checkpoints=["not a note"])
+    with pytest.raises(ValueError, match="list"):
+        run(engine, tables, checkpoints=good.to_note())
+
+
+def test_verify_since_still_checks_the_checkpoints_given(
+    engine: Engine, tables: LedgerTables, chain: None
+) -> None:
+    stored = signed_head(engine=engine, tables=tables)
+    first = run(engine, tables)
+    append(engine, tables, 3)
+    report = run(engine, tables, since=first, checkpoints=[stored])
+    assert report.since == 14
+    assert report.anchor is ledger.Anchor.ANCHORED
+    assert findings(report) == [(LedgerNote.UNANCHORED_TAIL, 15)]
+
+
 # --- async ------------------------------------------------------------------
 
 
@@ -864,6 +955,12 @@ async def test_async_forms(
     assert recorded.proof == prepared.proof
     async with async_engine.connect() as conn:
         report = await ledger.averify(
-            conn, tables, CHAIN, verifier=KEYS, key_history=HISTORY
+            conn,
+            tables,
+            CHAIN,
+            checkpoints=[note],
+            verifier=KEYS,
+            key_history=HISTORY,
         )
-    assert clean(report)
+    assert report.anchor is ledger.Anchor.ANCHORED
+    assert findings(report) == [(LedgerNote.UNANCHORED_TAIL, 15)]

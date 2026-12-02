@@ -62,6 +62,7 @@ from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._codec import b64, context, rfc3339
 from audit_trail.integrity._commit import commitment, new_salt
 from audit_trail.ledger import _names as _schema
+from audit_trail.ledger._display import readable_repr
 
 LEAF_CONTEXT = context("ledger-entry")
 """The first line of a leaf input, ``sqlalchemy-audit-trail/ledger-entry/v1``."""
@@ -229,6 +230,9 @@ class Head:
     leaf_hash: bytes
     size: int
     root: bytes
+
+    def __repr__(self) -> str:
+        return readable_repr(self)
 
 
 @dataclass(frozen=True)

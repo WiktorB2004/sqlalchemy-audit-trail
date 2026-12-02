@@ -97,6 +97,7 @@ from audit_trail.ledger._verify import (
     read_body,
     read_timestamp,
     reapplies,
+    signature_problem,
 )
 
 _MAX_LEVEL = 63
@@ -934,26 +935,10 @@ class _Run:
                 fail(LedgerFailure.BAD_SIGNATURE, "an unsigned checkpoint")
                 return False
             return item.given
-        try:
-            keys = checkpoint.verify(options.verifier)
-        except NoteError as exc:
-            if exc.reason == "UNKNOWN_KEY":
-                fail(LedgerFailure.UNKNOWN_KEY, f"the checkpoint: {exc}")
-            else:
-                fail(LedgerFailure.BAD_SIGNATURE, f"the checkpoint: {exc}")
+        problem = signature_problem(checkpoint, options.verifier, options.key_history)
+        if problem is not None:
+            fail(*problem)
             return False
-        history = options.key_history
-        for key_id in keys:
-            found = None if history is None else history.check(key_id, checkpoint.size)
-            if found is not None:
-                problem, detail = found
-                kind = (
-                    LedgerFailure.KEY_COMPROMISED
-                    if problem is KeyProblem.COMPROMISED
-                    else LedgerFailure.KEY_NOT_VALID
-                )
-                fail(kind, f"the checkpoint's signature: {detail}")
-                return False
         return True
 
     # The manifest.
