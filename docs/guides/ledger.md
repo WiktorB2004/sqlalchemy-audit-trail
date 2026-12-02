@@ -346,18 +346,17 @@ with engine.connect() as conn:
 # No lock and no transaction from here on; take as long as needed.
 signed = prepared.checkpoint.signed([SIGNER])
 with engine.begin() as conn:
-    ledger.record_checkpoint(
+    recorded = ledger.record_checkpoint(
         conn, tables, "evidence", signed, verifier=KEYS, key_history=HISTORY
     )
-assert prepared.journal is not None
-store_off_the_box(signed.to_note(), prepared.journal.to_json())
+store_off_the_box(recorded.kit.to_json())
 ```
 
-1. **`prepare_checkpoint()`** runs `verify()` now (`verify=`, its keyword arguments, `{}` for none) or takes a report you kept (`verified=report`), refuses with `CheckpointRefusedError` when the report has failures, and returns a `PreparedCheckpoint`: the unsigned `LedgerCheckpoint` of the verified head, the journal, and the report. A kept report's head must still be a head of the chain as it is now, and of its current incarnation; `verify(since=report)` brings an old report up to date quickly. It reads committed data in short `READ ONLY` transactions, writes nothing, and needs a connection without a transaction.
+1. **`prepare_checkpoint()`** runs `verify()` now (`verify=`, its keyword arguments, `{}` for none) or takes a report you kept (`verified=report`), refuses with `CheckpointRefusedError` when the report has failures, and returns a `PreparedCheckpoint`: the unsigned `LedgerCheckpoint` of the verified head, the journal, the report, and the consistency proof from the checkpoint before (see [the restore kit](#the-restore-kit)). A kept report's head must still be a head of the chain as it is now, and of its current incarnation; `verify(since=report)` brings an old report up to date quickly. It reads committed data in short `READ ONLY` transactions, writes nothing, and needs a connection without a transaction.
 2. **Sign** it with any `Signer` (`checkpoint.signed([...])`), or with any C2SP note tool over `checkpoint.text`. Entries appended meanwhile are not covered; the next checkpoint covers them.
-3. **`record_checkpoint()`** checks the note (signed, every signature of a key the verifier knows verifies, at least one does, each such key valid in the key history, the origin of this chain, the journal line against the chain's receipts), then appends a `ledger.checkpoint` entry holding it. The application role may call it. The same note recorded again returns the entry that holds it (`created` is `False`) and writes nothing, so a retry after a lost connection is safe: keep the signed note text and retry with it, do not sign again.
+3. **`record_checkpoint()`** checks the note (signed, every signature of a key the verifier knows verifies, at least one does, each such key valid in the key history, the origin of this chain, the journal line against the chain's receipts), then appends a `ledger.checkpoint` entry holding it, and returns a `RecordedCheckpoint` with the journal, the proof and the `kit`. The application role may call it. The same note recorded again returns the entry that holds it (`created` is `False`) and writes nothing, so a retry after a lost connection is safe: keep the signed note text and retry with it, do not sign again.
 
-Then store the note, and the journal, off the database: S3 Object Lock in compliance mode, an RFC 3161 timestamp, another machine, as for [integrity's checkpoints](integrity.md#checkpoints). The note in the chain is a record that a checkpoint was taken, not an anchor.
+Then store the restore kit, which holds the signed note, off the database: S3 Object Lock in compliance mode, an RFC 3161 timestamp, another machine, as for [integrity's checkpoints](integrity.md#checkpoints). The note in the chain is a record that a checkpoint was taken, not an anchor.
 
 ### The origin
 
@@ -384,26 +383,19 @@ Give every key the verifier knows a window: a key the history does not name does
 
 ### The erasure journal
 
-`journal=True` commits the checkpoint to the **erasure journal** of its size: every `ledger.erased` receipt up to the checkpoint's size, by entry and receipt, with no value and no salt. It adds the journal line, and `prepared.journal` is the journal itself: keep its `to_json()` with the signed note.
+`journal=True` commits the checkpoint to the **erasure journal** of its size: every `ledger.erased` receipt up to the checkpoint's size, by entry and receipt, with no value and no salt. It adds the journal line, and `prepared.journal` and `recorded.journal` are the journal itself, which the restore kit carries.
 
 A restore brings back the payload that erasures after the backup deleted, and loses their receipts. The journal, trusted through the signed checkpoint, is how `record_restore()` erases it again. `erasure_journal(conn, tables, chain, size)` builds the journal of a size again at any time before a restore, if you lost it.
 
-### Keeping a proof
+### The restore kit
 
-Keep the proof with each checkpoint (see `prepare_checkpoint`): a consistency proof from the checkpoint before it, taken while both sizes are in the database, is what lets `record_restore()` prove that a restored chain shares its first entries with a checkpoint it no longer reaches (see [below](#recording-a-restore)):
+Keep the proof with each checkpoint (see `prepare_checkpoint`). Both `prepare_checkpoint()` and `record_checkpoint()` return, as `proof`, the consistency proof from the newest checkpoint recorded at or below the new one's size to the new one, read from the stored nodes while both sizes are in the database; `since_size=` starts it from another size. After a restore to a size between the two checkpoints, that proof is what lets `record_restore()` prove that the restored chain shares its first entries with a checkpoint it no longer reaches (see [below](#recording-a-restore)). The first checkpoint of a chain has none.
 
-```python
-with engine.connect() as conn:
-    kept_proof = ledger.consistency_proof(
-        conn, tables, "evidence", previous.size, signed.size
-    )
-```
-
-`ConsistencyProof` is a frozen dataclass of `chain`, `old_size`, `new_size`, `old_root`, `new_root` and `path`: store its fields next to the note and build it again with `ConsistencyProof(...)`.
+A `RestoreKit` keeps the three together: the signed note, its journal and the proof steps. `recorded.kit`, or `prepared.kit(signed)` when you record elsewhere, builds it; `kit.to_json()` is a JSON document to store next to your backups, and `RestoreKit.from_json(text)` reads it back. It holds no payload, no salt and no key, and nothing in it is trusted for being there: `record_restore()` checks every part again. Keep the kit of every checkpoint, not only the newest: a restore to below where the newest kit's proof starts needs an older kit's proof too.
 
 ## Recording a restore
 
-After the database is restored from a backup, the chain is back at the size the backup held, the **restored size**. Your newest checkpoint may name a larger size: the entries in between are the **lost range**, and their erasure receipts are lost with them, so the payload they erased is readable again. Record the restore from the live application, as the owner, with the newest checkpoint and its journal:
+After the database is restored from a backup, the chain is back at the size the backup held, the **restored size**. Your newest checkpoint may name a larger size: the entries in between are the **lost range**, and their erasure receipts are lost with them, so the payload they erased is readable again. Record the restore from the live application, as the owner, with the newest checkpoint's restore kit:
 
 ```python
 with owner_engine.begin() as conn:
@@ -411,17 +403,17 @@ with owner_engine.begin() as conn:
         conn,
         tables,
         "evidence",
-        newest_note,
-        journal=newest_journal,
+        kit=newest_kit,
         verifier=KEYS,
         key_history=HISTORY,
-        proof=[kept_proof],
         actor="ops",
     )
 print(restored.restored_size, restored.lost, restored.proven_size)
 for erasure in restored.unproven:
     logging.error("erased payload is back: seq %s (%s)", erasure.seq, erasure.entry_id)
 ```
+
+Without a kit, pass `checkpoint_note=` and `journal=` (the journal, or `None` to erase nothing again), and the steps as `proof=`.
 
 It appends `ledger.restored`, which holds the checkpoint, the incarnation it explains, the restored size, the lost range, and what was proven, then erases again what the journal says was erased, in the same transaction. Appends may run between the restore and this call.
 
@@ -430,11 +422,11 @@ It appends `ledger.restored`, which holds the checkpoint, the incarnation it exp
 **What can be erased again: the proven prefix.** Erasing again is safe only for an entry known to be the one the journal names: the same entry at the same position of the tree the checkpoint signed. In plain words:
 
 - When the checkpoint's size is at or below the restored size, the restored database still holds the whole of it: its stored tree must have the checkpoint's root, and then every entry up to the checkpoint's size is proven.
-- When the checkpoint's size is above the restored size, the hashes needed to link the restored entries to the checkpoint's root were lost with the newer entries. The database alone then proves **nothing**: it cannot tell a real earlier state of the chain from a forged one. A consistency proof you kept from before the restore fills the gap: one proof, or a chain of them through intermediate checkpoints, from a size the restored chain still holds up to the checkpoint's size. The entries up to the start of that proof, which must be at or below the restored size, are then proven.
+- When the checkpoint's size is above the restored size, the hashes needed to link the restored entries to the checkpoint's root were lost with the newer entries. The database alone then proves **nothing**: it cannot tell a real earlier state of the chain from a forged one. A consistency proof kept from before the restore fills the gap: the kit's own proof, from the checkpoint before it, or a chain of them through older checkpoints, from a size the restored chain still holds up to the checkpoint's size. When the restore went below where the kit's proof starts, also pass an older kit's steps, `proof=older_kit.proof` (several kits' steps chained, oldest first): they go before the kit's own. The entries up to the start of that proof, which must be at or below the restored size, are then proven.
 
 Of the journal's erasures, each whose entry is in the proven prefix, still has payload and has no receipt is erased again, with a receipt that carries the original reason code and `reapplies`, the id of the receipt it re-applies. The chain's current config and precondition are not asked again: the erasure was checked when it was made. A journal erasure inside the proven prefix that names another entry than the one stored there refuses the whole call.
 
-Erasures outside the proven prefix are returned in `restored.unproven` and left alone: that payload is readable again. Review them and erase them with `erase()` if you decide to. With no proof and a checkpoint above the restored size, that is every erasure in the lost range, so keep the proofs.
+Erasures outside the proven prefix are returned in `restored.unproven` and left alone: that payload is readable again. Review them and erase them with `erase()` if you decide to. With no proof and a checkpoint above the restored size, that is every erasure in the lost range, so keep the kits.
 
 It refuses with `RestoreRefusedError`, changing nothing, when the checkpoint is unsigned, signed outside a key window or of another chain, the journal is not the one its journal line commits to, a proof step does not lead to it, or the checkpoint is not of the chain's history. The same note recorded again in the incarnation it explained returns the entry holding it, with `created` false.
 
@@ -591,6 +583,6 @@ What the ledger cannot detect, or does not prevent:
 - **Signatures are not checked in SQL.** The application role may call the record-checkpoint function directly, with a note whose signatures are forged or of no known key: the function checks the head against the tree, not the signatures, which `record_checkpoint()` does in Python. `verify()` with a `verifier` fails such a checkpoint with `BAD_SIGNATURE`, or notes `UNCHECKED_SIGNATURES` when no known key signed it. A recorded checkpoint is never an anchor by itself. The same holds for the bundle-manifest function: any digest the application records is in the log, anchoring only what it registered.
 - **The owner and superusers can rewrite the chain.** They can change the tables directly and recompute every hash. `verify()` alone then finds nothing: only a checkpoint stored off the database shows it, for the history the checkpoint covers. Everything after the newest checkpoint can be rewritten undetected.
 - **Restores the database cannot see.** Restore detection compares the cluster identity, so it misses a rollback of a VM or file-system snapshot, a file-level copy started without archive recovery, and a data-only restore into the existing tables; and a restore followed by `pg_upgrade` before the next append shows only as `ledger.cluster_changed`. After any of these, compare the chain with your newest checkpoint and record the restore with `record_restore()`.
-- **Erasures in the lost range need a proof.** Without a consistency proof kept from before the restore, `record_restore()` erases nothing above the restored size again, and reports those entries in `unproven`.
+- **Erasures in the lost range need a proof.** Without a restore kit, or a consistency proof, kept from before the restore, `record_restore()` erases nothing above the restored size again, and reports those entries in `unproven`.
 - **Erased payload lives on elsewhere.** Erasing deletes the rows in the ledger, not copies in backups, bundles already exported, logs or replicas that have not caught up. A restore brings it back until `record_restore()` runs.
 - **A checkpoint's window, not its time.** A key history limits which positions a key may attest, not when it signed: whoever holds a retired key can still sign an earlier head inside its window.
