@@ -27,6 +27,9 @@ class LedgerBusyError(Exception):
 
     Another transaction is appending to the chain and has not ended. The
     transaction that raised this is aborted: roll it back and retry later.
+    ``lock_timeout`` bounds each lock wait, not the call: set
+    ``statement_timeout`` to bound the total, which cancels the statement
+    with SQLSTATE ``57014`` instead of raising this.
     """
 
 
@@ -133,8 +136,7 @@ def append_many(
 
     Each entry is checked and its body encoded, with fresh salts for its
     payload groups, before the database is called. ``audit_ledger_append``
-    then locks the chain's state row (waiting at most the transaction's
-    ``lock_timeout``), gives the entries consecutive ``seq`` numbers in
+    then locks the chain's state row, gives the entries consecutive ``seq`` numbers in
     order, reads ``clock_timestamp()`` once as their append time, computes
     their leaves and the new roots, and stores the entries, their payloads
     and the subtree nodes they close.
@@ -151,6 +153,12 @@ def append_many(
     commit. The heads are provisional until then: a rollback frees their
     numbers. An empty ``entries`` touches nothing and takes no lock.
 
+    ``lock_timeout`` bounds each lock wait, not the total: the call can
+    wait for the row's lock, then for the transaction of each writer that
+    held it before. Set ``statement_timeout`` to bound the whole call. The
+    lock is not fair, so under many writers on one chain the slowest
+    appends wait far longer than the median; spread writers over chains.
+
     Append under ``READ COMMITTED``. Under ``REPEATABLE READ`` or
     ``SERIALIZABLE``, a transaction that waited for the lock while another
     appended to the chain fails with a serialization failure (SQLSTATE
@@ -165,7 +173,8 @@ def append_many(
         entries: The entries, in order, at most ``MAX_BATCH``. Their types
             may not start with ``ledger.``.
         lock_timeout: The ``lock_timeout`` for the call, such as ``"2s"``;
-            ``None`` keeps the transaction's.
+            ``None`` keeps the transaction's. It bounds each lock wait, not
+            the whole call.
 
     Returns:
         One head per entry, in order.
@@ -245,7 +254,7 @@ def record_maintenance(
         actor: The ``actor`` of the entry, at most ``MAX_ACTOR_LENGTH``
             characters.
         lock_timeout: The ``lock_timeout`` for the call; ``None`` keeps the
-            transaction's.
+            transaction's. It bounds each lock wait, not the whole call.
 
     Returns:
         The head after the entry.

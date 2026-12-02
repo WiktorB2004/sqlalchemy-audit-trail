@@ -57,7 +57,7 @@ class KeyWindow:
             if value is None and name != "valid_from":
                 continue
             if not is_int(value) or value < 1:
-                raise ValueError(f"{name} is a block seq of at least 1")
+                raise ValueError(f"{name} is a position (seq) of at least 1")
         if self.retired_at is not None and self.retired_at < self.valid_from:
             raise ValueError("retired_at is below valid_from")
 

@@ -65,6 +65,12 @@ class RestoreKit:
     ``RecordedCheckpoint.kit``). After a restore, give the newest kit to
     ``record_restore(kit=...)``.
 
+    A kit's journal covers the erasures up to its checkpoint's size only:
+    an erasure made after the newest kit comes back on a restore, and
+    ``record_restore`` does not report it. After erasures, take a
+    checkpoint with a journal and keep its new kit, and keep a log of
+    erasures off the database, to erase again after a restore.
+
     Attributes:
         checkpoint: The signed checkpoint.
         journal: The journal its journal line commits to, or ``None`` when
