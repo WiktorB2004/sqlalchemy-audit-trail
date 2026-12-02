@@ -12,9 +12,6 @@
 
 - Erasures of rows without commitments across restores: a row written before integrity was turned on (an upgraded install) or by a writer without `Integrity()` cannot be stamped, so its erasure was never journaled and a restore brought its values back silently. `scrub()`, `scrub_actor()` and their async forms now list such rows in their `audit.scrubbed` entry, as `uncommitted`: `{"activity": [[id, xid], ...], "transaction": [...]}`. The journal names them per scrub in `Erasure.uncommitted` (`UncommittedRow`: table, `id`, `xid` or `None`, groups). `reapply_erasures(include_uncommitted=True)` and `areapply_erasures()` erase them again when the row is still there with the same `id` and `xid` and still has no commitments, list them in `ReappliedErasures.uncommitted`, and mark their entries `"uncommitted": true` in `reapplies`. Without the flag they are listed in `outside` and left alone. It is a flag of its own, not `include_unproven`, because nothing but the `id` and `xid` can be checked for these rows. Scrubs run before this version did not list them
 - Docs: the erasure journal's canonical form and commitment, both versions, in `docs/spec/canonical.md`, with `docs/spec/vectors/journals.json`
-
-### Added
-
 - RFC 9162 Merkle inclusion and consistency proofs, internal for now (`audit_trail.integrity._merkle`), for the coming ledger: proofs built from stored complete-subtree nodes (node `(level, index)` is the tree hash of leaves `[index * 2**level, (index + 1) * 2**level)`, level 0 the leaf hash) in O(log n) lookups, their verification, and a frontier of the complete subtrees of a tree with a byte encoding a SQL function can store. Test vectors under `docs/spec/vectors/merkle/`, cross-checked against `github.com/transparency-dev/merkle` by `tools/crosscheck/merkle.go`. Integrity's Merkle roots are unchanged
 
 ## 0.5.0 - 2026-12-01
