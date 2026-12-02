@@ -222,7 +222,8 @@ EMPTY_OR_ABSENT = [
 
 def options_for(field: str, value: frozenset[Any] | None) -> dict[str, Any]:
     if field.startswith("visibility."):
-        return {"visibility": Visibility(**{field.removeprefix("visibility."): value})}
+        rules: dict[str, Any] = {field.removeprefix("visibility."): value}
+        return {"visibility": Visibility(**rules)}
     return {field: value}
 
 
