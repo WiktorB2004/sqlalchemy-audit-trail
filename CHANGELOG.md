@@ -36,6 +36,10 @@
 - Owner confirmation of cluster upgrades. Restore detection takes a new system identifier with a higher major version for `pg_upgrade` and writes `ledger.cluster_changed`, but a data-only restore of an older dump into a fresh cluster of a higher major version gives the state table its old OID and looks the same, losing the entries written after the dump. `ledger.confirm_upgrade(conn, tables, chain, seq)` and `aconfirm_upgrade()` append a new package entry, `ledger.upgrade_confirmed`, naming the `ledger.cluster_changed` at `seq` by `entry_id`, `incarnation` and `seq`, through a new owner-only function, `audit_ledger_confirm_upgrade` (no `EXECUTE` for the application, eraser or reader roles); it refuses an entry that is not a `ledger.cluster_changed` and one confirmed already. `verify()`, `averify()` and the bundle verifier note each `ledger.cluster_changed` with no confirmation as `UNCONFIRMED_UPGRADE`, and fail a confirmation naming anything else, or the same change twice, with `MALFORMED_ENTRY`. Appends are never blocked. `export_bundle()` puts the cluster change a confirmation names, and confirmations after the scope of a change in it, in `context.jsonl`. The specification, six vectors and the guide's runbook (checkpoint before the upgrade, verify against it, then confirm) cover it
 - `KeyHistory.to_json()`, the history as the JSON text that the command line's `--key-history` file and the `history` of a bundle's `keys.json` hold, so that a key history file can be written from Python
 
+### Fixed
+
+- `drop_expired()` returns the dropped partitions in a fixed order: the severity parents are read by name, where they followed the catalog and could swap between runs
+
 ## 0.5.0 - 2026-12-01
 
 ### Changed
