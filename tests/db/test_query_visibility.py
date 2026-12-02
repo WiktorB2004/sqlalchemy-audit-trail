@@ -1,18 +1,21 @@
-"""Exclusions and per-type rules of ``Visibility`` on every read."""
+"""Exclusions and per-type rules of ``Visibility`` on every read, and the
+default visibility of ``AuditQuery(visibility=...)``."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from uuid import UUID
 
 import pytest
 from sqlalchemy import Engine, insert
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session
 
+from audit_trail.context import AuditContext, context
 from audit_trail.maintenance import ensure_partitions
-from audit_trail.query import Group
-from audit_trail.visibility import TypeRule, Visibility
+from audit_trail.query import AuditQuery, Group
+from audit_trail.visibility import UNRESTRICTED, TypeRule, Visibility
 from tests.db.listener_support import Env, Sev, make_env
 
 CORRELATION = UUID("00000000-0000-0000-0000-00000000000c")
@@ -206,3 +209,131 @@ def test_access_summary(env: Env, case: str) -> None:
     assert [count.entries for count in counts] == (
         [1] if "sent" in visible(case) else []
     )
+
+
+# The default visibility
+
+
+def read_all(env: Env, query: AuditQuery, **options: Any) -> dict[str, set[str]]:
+    """What each sync read shows, by the name of the read."""
+    with Session(env.engine) as session:
+        groups = query.list_groups(session, compact=False, **options).groups
+        history = query.object_history(
+            session, "Invoice", "1", compact=False, **options
+        ).groups
+        related = query.related(session, CORRELATION, compact=False, **options)
+        found = {
+            row["object_label"]
+            for row in env.activities()
+            if query.get(session, row["id"], row["created_at"], **options)
+        }
+        counts = query.access_summary(
+            session, "Invoice", "1", "invoice.sent", **options
+        )
+    return {
+        "list_groups": shown(groups),
+        "object_history": shown(history),
+        "related": shown(related.groups),
+        "get": found,
+        "access_summary": {"sent"} if counts else set(),
+    }
+
+
+async def aread_all(
+    env: Env, query: AuditQuery, async_engine: AsyncEngine, **options: Any
+) -> dict[str, set[str]]:
+    """What each async read shows, by the name of the read."""
+    async with AsyncSession(async_engine) as session:
+        groups = (await query.alist_groups(session, compact=False, **options)).groups
+        history = (
+            await query.aobject_history(
+                session, "Invoice", "1", compact=False, **options
+            )
+        ).groups
+        related = await query.arelated(session, CORRELATION, compact=False, **options)
+        found = {
+            row["object_label"]
+            for row in env.activities()
+            if await query.aget(session, row["id"], row["created_at"], **options)
+        }
+        counts = await query.aaccess_summary(
+            session, "Invoice", "1", "invoice.sent", **options
+        )
+    return {
+        "list_groups": shown(groups),
+        "object_history": shown(history),
+        "related": shown(related.groups),
+        "get": found,
+        "access_summary": {"sent"} if counts else set(),
+    }
+
+
+def expected(labels: set[str]) -> dict[str, set[str]]:
+    """What each read shows of ``labels``, the entries a visibility allows."""
+    return {
+        "list_groups": labels,
+        "object_history": labels - {"untyped"},
+        "related": labels,
+        "get": labels,
+        "access_summary": labels & {"sent"},
+    }
+
+
+def by_scope(ctx: AuditContext) -> Visibility:
+    # Tenant "t1" may not see sent invoices; other callers see no payment.
+    if ctx.scope_id == "t1":
+        return Visibility(exclude_verbs={"invoice.sent"})
+    return Visibility(exclude_object_types={"Payment"})
+
+
+def default_query(env: Env) -> AuditQuery:
+    return AuditQuery(env.trail.tables, list(Sev), visibility=by_scope)
+
+
+def test_default_applies_to_every_read(env: Env) -> None:
+    query = default_query(env)
+
+    with context(scope_id="t1"):
+        in_t1 = read_all(env, query)
+    elsewhere = read_all(env, query)
+
+    assert in_t1 == expected(ALL - {"sent"})
+    assert elsewhere == expected(ALL - {"payment"})
+
+
+async def test_default_applies_to_every_async_read(
+    env: Env, async_engine: AsyncEngine
+) -> None:
+    query = default_query(env)
+
+    async with context(scope_id="t1"):
+        in_t1 = await aread_all(env, query, async_engine)
+    elsewhere = await aread_all(env, query, async_engine)
+
+    assert in_t1 == expected(ALL - {"sent"})
+    assert elsewhere == expected(ALL - {"payment"})
+
+
+def test_per_call_visibility_narrows_the_default(env: Env) -> None:
+    query = default_query(env)
+
+    with context(scope_id="t1"):
+        widened = read_all(env, query, visibility=Visibility())
+        narrowed = read_all(
+            env, query, visibility=Visibility(exclude_object_types={"Payment"})
+        )
+
+    assert widened == expected(ALL - {"sent"})
+    assert narrowed == expected(ALL - {"sent", "payment"})
+
+
+async def test_unrestricted_skips_the_default(
+    env: Env, async_engine: AsyncEngine
+) -> None:
+    query = default_query(env)
+
+    with context(scope_id="t1"):
+        shown_sync = read_all(env, query, visibility=UNRESTRICTED)
+        shown_async = await aread_all(env, query, async_engine, visibility=UNRESTRICTED)
+
+    assert shown_sync == shown_async == expected(ALL)

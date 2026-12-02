@@ -8,22 +8,36 @@ may see. The field rules name values to hide in the rows that are shown.
 ``narrow`` combines two of them into one that shows only what both show.
 ``UNRESTRICTED`` is the ``Visibility`` that restricts nothing, and
 ``Visibility.NOTHING`` the one that shows nothing.
+
+A default for every read is set with ``AuditTrail(visibility=resolver)``: a
+``VisibilityResolver`` that maps the caller's ``AuditContext`` to a
+``Visibility``. ``by_actor_type`` builds one from a mapping of actor types.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Final
+import logging
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field, fields
+from typing import TYPE_CHECKING, ClassVar, Final, TypeAlias
 
 from sqlalchemy import ColumnElement, and_, or_, true
 
+from audit_trail.context import AuditContext
 from audit_trail.query import _check_collection, _member_of
 
 if TYPE_CHECKING:
     from sqlalchemy import ColumnClause, Table
 
-__all__ = ["UNRESTRICTED", "TypeRule", "Visibility"]
+__all__ = [
+    "UNRESTRICTED",
+    "TypeRule",
+    "Visibility",
+    "VisibilityResolver",
+    "by_actor_type",
+]
+
+logger = logging.getLogger(__name__)
 
 # The ``TransactionHeader`` fields that may be hidden: all but ``id``,
 # ``issued_at`` and ``from_snapshot``.
@@ -48,7 +62,7 @@ _HEADER_FIELDS = frozenset(
 _META_PREFIX = "meta."
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class TypeRule:
     """Rules for the entries of one object type, on top of the global ones.
 
@@ -77,8 +91,11 @@ class TypeRule:
         _check_collection(self.exclude_verbs, "exclude_verbs")
         _check_collection(self.hidden_fields, "hidden_fields")
 
+    def __repr__(self) -> str:
+        return _repr(self)
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, repr=False)
 class Visibility:
     """What the caller may see; applied to every row the query returns.
 
@@ -149,6 +166,9 @@ class Visibility:
         for object_type, rule in self.types.items():
             if not isinstance(rule, TypeRule):
                 raise TypeError(f"types[{object_type!r}] must be a TypeRule")
+
+    def __repr__(self) -> str:
+        return _repr(self)
 
     def predicate(self, table: Table) -> ColumnElement[bool]:
         """Return the SQL condition on ``audit_activity`` rows.
@@ -231,6 +251,116 @@ UNRESTRICTED: Final[Visibility] = Visibility()
 ``UNRESTRICTED``. Compare with ``is``: an equal ``Visibility()`` is not it.
 """
 
+VisibilityResolver: TypeAlias = Callable[[AuditContext], Visibility]
+"""Maps the caller's ``AuditContext`` to what the caller may see.
+
+Set as ``AuditTrail(visibility=...)`` or ``LabelResolver(visibility=...)``,
+it gives the default ``Visibility`` of every read. It must return a
+``Visibility``; an exception it raises fails the read.
+"""
+
+
+def by_actor_type(
+    mapping: Mapping[str, Visibility],
+    *,
+    default: Visibility = Visibility.NOTHING,
+    same_scope: bool = False,
+    unscoped: Collection[str] = (),
+) -> VisibilityResolver:
+    """Build a resolver that picks a ``Visibility`` by the caller's actor type.
+
+    The resolver looks ``ctx.actor_type`` up in ``mapping``. An actor type
+    that is not in it gets ``default``, which shows nothing unless given, and
+    a warning is logged the first time each such type is seen.
+
+    Example::
+
+        audit = AuditTrail(
+            engine,
+            visibility=by_actor_type(
+                {
+                    "admin": UNRESTRICTED,
+                    "user": Visibility(object_types={"Invoice"}),
+                },
+                same_scope=True,
+                unscoped={"admin"},
+            ),
+        )
+
+    Args:
+        mapping: ``Visibility`` by actor type. ``StrEnum`` keys match their
+            value.
+        default: The ``Visibility`` of an actor type not in ``mapping``.
+        same_scope: Narrow the ``Visibility`` to the caller's scope:
+            ``scope_ids={ctx.scope_id}``, or nothing at all when the context
+            has no ``scope_id``.
+        unscoped: Actor types that ``same_scope`` leaves as they are, for
+            example administrators who see every tenant.
+
+    Returns:
+        The resolver.
+
+    Raises:
+        TypeError: ``mapping`` is not a mapping, a key is not a ``str``, a
+            value or ``default`` is not a ``Visibility``, or ``unscoped`` is a
+            ``str`` or holds something other than ``str``.
+    """
+    if not isinstance(mapping, Mapping):
+        raise TypeError("mapping must be a mapping of actor types to Visibility")
+    for key, visibility in mapping.items():
+        if not isinstance(key, str):
+            raise TypeError(f"mapping: actor type {key!r} must be a str")
+        if not isinstance(visibility, Visibility):
+            raise TypeError(f"mapping[{key!r}] must be a Visibility")
+    if not isinstance(default, Visibility):
+        raise TypeError("default must be a Visibility")
+    _check_collection(unscoped, "unscoped")
+    for actor_type in unscoped:
+        if not isinstance(actor_type, str):
+            raise TypeError(f"unscoped: actor type {actor_type!r} must be a str")
+    # A `StrEnum` member is equal to its value and hashes like it, so the
+    # keys need no conversion.
+    by_type = dict(mapping)
+    free = frozenset(unscoped)
+    unknown: set[str] = set()
+
+    def resolve(ctx: AuditContext) -> Visibility:
+        actor_type = ctx.actor_type
+        visibility = by_type.get(actor_type)
+        if visibility is None:
+            visibility = default
+            if actor_type not in unknown:
+                unknown.add(actor_type)
+                logger.warning(
+                    "by_actor_type: no visibility for actor type %r, using the default",
+                    actor_type,
+                )
+        if not same_scope or actor_type in free:
+            return visibility
+        scope_ids = frozenset({ctx.scope_id}) if ctx.scope_id else frozenset()
+        return visibility.narrow(Visibility(scope_ids=scope_ids))
+
+    return resolve
+
+
+def _effective(
+    resolver: VisibilityResolver | None,
+    context: Callable[[], AuditContext],
+    visibility: Visibility | None,
+) -> Visibility | None:
+    # What a read applies: the resolver's default narrowed by the per-call
+    # `visibility`; `UNRESTRICTED` skips the default. `context` is only
+    # called when the resolver is.
+    if resolver is None or visibility is UNRESTRICTED:
+        return visibility
+    resolved = resolver(context())
+    if not isinstance(resolved, Visibility):
+        raise TypeError(
+            "the visibility resolver must return a Visibility, got "
+            f"{type(resolved).__name__}"
+        )
+    return resolved if visibility is None else resolved.narrow(visibility)
+
 
 def _narrow_rule(rule: TypeRule, other: TypeRule) -> TypeRule:
     return TypeRule(
@@ -271,3 +401,26 @@ def _check_header_field(name: str) -> None:
     raise ValueError(
         f"hidden_header_fields: {name!r} is not a header field, 'meta' or 'meta.<key>'"
     )
+
+
+def _repr(rules: TypeRule | Visibility) -> str:
+    # Only the fields that are set: a restriction that is not None, or a
+    # collection, mapping or flag that is not empty.
+    shown = []
+    for item in fields(rules):
+        value = getattr(rules, item.name)
+        unset = value is None if item.default is None else not value
+        if not unset:
+            shown.append(f"{item.name}={_show(value)}")
+    return f"{type(rules).__name__}({', '.join(shown)})"
+
+
+def _show(value: object) -> str:
+    if isinstance(value, Mapping):
+        items = ", ".join(f"{key!r}: {value[key]!r}" for key in sorted(value))
+        return f"{{{items}}}"
+    if isinstance(value, Collection) and not isinstance(value, str):
+        if not value:
+            return "set()"
+        return "{" + ", ".join(repr(item) for item in sorted(value)) + "}"
+    return repr(value)

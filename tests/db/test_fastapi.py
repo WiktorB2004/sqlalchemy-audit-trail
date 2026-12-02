@@ -16,12 +16,22 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Header
 from sqlalchemy import Engine, MetaData, RowMapping, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-from audit_trail import Actor, Audited, AuditEvent, AuditTrail, Severity, event
+from audit_trail import (
+    UNRESTRICTED,
+    Actor,
+    AuditContext,
+    Audited,
+    AuditEvent,
+    AuditTrail,
+    Severity,
+    Visibility,
+    event,
+)
 from audit_trail.integrations.fastapi import (
     AuditMiddleware,
     context_provider,
@@ -29,6 +39,7 @@ from audit_trail.integrations.fastapi import (
     session_provider,
     set_actor,
 )
+from audit_trail.visibility import by_actor_type
 from tests.db.listener_support import create_trail
 
 CAP = 15
@@ -376,3 +387,105 @@ async def test_concurrent_requests_do_not_mix_contexts(
         assert activity["actor_id"] == owner["actor_id"]
         assert activity["data"]["changes"]["title"][1] == owner["actor_id"]
         assert activity["data"]["context"]["request_id"] == str(owner["request_id"])
+
+
+# The default visibility
+
+
+class ScopeResolver:
+    """Each user sees their tenant; records what the resolver was given."""
+
+    def __init__(self) -> None:
+        self.seen: list[tuple[str | None, str | None, str | None]] = []
+        self.resolve = by_actor_type({"user": UNRESTRICTED}, same_scope=True)
+
+    def __call__(self, ctx: AuditContext) -> Visibility:
+        self.seen.append((ctx.actor_id, ctx.scope_id, ctx.path))
+        return self.resolve(ctx)
+
+
+async def history_counts(app: FastAPI) -> list[int]:
+    """Creates an item as user 42, then lists the log as users 42 and 7."""
+    async with client_for(app) as client:
+        created = await client.post("/items", headers={"X-User": "42"})
+        assert created.status_code == 200
+        counts = []
+        for user in ("42", "7"):
+            response = await client.get("/history", headers={"X-User": user})
+            counts.append(response.json()["groups"])
+    return counts
+
+
+def user_auth(session_dep: Any) -> Any:
+    def auth(x_user: str = Header(), session: Any = session_dep) -> None:
+        authenticate(x_user)
+
+    return Depends(auth)
+
+
+async def test_default_visibility_sees_the_request_context(
+    engine: Engine, schema: str, item_model: Any
+) -> None:
+    resolver = ScopeResolver()
+    trail = create_trail(
+        engine, schema, context_provider=context_provider, visibility=resolver
+    )
+    factory = sessionmaker(engine)
+    trail.install(factory)
+    session_dep = Depends(session_dependency(factory))
+    app = FastAPI()
+    app.add_middleware(AuditMiddleware)
+
+    @app.post("/items", dependencies=[user_auth(session_dep)])
+    def create(session: Session = session_dep) -> None:
+        session.add(item_model(title="a"))
+        session.commit()
+
+    @app.get("/history", dependencies=[user_auth(session_dep)])
+    def history(session: Session = session_dep) -> dict[str, int]:
+        return {"groups": len(trail.query.list_groups(session).groups)}
+
+    try:
+        counts = await history_counts(app)
+    finally:
+        trail.dispose()
+
+    assert counts == [1, 0]
+    assert resolver.seen == [
+        ("42", "tenant-42", "/history"),
+        ("7", "tenant-7", "/history"),
+    ]
+
+
+async def test_default_visibility_sees_the_request_context_async(
+    engine: Engine, schema: str, async_engine: AsyncEngine, item_model: Any
+) -> None:
+    resolver = ScopeResolver()
+    trail = create_trail(engine, schema, trail_engine=async_engine, visibility=resolver)
+    sync_class = type("FastAPISession", (Session,), {})
+    factory = async_sessionmaker(async_engine, sync_session_class=sync_class)
+    trail.install(factory)
+    session_dep = Depends(session_dependency(factory))
+    app = FastAPI()
+    app.add_middleware(AuditMiddleware)
+
+    @app.post("/items", dependencies=[user_auth(session_dep)])
+    async def create(session: AsyncSession = session_dep) -> None:
+        session.add(item_model(title="a"))
+        await session.commit()
+
+    @app.get("/history", dependencies=[user_auth(session_dep)])
+    async def history(session: AsyncSession = session_dep) -> dict[str, int]:
+        page = await trail.query.alist_groups(session)
+        return {"groups": len(page.groups)}
+
+    try:
+        counts = await history_counts(app)
+    finally:
+        await trail.adispose()
+
+    assert counts == [1, 0]
+    assert resolver.seen == [
+        ("42", "tenant-42", "/history"),
+        ("7", "tenant-7", "/history"),
+    ]

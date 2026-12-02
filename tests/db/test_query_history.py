@@ -21,7 +21,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 
-from audit_trail import Audited, AuditOptions
+from audit_trail import UNRESTRICTED, Audited, AuditOptions
 from audit_trail.maintenance import ensure_partitions
 from audit_trail.query import (
     AccessCount,
@@ -832,6 +832,33 @@ def test_resolver_does_not_reveal_invisible_objects(
         "board_id": ["#1", "#2"],
         "tags": {"added": [], "removed": ["#4"]},
     }
+
+
+async def test_resolver_applies_its_default_visibility(
+    labelled: Env, models: Models, async_engine: AsyncEngine
+) -> None:
+    activities = card_activities(labelled)
+    resolver = LabelResolver(
+        labelled.trail.tables,
+        models.Base,
+        visibility=lambda ctx: Visibility(object_types={"Card", "Tag"}),
+    )
+    with Session(labelled.engine) as session:
+        hidden = resolver.resolve(session, activities)
+        shown = resolver.resolve(session, activities, visibility=UNRESTRICTED)
+        narrowed = resolver.resolve(
+            session, activities, visibility=Visibility(scope_ids={"t2"})
+        )
+    async with AsyncSession(async_engine) as session:
+        assert await resolver.aresolve(session, activities) == hidden
+
+    updated = activities[1]["id"]
+    assert hidden[updated] == {
+        "board_id": ["#1", "#2"],
+        "tags": {"added": [], "removed": ["red"]},
+    }
+    assert shown[updated]["board_id"] == ["Alpha", "Beta"]
+    assert narrowed[updated]["tags"] == {"added": [], "removed": ["#4"]}
 
 
 def test_resolver_skips_entries_without_a_label(labelled: Env, models: Models) -> None:
