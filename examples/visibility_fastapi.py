@@ -39,6 +39,7 @@ from audit_trail import (
     Visibility,
     by_actor_type,
 )
+from audit_trail.diff import object_id_for
 from audit_trail.integrations.fastapi import (
     AuditMiddleware,
     session_dependency,
@@ -136,7 +137,7 @@ visibility = by_actor_type(
 )
 
 engine = create_async_engine(DATABASE_URL)
-audit = AuditTrail(engine, events=[], visibility=visibility)
+audit = AuditTrail(engine, events=[], visibility=visibility)  # no domain events
 SessionLocal = async_sessionmaker(
     engine, sync_session_class=AppSession, expire_on_commit=False
 )
@@ -244,7 +245,9 @@ async def invoice_history(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> list[dict[str, Any]]:
     # No visibility argument: the default applies, resolved for this user.
-    page = await audit.query.aobject_history(session, "Invoice", str(invoice_id))
+    page = await audit.query.aobject_history(
+        session, "Invoice", object_id_for(Invoice, invoice_id)
+    )
     return [as_json(group) for group in page.groups]
 
 

@@ -27,6 +27,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from audit_trail import (
     MASKED,
+    UNRESTRICTED,
     AuditContext,
     Audited,
     AuditEvent,
@@ -326,6 +327,42 @@ async def test_visibility_fastapi(
         "'user_agent'}, types={'Invoice': TypeRule(hidden_fields={'iban', "
         "'internal_note'})}, mark_hidden=True)"
     )
+    assert repr(example.audit.visibility_for(AuditContext(actor_type="admin"))) == (
+        "UNRESTRICTED"
+    )
+    for nobody in (AuditContext(actor_type="customer"), AuditContext()):
+        assert repr(example.audit.visibility_for(nobody)) == "Visibility.NOTHING"
+    assert check_models(example.Base) == []
+
+
+def test_visibility_sync(
+    engine: Engine,
+    database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    example = load("visibility_sync", url_of(engine, database, "psycopg"), monkeypatch)
+    example.main()
+
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2
+    patient_id = 1
+    doctor = example.history(example.DOCTOR, patient_id)
+    receptionist = example.history(example.RECEPTIONIST, patient_id)
+    # Newest first: the auditor's correction, then the admission.
+    assert doctor[0] == {"diagnosis": ["flu", "pneumonia"]}
+    assert doctor[1]["diagnosis"] == [None, "flu"]
+    assert receptionist[0] == {"diagnosis": [MASKED, MASKED]}
+    assert receptionist[1]["diagnosis"] == [None, MASKED]
+    assert receptionist[1]["name"] == [None, "Anna"]
+    # The auditor wrote from "hq", but the model's scope filed it under "north".
+    with example.SessionLocal() as session:
+        page = example.audit.query.list_groups(session, visibility=UNRESTRICTED)
+        scopes = {a["scope_id"] for group in page.groups for a in group.activities}
+    assert scopes == {"north"}
+    # Another clinic's doctor sees none of it.
+    other = AuditContext(actor_type="doctor", actor_id="9", scope_id="south")
+    assert example.history(other, patient_id) == []
     assert check_models(example.Base) == []
 
 

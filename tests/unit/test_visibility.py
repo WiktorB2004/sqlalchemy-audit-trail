@@ -165,10 +165,35 @@ def test_narrow_with_unrestricted_is_identity() -> None:
     assert UNRESTRICTED.narrow(UNRESTRICTED) is UNRESTRICTED
 
 
-def test_narrow_with_nothing_allows_nothing() -> None:
-    narrowed = Visibility(object_types={"Invoice"}).narrow(Visibility.NOTHING)
+def test_narrow_with_nothing_is_nothing() -> None:
+    visibility = Visibility(
+        object_types={"Invoice"}, hidden_fields={"iban"}, mark_hidden=True
+    )
 
-    assert narrowed.object_types == frozenset()
+    assert visibility.narrow(Visibility.NOTHING) is Visibility.NOTHING
+    assert Visibility.NOTHING.narrow(visibility) is Visibility.NOTHING
+    assert UNRESTRICTED.narrow(Visibility.NOTHING) is Visibility.NOTHING
+    assert Visibility.NOTHING.narrow(UNRESTRICTED) is Visibility.NOTHING
+
+
+@pytest.mark.parametrize("field", ["object_types", "verbs", "scope_ids"])
+def test_narrow_to_an_empty_allowlist_is_nothing(field: str) -> None:
+    def only(values: Any) -> Visibility:
+        return Visibility(**{field: values})
+
+    empty = only(())
+    disjoint = (only({"a"}), only({"b"}))
+
+    assert Visibility(mark_hidden=True).narrow(empty) is Visibility.NOTHING
+    assert empty.narrow(UNRESTRICTED) is Visibility.NOTHING
+    assert UNRESTRICTED.narrow(empty) is Visibility.NOTHING
+    assert disjoint[0].narrow(disjoint[1]) is Visibility.NOTHING
+
+
+def test_narrow_to_nothing_shows_the_same_rows() -> None:
+    # An empty allowlist and NOTHING both compile to a condition no row meets.
+    assert "false" in sql(Visibility(scope_ids=()))
+    assert "false" in sql(Visibility.NOTHING)
 
 
 # predicate
@@ -209,7 +234,9 @@ def test_predicate_type_rules_apply_to_their_type_only() -> None:
 def test_repr_shows_only_the_fields_that_are_set() -> None:
     assert repr(Visibility()) == "Visibility()"
     assert repr(TypeRule()) == "TypeRule()"
-    assert repr(Visibility.NOTHING) == "Visibility(object_types=set())"
+    assert repr(Visibility.NOTHING) == "Visibility.NOTHING"
+    assert repr(UNRESTRICTED) == "UNRESTRICTED"
+    assert repr(Visibility(object_types=())) == "Visibility(object_types=set())"
     assert repr(
         Visibility(
             verbs=["b", "a"],

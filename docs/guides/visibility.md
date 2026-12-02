@@ -31,7 +31,7 @@ The audited model. Field rules that belong to one model can live on it, per role
 ```
 <!-- fmt: on -->
 
-The default visibility, set once on `AuditTrail`. `by_actor_type` picks a `Visibility` by the caller's actor type, which here is the user's role:
+The default visibility, set once on `AuditTrail`. `by_actor_type` picks a `Visibility` by the caller's actor type, which here is the user's role. `events=[]` registers no [domain events](events.md#registering), since this app logs none:
 
 <!-- fmt: off -->
 ```python
@@ -41,6 +41,7 @@ The default visibility, set once on `AuditTrail`. `by_actor_type` picks a `Visib
 
 - `UNRESTRICTED` and `Visibility()` both show everything.
 - `same_scope=True` narrows every role to the caller's `scope_id`, here the tenant, admins included. Only the roles listed in `unscoped` are left alone: with `unscoped={UserRole.ADMIN}`, admins see every tenant and managers only their own. Without it, `UNRESTRICTED` admins would see only their own tenant too.
+- An entry's scope is the one it was written with: `AuditOptions(scope=...)` on the model, or else the writer's `scope_id` (see [where an entry's scope comes from](#where-an-entrys-scope-comes-from)).
 - A role that is not in the mapping, and a request without a user (actor type `"anonymous"`), see nothing.
 
 After authentication, record the user with `set_actor`. The role becomes the actor type and the tenant the scope (see the [FastAPI guide](fastapi.md#the-actor)):
@@ -51,7 +52,7 @@ After authentication, record the user with `set_actor`. The role becomes the act
 ```
 <!-- fmt: on -->
 
-Reads need no `visibility` argument. Each read resolves the default for the current request. The async reads need an async driver: install the `asyncpg` extra (`pip install "sqlalchemy-audit-trail[asyncpg]"`), which also brings SQLAlchemy's `asyncio` extra and its `greenlet`:
+Reads need no `visibility` argument. Each read resolves the default for the current request. The async reads need an async driver: install the `asyncpg` extra (`pip install "sqlalchemy-audit-trail[asyncpg]"`), which also brings SQLAlchemy's `asyncio` extra and its `greenlet`. `object_history` takes the object id as it is stored, a string that `object_id_for(Model, primary_key)` builds (see [a record's history](querying.md#a-records-history)):
 
 <!-- fmt: off -->
 ```python
@@ -103,7 +104,60 @@ print(audit.visibility_for(AuditContext(actor_type="support", scope_id="acme")))
 # Visibility(scope_ids={'acme'}, hidden_header_fields={'remote_addr', 'user_agent'}, types={'Invoice': TypeRule(hidden_fields={'iban'})})
 print(audit.visibility_for(AuditContext(actor_type="customer", scope_id="acme")))
 # Visibility(object_types={'Invoice'}, scope_ids={'acme'}, exclude_verbs={'entity.deleted'}, hidden_header_fields={'actor_id', 'actor_label', 'remote_addr', 'user_agent'}, types={'Invoice': TypeRule(hidden_fields={'iban', 'internal_note'})}, mark_hidden=True)
+print(audit.visibility_for(AuditContext(actor_type="admin")))
+# UNRESTRICTED
+print(audit.visibility_for(AuditContext(actor_type="customer")))  # no tenant
+# Visibility.NOTHING
 ```
+
+## Outside FastAPI
+
+The same rules work in a script, a worker or any sync application. The full file is `examples/visibility_sync.py`; it is run by the test suite.
+
+- Install the sync driver: `pip install "sqlalchemy-audit-trail[psycopg]"`.
+- Create the tables with `create_audit_tables` and the current partitions with `ensure_partitions()` before the first write, as in the [quickstart](../quickstart.md#setup).
+- Write and read as a user inside `audit.context(AuditContext(actor_type=..., scope_id=...))` (see [request context](context.md#activating-a-context)). `by_actor_type` reads the actor type and `same_scope` the `scope_id` from it, as they read what `set_actor` records in FastAPI.
+
+The setup: a model with a `scope`, the resolver, and the tables:
+
+<!-- fmt: off -->
+```python
+--8<-- "examples/visibility_sync.py:setup"
+```
+<!-- fmt: on -->
+
+Your users, as the context each one acts with:
+
+<!-- fmt: off -->
+```python
+--8<-- "examples/visibility_sync.py:users"
+```
+<!-- fmt: on -->
+
+Writing as a user:
+
+<!-- fmt: off -->
+```python
+--8<-- "examples/visibility_sync.py:write"
+```
+<!-- fmt: on -->
+
+Reading as a user, with no `visibility` argument:
+
+<!-- fmt: off -->
+```python
+--8<-- "examples/visibility_sync.py:read"
+```
+<!-- fmt: on -->
+
+After `admit("Anna", "flu")` and the auditor's `correct_diagnosis(patient_id, "pneumonia")`, the doctor and the receptionist of `north` see, newest first:
+
+```text
+doctor [{'diagnosis': ['flu', 'pneumonia']}, {'id': [None, 1], 'name': [None, 'Anna'], 'clinic_id': [None, 'north'], 'diagnosis': [None, 'flu']}]
+receptionist [{'diagnosis': ['[hidden]', '[hidden]']}, {'id': [None, 1], 'name': [None, 'Anna'], 'clinic_id': [None, 'north'], 'diagnosis': [None, '[hidden]']}]
+```
+
+A doctor of another clinic sees an empty history.
 
 ## Choosing a visibility per caller
 
@@ -113,6 +167,22 @@ print(audit.visibility_for(AuditContext(actor_type="customer", scope_id="acme"))
 - An actor type that is not in `mapping` gets `default`, which shows nothing unless you give another one. A warning is logged on `audit_trail.visibility` the first time each such actor type is seen.
 - `same_scope=True` narrows each `Visibility` to `scope_ids={ctx.scope_id}`. A context without a `scope_id` then sees nothing. Actor types in `unscoped` are left as they are, for example admins who see every tenant.
 - `models` adds the rules declared on your models (see [rules on models](#rules-on-models)).
+
+### Where an entry's scope comes from
+
+`same_scope` and `scope_ids` match the `scope_id` stored on each entry. An entry takes it from `AuditOptions(scope=...)` on its model, or, when the model has no `scope`, from the context of whoever wrote it (see [labels, scope and target](models.md#labels-scope-and-target)). A `scope` that returns `None` stores no scope.
+
+So without a model `scope`, the writer decides. An auditor whose context has `scope_id="hq"` and who edits a row of tenant `acme` files that entry under `"hq"`: `acme`'s users, narrowed to `acme`, never see it. For tenant data, give the model a `scope`:
+
+```python
+class Invoice(Base, Audited):
+    ...
+    tenant_id: Mapped[str]
+
+    __audit__ = AuditOptions(scope=lambda invoice: invoice.tenant_id)
+```
+
+The entry then belongs to the invoice's tenant, whoever writes it. The [example outside FastAPI](#outside-fastapi) does this.
 
 The actor type is what `by_actor_type` reads, and it is also stored on every entry the caller writes. If you would rather keep one actor type such as `"user"` for all users, write your own resolver. It is any function from `AuditContext` to `Visibility`:
 
@@ -137,7 +207,7 @@ def visibility(ctx: AuditContext) -> Visibility:
 audit = AuditTrail(engine, visibility=visibility)
 ```
 
-The resolver is called once at the start of each read, with the context of the read's session: a context bound with `audit.bind`, else `context_provider()`, else the active `audit.context(...)` block or request context, else an anonymous `AuditContext()`. An async read calls it before it leaves your task, so context variables are seen. It must return a `Visibility`, or the read raises `TypeError`. If it raises, the read fails; it never falls back to showing everything.
+The resolver is called once at the start of each read, with the context of the read's session: a context bound with `audit.bind`, else `context_provider()`, else the active `audit.context(...)` block or request context, else an anonymous `AuditContext()` (see [request context](context.md)). An async read calls it before it leaves your task, so context variables are seen. It must return a `Visibility`, or the read raises `TypeError`. If it raises, the read fails; it never falls back to showing everything.
 
 ## Row rules
 
@@ -165,6 +235,8 @@ Visibility(
 - Pass sets, not a single string: `verbs="entity.created"` raises `TypeError`.
 
 A hidden entry is hidden everywhere: `list_groups` does not list a transaction unless one of its entries is visible, a group shows only its visible entries, and `get` returns `None` for a hidden entry, the same as for a missing one.
+
+Row rules select entries by object type, verb and scope only, never by which fields an update changed. An update of a hidden field is still shown, with the field's values as `"[hidden]"` (see [field masking](#field-masking)). The `extra_predicate` of `list_groups` does not change that: it chooses which transactions are listed, and a listed group still shows every entry the visibility allows. If a role must not learn that a field changed at all, keep the column out of the entity changes with `info={"audit": "exclude"}` (an update of only that column then writes no entry), record its changes with `audit.log` under a verb of their own (see [domain events](events.md)), and hide that verb with `TypeRule(exclude_verbs=...)`.
 
 ## Rules per object type
 
@@ -281,7 +353,7 @@ from audit_trail import Visibility
 page = audit.query.list_groups(session, visibility=Visibility(object_types={"Invoice"}))
 ```
 
-`a.narrow(b)` is what both `a` and `b` show: allowlists intersect, globally and per type; exclusions and hidden fields add up; `mark_hidden` is set when either sets it. A type with a rule on one side only keeps that rule.
+`a.narrow(b)` is what both `a` and `b` show: allowlists intersect, globally and per type; exclusions and hidden fields add up; `mark_hidden` is set when either sets it. A type with a rule on one side only keeps that rule. A result whose `object_types`, `verbs` or `scope_ids` is empty allows no entry, so it is `Visibility.NOTHING` itself.
 
 ## `UNRESTRICTED` and `NOTHING`
 
@@ -297,7 +369,9 @@ It is easy to search for, so every place that skips the default can be reviewed.
 
 In a `by_actor_type` mapping, `UNRESTRICTED` and `Visibility()` behave the same: `same_scope` and [model rules](#rules-on-models) narrow both.
 
-`Visibility.NOTHING` allows no entry. It is the default of `by_actor_type` for an actor type it does not know.
+`Visibility.NOTHING` allows no entry. It is the default of `by_actor_type` for an actor type it does not know, and what `same_scope` gives a context without a `scope_id`.
+
+Both print by name, so `visibility_for` shows when a role gets one of them: `repr(UNRESTRICTED)` is `UNRESTRICTED` and `repr(Visibility.NOTHING)` is `Visibility.NOTHING`.
 
 ## Labels
 
@@ -335,7 +409,7 @@ print(audit.visibility_for(AuditContext(actor_type="support", scope_id="acme")))
 # Visibility(scope_ids={'acme'}, hidden_header_fields={'remote_addr', 'user_agent'}, types={'Invoice': TypeRule(hidden_fields={'iban'})})
 ```
 
-Without `ctx` it uses the current context. It returns `None` when no default is set. Use it in tests, to pin what each role sees:
+`UNRESTRICTED` and `Visibility.NOTHING` print by name. Without `ctx` it uses the current context. It returns `None` when no default is set. Use it in tests, to pin what each role sees:
 
 ```python
 def test_support_never_sees_ibans() -> None:
