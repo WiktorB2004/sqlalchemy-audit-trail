@@ -18,6 +18,11 @@ row audit and write in the same transaction.
   which records its config.
 - ``append`` and ``append_many`` append entries, ``acreate_chain``,
   ``aappend`` and ``aappend_many`` on an ``AsyncConnection``.
+- ``erase`` deletes an entry's payload through a second definer function
+  and appends its receipt, ``ledger.erased``; ``change_config`` replaces a
+  chain's config, recorded in ``ledger.config_changed``; ``aerase`` and
+  ``achange_config`` are their async forms. ``ledger_eraser_grant_statements``
+  lists the grants of an optional eraser role.
 
 The entry body, the leaf input and the tree are described in
 ``audit_trail.ledger._entry``. Types and reason codes starting with
@@ -37,11 +42,20 @@ from audit_trail.ledger._append import (
 )
 from audit_trail.ledger._entry import (
     CHAIN_STARTED,
+    CONFIG_CHANGED,
+    ERASED,
     ChainConfig,
     Entry,
     Head,
     entry_leaf_hash,
     leaf_input,
+)
+from audit_trail.ledger._erase import (
+    ErasureRefusedError,
+    achange_config,
+    aerase,
+    change_config,
+    erase,
 )
 from audit_trail.ledger._migrations import (
     create_ledger_sql,
@@ -49,6 +63,7 @@ from audit_trail.ledger._migrations import (
     create_ledger_tables,
     drop_ledger_statements,
     drop_ledger_tables,
+    ledger_eraser_grant_statements,
     ledger_grant_statements,
 )
 from audit_trail.ledger._schema import (
@@ -63,20 +78,26 @@ from audit_trail.ledger._schema import (
 __all__ = [
     "CHAIN_PATTERN",
     "CHAIN_STARTED",
+    "CONFIG_CHANGED",
+    "ERASED",
     "GROUP_PATTERN",
     "REASON_CODE_PATTERN",
     "TYPE_PATTERN",
     "ChainConfig",
     "Entry",
+    "ErasureRefusedError",
     "Head",
     "LedgerBusyError",
     "LedgerTables",
     "aappend",
     "aappend_many",
+    "achange_config",
     "acreate_chain",
+    "aerase",
     "append",
     "append_many",
     "build_ledger_tables",
+    "change_config",
     "create_chain",
     "create_ledger_sql",
     "create_ledger_statements",
@@ -84,6 +105,8 @@ __all__ = [
     "drop_ledger_statements",
     "drop_ledger_tables",
     "entry_leaf_hash",
+    "erase",
     "leaf_input",
+    "ledger_eraser_grant_statements",
     "ledger_grant_statements",
 ]

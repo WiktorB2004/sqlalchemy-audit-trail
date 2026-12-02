@@ -80,6 +80,15 @@ BODY_KEYS: tuple[str, ...] = (
 CHAIN_STARTED = "ledger.chain_started"
 """The type of a chain's first entry, which holds the chain's config."""
 
+ERASED = "ledger.erased"
+"""The type of an erasure's receipt.
+
+Its attributes are ``entry_id``, ``incarnation`` and ``seq`` of the erased
+entry, and the ``reason_code``."""
+
+CONFIG_CHANGED = "ledger.config_changed"
+"""The type of the entry that records a chain's new config, whole."""
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MICROSECOND = timedelta(microseconds=1)
 
@@ -151,7 +160,10 @@ class ChainConfig:
             (``REASON_CODE_PATTERN``, not starting with ``ledger.``).
         protected_types: The entry types that may not be erased.
         precondition: The name of a SQL function an erasure must pass,
-            optionally schema-qualified, or ``None``.
+            optionally schema-qualified (a bare name is in the ledger's
+            schema), or ``None``. The function takes ``(chain text,
+            entry_id uuid, reason_code text)`` and returns ``boolean``; see
+            ``erase``.
         detect_restores: Store the cluster identity, so that appends can
             tell when the database was restored. Creating a chain with it on
             fails where the identity functions cannot be called.
