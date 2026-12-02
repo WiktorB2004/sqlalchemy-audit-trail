@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Docs: the ledger format spec's table of package entry types lists `journal` among the attributes of `ledger.restored`, as its restores section already did
+
 ### Added
 
 - `ledger.LedgerPermissionError`: a ledger call denied a privilege (SQLSTATE 42501), sync or async, raises it. It subclasses both `PermissionError` and SQLAlchemy's `ProgrammingError`, so existing handlers of `ProgrammingError` or `DBAPIError` keep working; it keeps the driver error's `statement`, `params` and `orig`, and that error is its `__cause__`. The message names what was denied, the roles that may do it and the grant helper to run, from the "Permission errors" table of the ledger guide, or points at that table for an object it does not list. `create_ledger_tables()` raises it for its ownership checks too, with their messages

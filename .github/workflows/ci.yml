@@ -108,3 +108,81 @@ jobs:
 
       - name: Run tests
         run: uv run --no-sync pytest -q
+
+  # A second implementation of docs/spec/ledger-v1.md, written from the spec:
+  # it checks the spec vectors and a bundle the Python package exports.
+  go-verifier:
+    name: go ledger verifier
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      AUDIT_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/postgres
+    defaults:
+      run:
+        working-directory: verifiers/go
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: verifiers/go/go.mod
+          cache: false
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --frozen
+
+      - name: Export bundles with the Python package
+        run: uv run --no-sync python export_bundle.py "$RUNNER_TEMP/ledger"
+
+      - name: Verify them with the Go verifier
+        run: |
+          out="$RUNNER_TEMP/ledger"
+          for bundle in chain range; do
+            go run ./cmd/ledger-verify -keys "$out/trusted.keys" \
+              -checkpoint "$out/checkpoint.note" -key-history "$out/key-history.json" \
+              -require-signatures -require-anchor -json "$out/$bundle.zip" > "$out/$bundle.go.json"
+            uv run --no-sync python -m audit_trail.integrity verify-bundle "$out/$bundle.zip" \
+              --keys "$out/trusted.keys" --checkpoint "$out/checkpoint.note" \
+              --key-history "$out/key-history.json" --require-signatures --require-anchor \
+              --json > "$out/$bundle.py.json"
+            uv run --no-sync python - "$out/$bundle.go.json" "$out/$bundle.py.json" <<'EOF'
+          import json, sys
+
+          def report(path):
+              r = json.load(open(path))
+              findings = lambda fs: sorted(json.dumps({k: v for k, v in f.items() if k != "detail"}, sort_keys=True) for f in fs)
+              return r["status"], r["anchor"], r["verified_to"], findings(r["failures"]), findings(r["notes"])
+
+          go, py = report(sys.argv[1]), report(sys.argv[2])
+          print("go:    ", go)
+          print("python:", py)
+          sys.exit(go != py)
+          EOF
+          done
