@@ -190,7 +190,8 @@ def build_ledger_tables(
       chain was created: ``system_identifier`` (``pg_control_system()``),
       ``timeline`` (from ``pg_walfile_name(pg_current_wal_lsn())``),
       ``table_oid`` (of this table) and ``server_major``. They are null
-      when the chain's config turns restore detection off.
+      when the chain's config turns restore detection off, and are all
+      null or all set.
     - ``audit_ledger_entry``, one row per entry: ``(chain, seq)`` is the
       key, ``body`` the canonical bytes as written, ``leaf_hash`` the
       Merkle leaf, and ``entry_id``, ``type``, ``type_version``,
@@ -215,10 +216,13 @@ def build_ledger_tables(
         The tables.
 
     Raises:
-        ValueError: ``schema`` is empty or longer than 63 bytes.
+        ValueError: ``schema`` is empty, longer than 63 bytes, or holds a
+            ``$``, which would end the dollar-quoted function bodies.
     """
     if not schema or len(schema.encode()) > 63:
         raise ValueError("schema must be 1 to 63 bytes")
+    if "$" in schema:
+        raise ValueError("schema may not hold a '$'")
     if metadata is None:
         metadata = MetaData()
     state = Table(
@@ -245,6 +249,11 @@ def build_ledger_tables(
             f"chain ~ '{CHAIN_PATTERN}'", name=f"{STATE_TABLE}_chain_check"
         ),
         CheckConstraint("size >= 0", name=f"{STATE_TABLE}_size_check"),
+        # The cluster identity is stored whole or not at all.
+        CheckConstraint(
+            "num_nulls(system_identifier, timeline, table_oid, server_major) IN (0, 4)",
+            name=f"{STATE_TABLE}_identity_check",
+        ),
         schema=schema,
     )
     entry = Table(

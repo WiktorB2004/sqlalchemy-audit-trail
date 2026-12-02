@@ -61,12 +61,15 @@ def create_chain(
         The head after the first entry: ``seq`` and ``size`` 1.
 
     Raises:
-        ValueError: The name is refused, or a chain of that name exists (the
-            transaction is then aborted).
+        ValueError: The name is refused, the connection is in
+            ``AUTOCOMMIT``, or a chain of that name exists (the transaction
+            is then aborted). Two transactions creating the same name: the
+            second waits for the first and gets this error if it commits.
         DBAPIError: The database refused it, for example because the
             identity functions cannot be called with detection on.
     """
     _schema.check_chain(chain)
+    _pg.check_transactional(connection, "create_chain")
     if config is None:
         config = ChainConfig()
     encoded = _entry.encode_entry(
@@ -137,6 +140,13 @@ def append_many(
     commit. The heads are provisional until then: a rollback frees their
     numbers. An empty ``entries`` touches nothing and takes no lock.
 
+    Append under ``READ COMMITTED``. Under ``REPEATABLE READ`` or
+    ``SERIALIZABLE``, a transaction that waited for the lock while another
+    appended to the chain fails with a serialization failure (SQLSTATE
+    ``40001``) once the other commits; roll back and retry it. The
+    connection must not be in ``AUTOCOMMIT``: the lock and ``lock_timeout``
+    would then last only for the call.
+
     Args:
         connection: Connection to run on; the caller commits.
         tables: The ledger tables.
@@ -151,13 +161,15 @@ def append_many(
 
     Raises:
         LedgerBusyError: The lock was not granted within ``lock_timeout``.
-        ValueError: An entry or the chain name is refused, or there is no
-            such chain (the transaction is then aborted).
+        ValueError: An entry or the chain name is refused, the connection
+            is in ``AUTOCOMMIT``, or there is no such chain (the transaction
+            is then aborted).
         TypeError: An entry field has the wrong type.
     """
     _schema.check_chain(chain)
     if not entries:
         return []
+    _pg.check_transactional(connection, "append_many")
     encoded = [_entry.encode_entry(entry) for entry in entries]
     payload = [
         (index, row)

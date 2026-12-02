@@ -156,6 +156,18 @@ def test_build_ledger_tables() -> None:
     assert [c.name for c in tables.node.primary_key] == ["chain", "level", "index"]
     with pytest.raises(ValueError, match="schema"):
         ledger.build_ledger_tables(schema="")
+    with pytest.raises(ValueError, match="schema"):
+        ledger.build_ledger_tables(schema="a$ledger$b")
+
+
+def test_markers_in_a_schema_name_are_not_substituted() -> None:
+    tables = ledger.build_ledger_tables(schema="@fn@@state@")
+    statements = ledger.create_ledger_statements(tables)
+    functions = [s for s in statements if s.startswith("CREATE OR REPLACE FUNCTION")]
+    assert functions[0].startswith(
+        'CREATE OR REPLACE FUNCTION "@fn@@state@".audit_ledger_append_entries('
+    )
+    assert '"@fn@@state@".audit_ledger_state' in functions[0]
 
 
 def test_the_functions_run_as_definer_with_a_fixed_search_path() -> None:
@@ -186,6 +198,10 @@ def test_the_functions_run_as_definer_with_a_fixed_search_path() -> None:
 def test_grants() -> None:
     tables = ledger.build_ledger_tables(schema="ev")
     assert ledger.ledger_grant_statements(tables, "app user") == [
+        "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_append_entries(text, bytea[], "
+        'integer[], text[], bytea[], bytea[]) FROM "app user"',
+        "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_create_chain(text, jsonb, "
+        'bytea) FROM "app user"',
         'GRANT USAGE ON SCHEMA ev TO "app user"',
         "GRANT SELECT ON ev.audit_ledger_state, ev.audit_ledger_entry, "
         "ev.audit_ledger_payload, ev.audit_ledger_node, ev.audit_ledger_config "

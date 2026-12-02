@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -12,15 +14,16 @@ from typing import Any
 
 import pytest
 from sqlalchemy import Connection, Engine, select, text
-from sqlalchemy.exc import DBAPIError, ProgrammingError
+from sqlalchemy.exc import DBAPIError, IntegrityError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from audit_trail import ledger
+from audit_trail import _pg, ledger
 from audit_trail.integrity import _merkle
 from audit_trail.integrity._canonical import canonical, loads_exact
 from audit_trail.integrity._commit import commitment
 from audit_trail.integrity._merkle import merkle_root
 from audit_trail.ledger import ChainConfig, Entry, Head, LedgerTables
+from audit_trail.ledger._entry import encode_entry
 
 CHAIN = "box-1"
 
@@ -632,3 +635,349 @@ def test_a_schema_name_that_needs_quoting(engine: Engine) -> None:
     finally:
         with engine.begin() as conn:
             conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+
+
+SALT = bytes(16)
+GOOD = base64.b64encode(commitment("name", SALT, "Ada")).decode()
+ADA = [(1, "name", SALT, canonical("Ada"))]
+
+
+def edited(old: str, new: str, **changes: Any) -> bytes:
+    """A canonical body with one piece of its text replaced."""
+    encoded = canonical(body(**changes)).decode()
+    assert encoded.count(old) == 1
+    return encoded.replace(old, new).encode()
+
+
+def padding_bits_set(value: str) -> str:
+    """The same 32 bytes in base64, with a padding bit of the last digit set."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    last = alphabet.index(value[42])
+    assert last % 4 == 0
+    return value[:42] + alphabet[last + 1] + "="
+
+
+@pytest.mark.parametrize(
+    ("raw", "payload"),
+    [
+        pytest.param(
+            edited('"type":"note.added"', '"type":"ledger.erased","type":"note.added"'),
+            [],
+            id="type-twice",
+        ),
+        pytest.param(
+            edited('"attributes":{}', '"attributes":{},"type":"ledger.erased"'),
+            [],
+            id="type-hidden-after-attributes",
+        ),
+        pytest.param(
+            b'{"type":"ledger.erased",' + canonical(body())[1:],
+            [],
+            id="type-first-and-last",
+        ),
+        pytest.param(
+            edited('"attributes":{}', '"attributes":{},"actor":"root"'),
+            [],
+            id="actor-twice",
+        ),
+        pytest.param(
+            edited('"attributes":{}', '"attributes":{},"a":1,"a":{}'),
+            [],
+            id="eighth-key",
+        ),
+        pytest.param(
+            edited('"type_version":1', '"type_version":1e0'), [], id="version-1e0"
+        ),
+        pytest.param(
+            edited('"type_version":1', '"type_version":1.0'), [], id="version-1.0"
+        ),
+        pytest.param(
+            edited('"type_version":1', '"type_version":10E-1'), [], id="version-10E-1"
+        ),
+        pytest.param(
+            edited("10:00:00.000000Z", "23:59:60.000000Z"), [], id="leap-second"
+        ),
+        pytest.param(edited("10:00:00.000000Z", "24:00:00.000000Z"), [], id="hour-24"),
+        pytest.param(edited('{"actor"', '{ "actor"'), [], id="whitespace"),
+        pytest.param(
+            canonical(body(commitments={"name": GOOD[:20] + "\n" + GOOD[20:]})),
+            ADA,
+            id="commitment-line-break",
+        ),
+        pytest.param(
+            canonical(body(commitments={"name": GOOD[:20] + " " + GOOD[20:]})),
+            ADA,
+            id="commitment-space",
+        ),
+        pytest.param(
+            canonical(body(commitments={"name": padding_bits_set(GOOD)})),
+            ADA,
+            id="commitment-padding-bits",
+        ),
+        pytest.param(
+            canonical(body(commitments={"name": GOOD[:-1]})),
+            ADA,
+            id="commitment-without-padding",
+        ),
+        pytest.param(
+            edited(
+                f'"commitments":{{"name":"{GOOD}"}}',
+                f'"commitments":{{"name":"{GOOD}","name":"{GOOD}"}}',
+                commitments={"name": GOOD},
+            ),
+            ADA,
+            id="group-twice",
+        ),
+    ],
+)
+def test_the_app_role_cannot_append_a_non_canonical_body(
+    engine: Engine,
+    tables: LedgerTables,
+    chain: Head,
+    app_role: str,
+    raw: bytes,
+    payload: list[tuple[int, str, bytes, bytes]],
+) -> None:
+    with engine.connect() as conn:
+        conn.execute(text(f'SET LOCAL ROLE "{app_role}"'))
+        with pytest.raises(DBAPIError, match="not an entry body"):
+            call_append(conn, tables, [raw], payload)
+
+
+def test_the_body_checks_accept_bodies_that_look_like_their_layout(
+    engine: Engine, tables: LedgerTables, chain: Head, app_role: str
+) -> None:
+    lookalike = {
+        "commitments": {"name": GOOD},
+        "declared_at": "2026-12-02T10:00:00.000000Z",
+        "id": str(uuid.uuid4()),
+        "type": "ledger.erased",
+        "type_version": 1,
+    }
+    entry = Entry(
+        "note.added",
+        attributes={"b": {"a": 1, **lookalike}, "s": '","commitments":{}}'},
+        payload={"name": "Ada", "other": [1]},
+        actor='a "quoted" \\ żółw\n',
+    )
+    with engine.begin() as conn:
+        conn.execute(text(f'SET LOCAL ROLE "{app_role}"'))
+        head = ledger.append(conn, tables, CHAIN, entry)
+        # A canonical body with a commitment, sent directly, is accepted too.
+        call_append(conn, tables, [canonical(body(commitments={"name": GOOD}))], ADA)
+    with engine.connect() as conn:
+        check_tree(conn, tables, CHAIN, {head.seq: head})
+
+
+def test_a_large_body_is_checked_quickly(
+    engine: Engine, tables: LedgerTables, chain: Head
+) -> None:
+    entry = Entry("note.added", attributes={"x": ["a" * 100] * 20_000})
+    with engine.begin() as conn:
+        started = time.monotonic()
+        ledger.append(conn, tables, CHAIN, entry)
+        assert time.monotonic() - started < 10
+
+
+def call_create(
+    conn: Connection, tables: LedgerTables, config: dict[str, Any], name: str = CHAIN
+) -> list[Any]:
+    """Call the create function directly, as its owner could without the package."""
+    encoded = encode_entry(Entry(ledger.CHAIN_STARTED, attributes=config), package=True)
+    return list(
+        conn.execute(
+            text(
+                f'SELECT * FROM "{tables.schema}".audit_ledger_create_chain('
+                "CAST(:chain AS text), CAST(:config AS jsonb), CAST(:body AS bytea))"
+            ),
+            {"chain": name, "config": json.dumps(config), "body": encoded.body},
+        )
+    )
+
+
+def config_dict(**changes: Any) -> dict[str, Any]:
+    return {**ChainConfig(detect_restores=False).as_dict(), **changes}
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(config_dict(reason_codes=["a b"]), id="reason-pattern"),
+        pytest.param(config_dict(reason_codes=["x" * 65]), id="reason-length"),
+        pytest.param(
+            config_dict(reason_codes=["ledger.restore"]), id="reason-reserved"
+        ),
+        pytest.param(config_dict(reason_codes=["LEDGER.x"]), id="reason-reserved-case"),
+        pytest.param(config_dict(reason_codes=["A", "B", "A"]), id="reason-twice"),
+        pytest.param(config_dict(reason_codes=[1]), id="reason-number"),
+        pytest.param(config_dict(protected_types=["x y"]), id="type-pattern"),
+        pytest.param(config_dict(protected_types=["T", "T"]), id="type-twice"),
+        pytest.param(config_dict(precondition="a.b.c"), id="precondition-pattern"),
+        pytest.param(config_dict(precondition="f(); drop"), id="precondition-sql"),
+        pytest.param(config_dict(precondition=5), id="precondition-number"),
+        pytest.param(config_dict(detect_restores="true"), id="detect-string"),
+        pytest.param(config_dict(detect_restores=None), id="detect-null"),
+    ],
+)
+def test_the_create_function_refuses_a_bad_config(
+    engine: Engine, tables: LedgerTables, config: dict[str, Any]
+) -> None:
+    with engine.connect() as conn, pytest.raises(DBAPIError, match="chain config"):
+        call_create(conn, tables, config)
+
+
+def test_the_create_function_takes_what_chain_config_takes(
+    engine: Engine, tables: LedgerTables
+) -> None:
+    config = config_dict(
+        reason_codes=["RETENTION", "x" * 64],
+        protected_types=["ledger.erased", "LOG"],
+        precondition="app.may_erase",
+    )
+    with engine.begin() as conn:
+        assert len(call_create(conn, tables, config)) == 1
+        assert len(call_create(conn, tables, config_dict(), name="box-2")) == 1
+
+
+def test_autocommit_is_refused(engine: Engine, tables: LedgerTables) -> None:
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        with pytest.raises(ValueError, match="create_chain needs a transaction"):
+            ledger.create_chain(conn, tables, CHAIN)
+        with pytest.raises(ValueError, match="append_many needs a transaction"):
+            ledger.append(conn, tables, CHAIN, Entry("note.added"))
+        assert conn.execute(select(tables.state.c.chain)).all() == []
+
+
+def test_concurrent_creates_of_one_name(engine: Engine, tables: LedgerTables) -> None:
+    errors: list[BaseException] = []
+
+    def second() -> None:
+        try:
+            with engine.begin() as conn:
+                ledger.create_chain(conn, tables, CHAIN)
+        except BaseException as exc:  # checked below
+            errors.append(exc)
+
+    with engine.connect() as first:
+        ledger.create_chain(first, tables, CHAIN)
+        thread = threading.Thread(target=second)
+        thread.start()
+        # Commit only once the second create waits for the first.
+        with engine.connect() as probe:
+            for _ in range(1000):
+                waiting = probe.execute(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE wait_event_type = 'Lock' "
+                        "AND query LIKE '%audit_ledger_create_chain%'"
+                    )
+                ).scalar_one()
+                probe.rollback()
+                if waiting:
+                    break
+                time.sleep(0.01)
+            else:
+                pytest.fail("the second create never waited")
+        first.commit()
+        thread.join()
+    assert len(errors) == 1
+    assert isinstance(errors[0], ValueError)
+    assert "already" in str(errors[0])
+    with engine.connect() as conn:
+        assert conn.execute(select(tables.state.c.chain)).scalars().all() == [CHAIN]
+
+
+def test_append_under_repeatable_read_fails_after_a_concurrent_append(
+    engine: Engine, tables: LedgerTables, chain: Head
+) -> None:
+    with engine.connect().execution_options(
+        isolation_level="REPEATABLE READ"
+    ) as waiter:
+        waiter.execute(text("SELECT 1"))  # takes the snapshot
+        with engine.begin() as other:
+            ledger.append(other, tables, CHAIN, Entry("note.added"))
+        with pytest.raises(DBAPIError) as raised:
+            ledger.append(waiter, tables, CHAIN, Entry("note.added"))
+        assert _pg.sqlstate(raised.value) == "40001"
+        waiter.rollback()
+
+
+def test_a_schema_name_with_markers(engine: Engine) -> None:
+    schema = f"@fn@@state@ {uuid.uuid4().hex[:6]}"
+    tables = ledger.build_ledger_tables(schema=schema)
+    try:
+        with engine.begin() as conn:
+            ledger.create_ledger_tables(conn, tables)
+            ledger.create_chain(conn, tables, CHAIN)
+            head = ledger.append(conn, tables, CHAIN, Entry("note.added"))
+        with engine.connect() as conn:
+            check_tree(conn, tables, CHAIN, {2: head})
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+
+
+@pytest.fixture
+def other_role(engine: Engine, schema: str) -> Iterator[str]:
+    role = f"ledger_other_{uuid.uuid4().hex[:8]}"
+    with engine.begin() as conn:
+        conn.execute(text(f'CREATE ROLE "{role}" NOLOGIN'))
+    yield role
+    with engine.begin() as conn:
+        conn.execute(text(f'DROP OWNED BY "{role}"'))
+        conn.execute(text(f'DROP ROLE "{role}"'))
+
+
+def test_default_privileges_do_not_hand_over_the_inner_functions(
+    engine: Engine, schema: str, other_role: str
+) -> None:
+    tables = ledger.build_ledger_tables(schema=schema)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                f'ALTER DEFAULT PRIVILEGES IN SCHEMA "{schema}" '
+                f'GRANT EXECUTE ON FUNCTIONS TO "{other_role}"'
+            )
+        )
+        ledger.create_ledger_tables(conn, tables)
+        ledger.create_chain(conn, tables, CHAIN)
+        for statement in ledger.ledger_grant_statements(tables, other_role):
+            conn.execute(text(statement))
+    with engine.connect() as conn:
+        conn.execute(text(f'SET LOCAL ROLE "{other_role}"'))
+        ledger.append(conn, tables, CHAIN, Entry("note.added"))
+        with (
+            pytest.raises(ProgrammingError, match="permission denied"),
+            conn.begin_nested(),
+        ):
+            call_append(
+                conn,
+                tables,
+                [canonical(body(type="ledger.erased"))],
+                function="audit_ledger_append_entries",
+            )
+        with (
+            pytest.raises(ProgrammingError, match="permission denied"),
+            conn.begin_nested(),
+        ):
+            call_create(conn, tables, config_dict(), name="box-2")
+        conn.rollback()
+
+
+def test_tables_another_role_created_are_refused(
+    engine: Engine, schema: str, other_role: str
+) -> None:
+    tables = ledger.build_ledger_tables(schema=schema)
+    with engine.begin() as conn:
+        conn.execute(text(f'GRANT CREATE ON SCHEMA "{schema}" TO "{other_role}"'))
+        conn.execute(text(f'SET LOCAL ROLE "{other_role}"'))
+        conn.execute(text(f'CREATE TABLE "{schema}".audit_ledger_node (x integer)'))
+    with engine.connect() as conn, pytest.raises(DBAPIError, match="owned by another"):
+        ledger.create_ledger_tables(conn, tables)
+
+
+def test_the_identity_is_stored_whole_or_not_at_all(
+    engine: Engine, tables: LedgerTables, chain: Head
+) -> None:
+    with engine.connect() as conn, pytest.raises(IntegrityError, match="identity"):
+        conn.execute(tables.state.update().values(timeline=None))

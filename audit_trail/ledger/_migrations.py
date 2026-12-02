@@ -15,9 +15,37 @@ Nothing here imports Alembic; in a migration::
 Every create statement is idempotent: running ``create_ledger_tables`` again
 replaces the functions with this version's and leaves the tables as they
 are.
+
+Ownership
+---------
+
+Run the DDL as the role that will own the ledger, in a schema that role
+owns and in which no other role has ``CREATE``. ``CREATE TABLE IF NOT
+EXISTS`` keeps a table of that name that is already there, so a table
+another role created first would be adopted; ``create_ledger_statements``
+therefore ends the table statements with a check that refuses tables owned
+by anyone but ``current_user``.
+
+What the append function checks
+--------------------------------
+
+The functions read a body with ``::jsonb``, which keeps the last of
+duplicate keys, so before trusting it the inner append function matches
+the body text against the exact layout ``encode_entry`` writes: the seven
+members once each, in order and without whitespace, ``type_version`` a
+plain positive integer, ``declared_at`` in the ``YYYY-MM-DDTHH:MM:SS.ffffffZ``
+form with no leap second or ``24:00``, each commitment 44 characters of
+canonical base64 (no whitespace, zero padding bits), and no group
+committed twice. Those checks are cheap and close the gap between what
+the columns say and what the leaf hashes. They do not prove that the
+``attributes``, the ``actor`` string or the payload values are canonical
+(sorted keys, no duplicate keys inside, the canonical escapes and
+numbers): that is the verifier's job, which re-encodes the stored bytes.
 """
 
 from __future__ import annotations
+
+import re
 
 from sqlalchemy import Connection, Table
 from sqlalchemy.dialects.postgresql.base import PGDialect
@@ -31,6 +59,38 @@ from audit_trail.ledger._schema import LedgerTables
 # With the "named" paramstyle a "%" in a name is not doubled.
 _DIALECT = PGDialect(paramstyle="named")  # type: ignore[no-untyped-call]
 _PREPARER = _DIALECT.identifier_preparer
+
+
+def _bare(pattern: str) -> str:
+    """A ``^...$`` pattern without its anchors, to embed in a longer one."""
+    assert pattern.startswith("^")
+    assert pattern.endswith("$")
+    return pattern[1:-1]
+
+
+# A JSON string token: no unescaped quote or backslash inside.
+_JSON_STRING = r'"(?:[^"\\]|\\.)*"'
+# 32 bytes in standard base64: 43 characters, the last with its two
+# padding bits zero, and one "=".
+_COMMITMENT = "[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]="
+_COMMITMENT_MEMBER = f'"{_bare(_schema.GROUP_PATTERN)}":"{_COMMITMENT}"'
+_DECLARED_AT = (
+    "[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
+    "T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][.][0-9]{6}Z"
+)
+_UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+BODY_PATTERN = (
+    f'^[{{]"actor":(?:null|{_JSON_STRING}),"attributes":(.*),'
+    f'"commitments":[{{]((?:{_COMMITMENT_MEMBER}(?:,{_COMMITMENT_MEMBER})*)?)[}}],'
+    f'"declared_at":"{_DECLARED_AT}","id":"{_UUID}",'
+    f'"type":"{_bare(_schema.TYPE_PATTERN)}","type_version":[1-9][0-9]{{0,8}}[}}]$'
+)
+"""The layout of an entry body's text, as the append function matches it.
+
+The members are the ones ``encode_entry`` writes, in its order, without
+whitespace. The groups capture the ``attributes`` text and the text inside
+the ``commitments`` braces."""
 
 _HEAD_COLUMNS = (
     "incarnation integer, seq bigint, leaf_hash bytea, size bigint, root bytea"
@@ -66,6 +126,8 @@ DECLARE
     v_frontier bytea[];
     v_time timestamptz;
     v_time_us bigint;
+    v_text text;
+    v_parts text[];
     v_body jsonb;
     v_leaf bytea;
     v_hash bytea;
@@ -103,24 +165,29 @@ BEGIN
     v_time_us := (extract(epoch FROM v_time) * 1000000)::bigint;
 
     FOR v_i IN 1 .. v_count LOOP
-        v_body := convert_from(p_bodies[v_i], 'UTF8')::jsonb;
+        v_text := convert_from(p_bodies[v_i], 'UTF8');
+        v_body := v_text::jsonb;
+        -- The text has the members encode_entry writes, once each, in its
+        -- order: the prefix and the suffix are matched exactly, and what is
+        -- left between them must be the one attributes value. Were other
+        -- members hidden there, wrapping it as the value of a key that is
+        -- not a body key would give an object of more than one key (or the
+        -- body an eighth key).
+        v_parts := regexp_match(v_text, '@body_pattern@');
+        IF v_parts IS NULL THEN
+            RAISE EXCEPTION 'ledger: body % is not an entry body', v_i
+                USING ERRCODE = '22023';
+        END IF;
         IF coalesce(
-            jsonb_typeof(v_body) <> 'object'
-            OR NOT v_body ?& ARRAY[@body_keys@]
+            jsonb_typeof(v_body -> 'attributes') <> 'object'
             OR (SELECT count(*) FROM jsonb_object_keys(v_body)) <> @body_key_count@
-            OR jsonb_typeof(v_body -> 'type') <> 'string'
-            OR (v_body ->> 'type') !~ '@type_pattern@'
-            OR jsonb_typeof(v_body -> 'type_version') <> 'number'
-            OR (v_body ->> 'type_version') !~ '^[1-9][0-9]{0,8}$'
-            OR jsonb_typeof(v_body -> 'id') <> 'string'
-            OR (v_body ->> 'id') !~
-                '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-            OR jsonb_typeof(v_body -> 'declared_at') <> 'string'
-            OR (v_body ->> 'declared_at') !~
-                '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{6}Z$'
-            OR jsonb_typeof(v_body -> 'actor') NOT IN ('string', 'null')
-            OR jsonb_typeof(v_body -> 'attributes') <> 'object'
-            OR jsonb_typeof(v_body -> 'commitments') <> 'object',
+            OR (
+                SELECT count(*)
+                FROM jsonb_object_keys(('{"a":' || v_parts[1] || '}')::jsonb)
+            ) <> 1
+            -- No group committed twice: as many members in the text as keys.
+            OR (SELECT count(*) FROM regexp_matches(v_parts[2], ':', 'g'))
+                <> (SELECT count(*) FROM jsonb_object_keys(v_body -> 'commitments')),
             true
         ) THEN
             RAISE EXCEPTION 'ledger: body % is not an entry body', v_i
@@ -301,6 +368,32 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'ledger: not a chain config' USING ERRCODE = '22023';
     END IF;
+    -- The checks of ChainConfig, on the values (their types are checked).
+    IF coalesce(
+        EXISTS (
+            SELECT
+            FROM jsonb_array_elements_text(p_config -> 'reason_codes') AS r (value)
+            WHERE r.value !~ '@reason_code_pattern@'
+                OR lower(left(r.value, @reserved_length@)) = '@reserved_prefix@'
+        )
+        OR EXISTS (
+            SELECT
+            FROM jsonb_array_elements_text(p_config -> 'protected_types') AS t (value)
+            WHERE t.value !~ '@type_pattern@'
+        )
+        OR (
+            SELECT count(*) <> count(DISTINCT r.value)
+            FROM jsonb_array_elements_text(p_config -> 'reason_codes') AS r (value)
+        )
+        OR (
+            SELECT count(*) <> count(DISTINCT t.value)
+            FROM jsonb_array_elements_text(p_config -> 'protected_types') AS t (value)
+        )
+        OR (p_config ->> 'precondition') !~ '@precondition_pattern@',
+        false
+    ) THEN
+        RAISE EXCEPTION 'ledger: not a chain config' USING ERRCODE = '22023';
+    END IF;
     IF coalesce(
         jsonb_typeof(v_body) <> 'object'
         OR v_body ->> 'type' <> '@chain_started@'
@@ -311,11 +404,6 @@ BEGIN
         RAISE EXCEPTION 'ledger: not a @chain_started@ entry with the config'
             USING ERRCODE = '22023';
     END IF;
-    IF EXISTS (SELECT FROM @state@ AS s WHERE s.chain = p_chain) THEN
-        RAISE EXCEPTION 'ledger: there is a chain named % already', p_chain
-            USING ERRCODE = '42710';
-    END IF;
-
     v_detect := (p_config ->> 'detect_restores')::boolean;
     IF v_detect THEN
         -- The cluster identity; this fails where the functions cannot be
@@ -335,7 +423,14 @@ BEGIN
     ) VALUES (
         p_chain, @first_incarnation@, 0, sha256(''::bytea), '{}'::bytea[],
         v_system_identifier, v_timeline, v_table_oid, v_server_major
-    );
+    )
+    -- A concurrent create of the same name waits here for the other
+    -- transaction, then finds the chain there.
+    ON CONFLICT (chain) DO NOTHING;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ledger: there is a chain named % already', p_chain
+            USING ERRCODE = '42710';
+    END IF;
     INSERT INTO @config@ (
         chain, reason_codes, protected_types, precondition, detect_restores,
         recorded_seq
@@ -371,6 +466,9 @@ def function_name(tables: LedgerTables, function: str) -> str:
     return _name(tables, function)
 
 
+_MARKER = re.compile("@([a-z_]+)@")
+
+
 def _render(template: str, tables: LedgerTables, fn: str) -> str:
     state_name = _table(tables.state)
     values = {
@@ -389,16 +487,19 @@ def _render(template: str, tables: LedgerTables, fn: str) -> str:
         "type_pattern": _schema.TYPE_PATTERN,
         "group_pattern": _schema.GROUP_PATTERN,
         "chain_pattern": _schema.CHAIN_PATTERN,
+        "reason_code_pattern": _schema.REASON_CODE_PATTERN,
+        "precondition_pattern": _schema.PRECONDITION_PATTERN,
+        "reserved_prefix": _schema.RESERVED_PREFIX,
+        "reserved_length": str(len(_schema.RESERVED_PREFIX)),
+        "body_pattern": BODY_PATTERN,
         "salt_length": str(SALT_LENGTH),
         "leaf_context": _entry.LEAF_CONTEXT.decode(),
         "commit_context": COMMIT_CONTEXT.decode(),
         "chain_started": _entry.CHAIN_STARTED,
         "first_incarnation": str(_schema.FIRST_INCARNATION),
     }
-    rendered = template
-    for key, value in values.items():
-        rendered = rendered.replace(f"@{key}@", value)
-    return rendered.strip()
+    # One pass, so an "@" in a substituted name is never read as a marker.
+    return _MARKER.sub(lambda match: values[match.group(1)], template).strip()
 
 
 def _compile(element: CreateTable | CreateIndex) -> str:
@@ -417,12 +518,35 @@ _FUNCTIONS = (
 )
 
 
+def _owner_check(tables: LedgerTables) -> str:
+    names = ", ".join(
+        "'" + _table(table).replace("'", "''") + "'" for table in _tables(tables)
+    )
+    return f"""DO $ledger$
+BEGIN
+    IF EXISTS (
+        SELECT
+        FROM pg_catalog.pg_class AS c
+        WHERE c.oid IN (
+            SELECT pg_catalog.to_regclass(n) FROM unnest(ARRAY[{names}]) AS n
+        )
+            AND pg_catalog.pg_get_userbyid(c.relowner) <> current_user
+    ) THEN
+        RAISE EXCEPTION 'ledger: a ledger table is owned by another role than %',
+            current_user
+            USING ERRCODE = '42501';
+    END IF;
+END
+$ledger$"""
+
+
 def create_ledger_statements(tables: LedgerTables) -> list[str]:
     """DDL creating the ledger tables and functions.
 
     The schema (``IF NOT EXISTS``), the five tables and their indexes (``IF
-    NOT EXISTS``), and the three ``SECURITY DEFINER`` functions (``CREATE OR
-    REPLACE``), each with ``EXECUTE`` revoked from ``PUBLIC``:
+    NOT EXISTS``), a check that ``current_user`` owns each table, and the
+    three ``SECURITY DEFINER`` functions (``CREATE OR REPLACE``), each with
+    ``EXECUTE`` revoked from ``PUBLIC``:
 
     - ``audit_ledger_append(chain, bodies, payload_entries, payload_groups,
       payload_salts, payload_values)``, which ``append`` calls, and which
@@ -434,7 +558,9 @@ def create_ledger_statements(tables: LedgerTables) -> list[str]:
 
     The role that runs them owns the tables and the functions, and the
     functions write as that role; grant the application what
-    ``ledger_grant_statements`` lists.
+    ``ledger_grant_statements`` lists. Run them in a schema that role owns,
+    where no other role has ``CREATE``: a table another role created there
+    first would be kept by ``IF NOT EXISTS``, so the check refuses it.
 
     Args:
         tables: The ledger tables, from ``build_ledger_tables``.
@@ -451,6 +577,7 @@ def create_ledger_statements(tables: LedgerTables) -> list[str]:
             _compile(CreateIndex(index, if_not_exists=True))
             for index in sorted(table.indexes, key=lambda i: str(i.name))
         )
+    statements.append(_owner_check(tables))
     for function, arguments, template in _FUNCTIONS:
         statements.append(_render(template, tables, function))
         statements.append(
@@ -488,6 +615,11 @@ def ledger_grant_statements(tables: LedgerTables, role: str) -> list[str]:
     owner of the functions, or ``EXECUTE`` on ``audit_ledger_create_chain``
     granted separately.
 
+    The statements also revoke ``EXECUTE`` on ``audit_ledger_append_entries``
+    and ``audit_ledger_create_chain`` from the role, in case default
+    privileges (``ALTER DEFAULT PRIVILEGES ... GRANT EXECUTE ON FUNCTIONS``)
+    granted it when the functions were created.
+
     Run them as the owner of the ledger tables, after
     ``create_ledger_tables``.
 
@@ -501,7 +633,13 @@ def ledger_grant_statements(tables: LedgerTables, role: str) -> list[str]:
     grantee = _PREPARER.quote(role)
     names = ", ".join(_table(table) for table in _tables(tables))
     append = _name(tables, _schema.APPEND_FUNCTION)
+    inner = _name(tables, _schema.APPEND_ENTRIES_FUNCTION)
+    create = _name(tables, _schema.CREATE_CHAIN_FUNCTION)
     return [
+        f"REVOKE EXECUTE ON FUNCTION {inner}({_schema.APPEND_ARGUMENTS}) "
+        f"FROM {grantee}",
+        f"REVOKE EXECUTE ON FUNCTION {create}({_schema.CREATE_CHAIN_ARGUMENTS}) "
+        f"FROM {grantee}",
         f"GRANT USAGE ON SCHEMA {_PREPARER.quote_schema(tables.schema)} TO {grantee}",
         f"GRANT SELECT ON {names} TO {grantee}",
         f"GRANT EXECUTE ON FUNCTION {append}({_schema.APPEND_ARGUMENTS}) TO {grantee}",
