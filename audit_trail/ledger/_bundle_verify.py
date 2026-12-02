@@ -94,6 +94,7 @@ from audit_trail.ledger._verify import (
     _uuid,
     body_entry_id,
     config_of,
+    incarnation_open,
     incarnation_start,
     make_report,
     read_body,
@@ -663,6 +664,9 @@ class _Run:
                 previous, (latest(INCARNATION_STARTED), latest(RESTORED))
             ),
             identity=identity,
+            incarnation_open=incarnation_open(
+                previous, latest(INCARNATION_STARTED), latest(RESTORED)
+            ),
         )
 
     def _prove_context(

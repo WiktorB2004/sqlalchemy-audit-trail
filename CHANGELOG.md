@@ -4,7 +4,11 @@
 
 ### Changed
 
+- `ledger.verify()`, `ledger.averify()` and `verify_bundle()` fail a `ledger.restored` entry with `RESTORE_MISMATCH` when it explains an incarnation, rather than starting one, that restore detection did not start or that holds a `ledger.restored` already. `record_restore` never writes such an entry. New ledger vector `restored-twice`
+- A checkpoint reader refuses an extension line that starts with `sqlalchemy-audit-trail/` in any case, compared after Unicode case folding, as writers already did: `Checkpoint.from_note` refused only the exact prefix. A checkpoint 0.5.0 signed with such a line (`SQLAlchemy-Audit-Trail/...`) no longer reads; its other lines still do. Ledger checkpoints were refused in any case already. New ledger vector `checkpoint-reserved-line`
 - Docs: the ledger format spec's table of package entry types lists `journal` among the attributes of `ledger.restored`, as its restores section already did
+- Docs: the ledger format spec says the leaf's `append_time` has a `-` sign when it is negative and no sign otherwise, as written
+- Docs: the ledger format spec words choices it left open, as the verifier makes them: reason codes starting with `ledger.` in any case; the package entry checks bind only the types it lists; `UNEXPLAINED_INCARNATION` only for incarnations started by entries read; when a `ledger.restored` checkpoint has no trusted signature; the `OUT_OF_SCOPE` count of re-applied receipts and a restore awaiting receipts at a gap; confirmations after the scope matched without the incarnation; a `leaf_hash` not of 32 bytes; the header's chain name; a ranged bundle without a config entry; a missing proof node for a `ledger.checkpoint` or `ledger.restored` entry; a `ledger.config_changed` that changes `detect_restores` still becoming the config; a note given and listed checked once
 
 ### Added
 

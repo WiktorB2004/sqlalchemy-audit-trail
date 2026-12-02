@@ -130,6 +130,9 @@ BAD_LINES = [
     "\u00e9" * (MAX_EXTENSION_LENGTH // 2 + 1),
     "sqlalchemy-audit-trail/journal: x",
     "sqlalchemy-audit-trail/checkpoint/v1",
+    "SQLAlchemy-Audit-Trail/journal: x",
+    "SQLALCHEMY-AUDIT-TRAIL/checkpoint/v1",
+    "\u017fqlalchemy-audit-trail/x",
 ]
 BAD_IDS = [
     "empty",
@@ -145,6 +148,9 @@ BAD_IDS = [
     "too many bytes",
     "reserved",
     "reserved header",
+    "reserved, mixed case",
+    "reserved header, upper case",
+    "reserved, long s",
 ]
 
 
@@ -191,9 +197,6 @@ WRITTEN_BY_0_5 = [
     "example/private: \U000f0000",
     "example/unassigned: \u0378",
     "example/unassigned: \U0010fffe",
-    "SQLAlchemy-Audit-Trail/journal: x",
-    "SQLALCHEMY-AUDIT-TRAIL/checkpoint/v1",
-    "\u017fqlalchemy-audit-trail/x",
 ]
 """Lines 0.5.0 signed that are refused now when a checkpoint is built."""
 WRITTEN_BY_0_5_IDS = [
@@ -210,9 +213,6 @@ WRITTEN_BY_0_5_IDS = [
     "supplementary private use",
     "unassigned",
     "noncharacter",
-    "reserved, mixed case",
-    "reserved header, upper case",
-    "reserved, long s",
 ]
 
 

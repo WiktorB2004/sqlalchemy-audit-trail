@@ -65,6 +65,7 @@ type verifier struct {
 	named     map[string]bool
 	prev      *Entry
 	incStart  int64
+	incOpen   bool // restore detection started the incarnation and it holds no ledger.restored yet
 	identity  *Value
 	restore   *restoreState
 	explained map[int64]bool // incarnations a maintenance or restored entry explains
@@ -196,6 +197,8 @@ func (v *verifier) resume() {
 	if first > 0 {
 		v.incStart = first
 	}
+	v.incOpen = lastStarted != nil && lastStarted.Rec.Incarnation == inc &&
+		(lastRestored == nil || lastRestored.Rec.Incarnation != inc)
 	// The scope may start inside the re-applied receipts of a restore.
 	if lastRestored != nil {
 		info, ok := v.readRestored(lastRestored)
@@ -303,6 +306,7 @@ func (v *verifier) checkIncarnation(e *Entry) {
 	}
 	if e.Seq() == 1 || inc != p {
 		v.incStart = e.Seq()
+		v.incOpen = e.Type == "ledger.incarnation_started" && e.Seq() != 1
 		if e.Type == "ledger.incarnation_started" && e.Seq() != 1 {
 			v.started[inc] = e.Seq()
 		}
@@ -869,6 +873,8 @@ func (v *verifier) committedJournal(info *restoredInfo) *journal {
 }
 
 func (v *verifier) checkRestored(e *Entry) {
+	explainable := v.incOpen
+	v.incOpen = false
 	info, ok := v.readRestored(e)
 	if !ok {
 		v.fail(MalformedEntry, e, "ledger.restored is not its attributes, each of its type")
@@ -892,6 +898,8 @@ func (v *verifier) checkRestored(e *Entry) {
 		if R < 1 || R >= e.Seq() {
 			mismatch("the restored size is not below the entry")
 		}
+	} else if !explainable {
+		mismatch("the incarnation was not started by restore detection, or holds a ledger.restored already")
 	} else if e.Rec.Incarnation == 1 || R != v.incStart-1 {
 		mismatch("the restored size is not the seq before the incarnation")
 	}

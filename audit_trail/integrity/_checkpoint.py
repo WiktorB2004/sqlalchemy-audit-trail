@@ -33,9 +33,10 @@ never read by ``verify``. Each is at most 1024 bytes of UTF-8 and reads as
 what it says: not empty or whitespace only, without control, format,
 private-use or unassigned characters, invisible letters or line breaks, and
 not starting with ``sqlalchemy-audit-trail/`` in any case, which is reserved
-for the package. A reader keeps accepting the lines 0.5.0 wrote
+for the package. A reader keeps accepting the other lines 0.5.0 wrote
 (``check_extension(..., reading=True)``), so its signed notes still
-read and verify.
+read and verify; it refuses the reserved prefix in any case, as a writer
+does.
 
 It travels as a C2SP signed note (``_note``), so existing note tooling can
 check the signatures. It is not a C2SP tlog-checkpoint: the head is a hash
@@ -232,8 +233,9 @@ def check_extension(line: str, *, reading: bool = False) -> None:
 
     ``reading`` checks a line read back from a note instead, by the
     rules 0.5.0 wrote under: non-empty, no ``Cc``, ``Cf``, ``Cs``, ``Zl`` or
-    ``Zp`` character, and not starting with ``RESERVED_PREFIX`` exactly. A
-    line 0.5.0 could sign still reads, so its notes keep verifying.
+    ``Zp`` character, and not starting with ``RESERVED_PREFIX``, in any
+    case, as above. A line 0.5.0 could sign still reads, so its notes keep
+    verifying, unless it starts with the reserved prefix in another case.
 
     Raises:
         ValueError: The line is not one.
@@ -250,8 +252,7 @@ def check_extension(line: str, *, reading: bool = False) -> None:
         raise ValueError(
             f"an extension line is at most {MAX_EXTENSION_LENGTH} bytes of UTF-8"
         )
-    reserved = line if reading else line.casefold()
-    if reserved.startswith(RESERVED_PREFIX):
+    if line.casefold().startswith(RESERVED_PREFIX):
         raise ValueError(
             f"extension line {line!r} starts with {RESERVED_PREFIX}, which is "
             "reserved for the package"

@@ -76,7 +76,8 @@ What it checks, per entry:
   ``ledger.restored`` has exactly the members ``_entry.RESTORED`` lists,
   and a ``checkpoint`` that reads as a ledger checkpoint
   (``MALFORMED_ENTRY``). It explains the incarnation it is in, which it
-  starts or restore detection started; its checkpoint names this chain and
+  starts, or which restore detection started and holds no other
+  ``ledger.restored`` before it; its checkpoint names this chain and
   an earlier incarnation; its restored size is the ``seq`` before the
   incarnation started, or below the entry when the entry starts it; its
   lost range is the sizes above it up to the checkpoint's; its proven
@@ -430,6 +431,9 @@ class Start:
             incarnation of ``previous``.
         identity: The ``to`` identity of the last identity entry before
             the first entry read, and that entry's ``seq``.
+        incarnation_open: Whether restore detection started the
+            incarnation of ``previous`` and it holds no ``ledger.restored``
+            yet, so that a ``ledger.restored`` may explain it.
     """
 
     frontier: _merkle.Frontier = field(default_factory=_merkle.Frontier)
@@ -438,6 +442,7 @@ class Start:
     config_seq: int | None = None
     incarnation_start: int = 1
     identity: tuple[Identity, int] | None = None
+    incarnation_open: bool = False
 
 
 # --- the body ---------------------------------------------------------------
@@ -705,6 +710,9 @@ class ChainVerifier:
         self.key_history = key_history
         self.require_signatures = require_signatures
         self.incarnation_start = start.incarnation_start
+        # Whether a ledger.restored may explain the current incarnation:
+        # restore detection started it and it holds no ledger.restored yet.
+        self.incarnation_open = start.incarnation_open
         self.identity = start.identity
         # The ledger.cluster_changed entries of the run no confirmation
         # named yet, by entry id: their seq. And the entries a confirmation
@@ -838,6 +846,7 @@ class ChainVerifier:
             )
         if entry.incarnation != previous.incarnation:
             self.incarnation_start = entry.seq
+            self.incarnation_open = entry.type == INCARNATION_STARTED
 
     def _leaf(self, entry: StoredEntry) -> None:
         try:
@@ -1330,6 +1339,8 @@ class ChainVerifier:
 
     def check_restored(self, entry: StoredEntry, body: Body) -> None:
         attributes = body.value["attributes"]
+        explainable = self.incarnation_open
+        self.incarnation_open = False
         checkpoint = _restored_checkpoint(attributes)
         proven = _proven_of(attributes.get("proven"))
         steps = _steps_of(attributes.get("proof"))
@@ -1372,6 +1383,12 @@ class ChainVerifier:
         if starts:
             if not 1 <= restored < entry.seq:
                 problems.append(f"names a restored size {restored} not below it")
+        elif not explainable:
+            problems.append(
+                f"explains incarnation {entry.incarnation}, which restore "
+                f"detection did not start or which holds a {RESTORED} entry "
+                "already"
+            )
         elif entry.incarnation == _schema.FIRST_INCARNATION or (
             restored != self.incarnation_start - 1
         ):
@@ -1691,6 +1708,22 @@ def incarnation_start(
             if entry is not None and entry.incarnation == previous.incarnation
         ),
         default=1,
+    )
+
+
+def incarnation_open(
+    previous: StoredEntry,
+    started: StoredEntry | None,
+    restored: StoredEntry | None,
+) -> bool:
+    """Whether a ``ledger.restored`` after ``previous`` may explain its
+    incarnation, from the newest ``ledger.incarnation_started`` and
+    ``ledger.restored`` entries at or before it: restore detection started
+    that incarnation, and it holds no ``ledger.restored`` yet."""
+    return (
+        started is not None
+        and started.incarnation == previous.incarnation
+        and (restored is None or restored.incarnation != previous.incarnation)
     )
 
 

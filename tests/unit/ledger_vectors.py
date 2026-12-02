@@ -1183,6 +1183,16 @@ def vectors() -> list[Vector]:
         [F.RECEIPT_MISMATCH, N.ERASED],
         Options(checkpoints=[note_of(elsewhere.checkpoint(7))]),
     )
+    twice = restored_twice()
+    add(
+        "restored-twice",
+        "RESTORE_MISMATCH: restore detection starts incarnation 2 at seq 4, "
+        "ledger.restored at 5 explains it, and a second ledger.restored at 6 "
+        "explains it again instead of starting an incarnation",
+        bundle(entries_of(twice, hosts={})),
+        [F.RESTORE_MISMATCH],
+        Options(checkpoints=[note_of(twice.checkpoint(6))]),
+    )
     displaced = displaced_checkpoint()
     add(
         "displaced-checkpoint",
@@ -1306,6 +1316,23 @@ def vectors() -> list[Vector]:
         "appended-at-space",
         "Malformed: entry 6's appended_at starts with a space",
         bundle(edit_line(whole, "entries.jsonl", 6, spaced_time)),
+        malformed=True,
+    )
+
+    reserved_note = str(
+        sign_note(
+            chain.checkpoint(6, signers=()).text + "SQLAlchemy-Audit-Trail/x\n",
+            [SEALER],
+        )
+    )
+    reserved = entries_of(chain, listed=[("given", None, chain.checkpoint(6))])
+    records = [json.loads(line) for line in reserved["checkpoints.jsonl"].splitlines()]
+    records[0]["note"] = reserved_note
+    add(
+        "checkpoint-reserved-line",
+        "Malformed: the checkpoint in checkpoints.jsonl has an extension line "
+        "starting with the package's reserved prefix in another case",
+        bundle({**reserved, "checkpoints.jsonl": lines(records)}),
         malformed=True,
     )
 
@@ -1463,6 +1490,48 @@ def forged_restore() -> Chain:
         entry_id=uuid.UUID(int=0x2005),
     )
     built.erase(2, reapplies=made_up, entry_id=uuid.UUID(int=0x2006))
+    return built
+
+
+def restored_twice() -> Chain:
+    """Two ``ledger.restored`` entries explaining one incarnation.
+
+    A config and two notes, under a signed checkpoint of size 3 with a
+    journal line; ``ledger.incarnation_started`` at 4 starts incarnation 2,
+    and ``ledger.restored`` at 5 and at 6 each name the checkpoint, a
+    restored size of 3 and nothing lost. The first explains the
+    incarnation; the second may not, as it holds one already.
+    """
+    built = Chain()
+    built.add(CHAIN_STARTED, CONFIG.as_dict())
+    built.add("note.added", {"n": 1})
+    built.add("note.added", {"n": 2})
+    checkpoint = built.checkpoint(3, journal=True)
+    built.incarnation = 2
+    built.add(
+        INCARNATION_STARTED,
+        {
+            "cause": "new_timeline",
+            "from": IDENTITY,
+            "to": {**IDENTITY, "timeline": 2},
+        },
+    )
+    for seq in (5, 6):
+        built.add(
+            RESTORED,
+            {
+                "checkpoint": checkpoint.to_note(),
+                "incarnation": 2,
+                "journal": None,
+                "lost": None,
+                "proof": [],
+                "proven": {"root": b64(checkpoint.root), "size": 3},
+                "reapplied": 0,
+                "restored_size": 3,
+            },
+            actor="ops",
+            entry_id=uuid.UUID(int=0x2000 + seq),
+        )
     return built
 
 
