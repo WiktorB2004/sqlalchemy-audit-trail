@@ -40,7 +40,7 @@ The default visibility, set once on `AuditTrail`. `by_actor_type` picks a `Visib
 <!-- fmt: on -->
 
 - `UNRESTRICTED` and `Visibility()` both show everything.
-- `same_scope=True` narrows every role to the caller's `scope_id`, here the tenant. `unscoped` lists the roles it leaves alone, so admins see every tenant and managers only their own.
+- `same_scope=True` narrows every role to the caller's `scope_id`, here the tenant, admins included. Only the roles listed in `unscoped` are left alone: with `unscoped={UserRole.ADMIN}`, admins see every tenant and managers only their own. Without it, `UNRESTRICTED` admins would see only their own tenant too.
 - A role that is not in the mapping, and a request without a user (actor type `"anonymous"`), see nothing.
 
 After authentication, record the user with `set_actor`. The role becomes the actor type and the tenant the scope (see the [FastAPI guide](fastapi.md#the-actor)):
@@ -51,7 +51,7 @@ After authentication, record the user with `set_actor`. The role becomes the act
 ```
 <!-- fmt: on -->
 
-Reads need no `visibility` argument. Each read resolves the default for the current request:
+Reads need no `visibility` argument. Each read resolves the default for the current request. The async reads need an async driver: install the `asyncpg` extra (`pip install "sqlalchemy-audit-trail[asyncpg]"`), which also brings SQLAlchemy's `asyncio` extra and its `greenlet`:
 
 <!-- fmt: off -->
 ```python
@@ -93,6 +93,17 @@ As `carol` (customer), the actor is hidden too. `bob`'s update is still listed, 
 ```
 
 As `dan`, a manager of another tenant, the history is empty.
+
+To check what a role gets, rules from the mapping and from the model merged, ask the trail (see [checking the effective rules](#checking-the-effective-rules)):
+
+```python
+from audit_trail import AuditContext
+
+print(audit.visibility_for(AuditContext(actor_type="support", scope_id="acme")))
+# Visibility(scope_ids={'acme'}, hidden_header_fields={'remote_addr', 'user_agent'}, types={'Invoice': TypeRule(hidden_fields={'iban'})})
+print(audit.visibility_for(AuditContext(actor_type="customer", scope_id="acme")))
+# Visibility(object_types={'Invoice'}, scope_ids={'acme'}, exclude_verbs={'entity.deleted'}, hidden_header_fields={'actor_id', 'actor_label', 'remote_addr', 'user_agent'}, types={'Invoice': TypeRule(hidden_fields={'iban', 'internal_note'})}, mark_hidden=True)
+```
 
 ## Choosing a visibility per caller
 
@@ -260,7 +271,9 @@ Every read takes a `visibility` argument: `list_groups`, `get`, `object_history`
 
 Without a default, `visibility` is applied as given, and `None` shows everything.
 
-A per-call `visibility` can only hide more. Use it for a view that shows less than the caller may see:
+A per-call `visibility` can only hide more, with one exception: `UNRESTRICTED` skips the default and shows everything. It is the only per-call value that widens access. So never pass a `visibility` through from caller-controlled input, such as a request parameter or body; build it in server code.
+
+Use a per-call `visibility` for a view that shows less than the caller may see:
 
 ```python
 from audit_trail import Visibility

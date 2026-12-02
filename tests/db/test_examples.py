@@ -311,12 +311,20 @@ async def test_visibility_fastapi(
         "entity.updated",
         "entity.updated",
     ]
-    # What the guide shows for the support role, and the model rules check.
+    # What the guide shows for two roles, and the model rules check.
     support = AuditContext(actor_type="support", scope_id="acme")
     assert repr(example.audit.visibility_for(support)) == (
         "Visibility(scope_ids={'acme'}, "
         "hidden_header_fields={'remote_addr', 'user_agent'}, "
         "types={'Invoice': TypeRule(hidden_fields={'iban'})})"
+    )
+    customer = AuditContext(actor_type="customer", scope_id="acme")
+    assert repr(example.audit.visibility_for(customer)) == (
+        "Visibility(object_types={'Invoice'}, scope_ids={'acme'}, "
+        "exclude_verbs={'entity.deleted'}, "
+        "hidden_header_fields={'actor_id', 'actor_label', 'remote_addr', "
+        "'user_agent'}, types={'Invoice': TypeRule(hidden_fields={'iban', "
+        "'internal_note'})}, mark_hidden=True)"
     )
     assert check_models(example.Base) == []
 
