@@ -68,6 +68,7 @@ nav:
       - audit_trail.tables: api/tables.md
       - audit_trail.migrations: api/migrations.md
       - audit_trail.query: api/query.md
+      - audit_trail.visibility: api/visibility.md
       - audit_trail.maintenance: api/maintenance.md
       - audit_trail.privacy: api/privacy.md
       - audit_trail.integrity: api/integrity.md
