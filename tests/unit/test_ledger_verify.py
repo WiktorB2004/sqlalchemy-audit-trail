@@ -77,6 +77,18 @@ def test_an_encoded_entry_reads_back_without_problems() -> None:
         canonical(body(type_version=True)),
         edited('"type_version":1', '"type_version":1e999999999'),
         edited('"type_version":1', '"type_version":1.5'),
+        # Integers have no fraction or exponent; timestamps one form.
+        edited('"type_version":1', '"type_version":1e0'),
+        edited('"type_version":1', '"type_version":1.0'),
+        edited("10:00:00.000000Z", "10:00:00Z"),
+        edited("10:00:00.000000Z", "10:00:00.000000+00:00"),
+        edited("10:00:00.000000Z", "23:59:60.000000Z"),
+        edited('"declared_at":"', '"declared_at":" '),
+        # A UUID is hyphenated, without braces or a prefix.
+        edited('"id":"00000000', '"id":"{00000000'),
+        canonical(body(id=uuid.UUID(int=0xABC).hex)),
+        # Base64 is read strictly.
+        canonical(body(commitments={"name": DIGEST[:10] + " " + DIGEST[10:]})),
     ],
 )
 def test_a_malformed_body(raw: bytes) -> None:
@@ -93,13 +105,8 @@ def test_a_malformed_body(raw: bytes) -> None:
         edited('"attributes":{}', '"attributes":{"a":1e0}'),
         edited('"attributes":{}', '"attributes":{"a":-0}'),
         edited('"attributes":{}', '"attributes":{"a":"\\u00e9"}'),
-        edited('"type_version":1', '"type_version":1e0'),
-        edited('"type_version":1', '"type_version":1.0'),
-        edited("10:00:00.000000Z", "10:00:00Z"),
-        edited("10:00:00.000000Z", "23:59:60.000000Z"),
-        edited('"id":"00000000', '"id":"{00000000'),
         canonical(body(id=str(uuid.UUID(int=0xABC)).upper())),
-        canonical(body(commitments={"name": DIGEST[:10] + " " + DIGEST[10:]})),
+        canonical(body(commitments={"name": DIGEST[:-2] + "B="})),
         b" " + canonical(body()),
     ],
 )

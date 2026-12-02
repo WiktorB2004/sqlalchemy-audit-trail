@@ -8,10 +8,12 @@ erasure receipt). ``_verify_db`` feeds it from the tables.
 What it checks, per entry:
 
 - The body (``MALFORMED_ENTRY``, ``NON_CANONICAL``): it parses as an object
-  with exactly the members ``encode_entry`` writes, each of its type, and
-  re-encodes to the stored bytes; ``declared_at`` is in the exact
-  ``YYYY-MM-DDTHH:MM:SS.ffffffZ`` form, ``id`` a lowercase hyphenated UUID,
-  each commitment canonical base64 of 32 bytes. The append function checks
+  with exactly the members ``encode_entry`` writes, each of its type
+  (``declared_at`` a timestamp in the exact ``YYYY-MM-DDTHH:MM:SS.ffffffZ``
+  form, ``id`` a hyphenated UUID, ``type_version`` an integer, each
+  commitment base64 of 32 bytes), and re-encodes to the stored bytes, with
+  ``id`` in lowercase and each commitment in canonical base64
+  (``NON_CANONICAL``). The append function checks
   only the layout, so the application role can store a body that is not
   canonical inside ``attributes`` or ``actor``; that is a failure here.
 - The queryable columns against the body (``COLUMN_MISMATCH``).
@@ -113,6 +115,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import dataclasses
 import hashlib
 import hmac
 import re
@@ -120,7 +123,6 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Protocol
 
@@ -427,7 +429,7 @@ class Body:
     value: dict[str, Any]
     commitments: dict[str, bytes]
     entry_id: uuid.UUID
-    declared_at: datetime | None
+    declared_at: datetime
 
 
 Problem = tuple[LedgerFailure, str]
@@ -452,26 +454,24 @@ def read_body(raw: bytes) -> tuple[Body | None, list[Problem]]:
             )
         ]
     problems: list[Problem] = []
-    version = value["type_version"]
-    if (
-        isinstance(version, Decimal)
-        and version.is_finite()
-        and 1 <= version <= 999_999_999
-        and version == version.to_integral_value()
-    ):
-        # 1e0 or 1.0: the right number, not written canonically, which the
-        # re-encoding below reports.
-        value["type_version"] = int(version)
+    # A type_version of 1.0 or 1e0 is not an integer: malformed, as any
+    # other member of the wrong type.
     malformed = _malformed(value)
     if malformed is not None:
         return None, [(LedgerFailure.MALFORMED_ENTRY, malformed)]
-    try:
-        entry_id = uuid.UUID(value["id"])
-    except ValueError:
-        return None, [(LedgerFailure.MALFORMED_ENTRY, "the body's id is not a UUID")]
+    entry_id = uuid.UUID(value["id"])
+    declared_at = read_timestamp(value["declared_at"])
+    if declared_at is None:
+        return None, [
+            (
+                LedgerFailure.MALFORMED_ENTRY,
+                "the body's declared_at is not a timestamp of the form "
+                "YYYY-MM-DDTHH:MM:SS.ffffffZ",
+            )
+        ]
     commitments: dict[str, bytes] = {}
     for group, text in value["commitments"].items():
-        digest = _lenient_b64(text)
+        digest = _strict_b64(text)
         if digest is None or len(digest) != _merkle.HASH_SIZE:
             return None, [
                 (
@@ -506,15 +506,43 @@ def read_body(raw: bytes) -> tuple[Body | None, list[Problem]]:
                 "the body's id is not a lowercase hyphenated UUID",
             )
         )
-    declared_at = parse_rfc3339(value["declared_at"])
-    if declared_at is None or rfc3339(declared_at) != value["declared_at"]:
-        problems.append(
-            (
-                LedgerFailure.NON_CANONICAL,
-                "the body's declared_at is not in the form YYYY-MM-DDTHH:MM:SS.ffffffZ",
-            )
-        )
     return Body(value, commitments, entry_id, declared_at), problems
+
+
+_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z", re.ASCII)
+_HYPHENATED_UUID = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+    re.ASCII,
+)
+
+
+def read_timestamp(value: object) -> datetime | None:
+    """A timestamp in exactly the form ``YYYY-MM-DDTHH:MM:SS.ffffffZ``, of a
+    real date and time, or ``None``: no other form is read."""
+    if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
+        return None
+    parsed = parse_rfc3339(value)
+    if parsed is None or rfc3339(parsed) != value:
+        return None
+    return parsed
+
+
+def body_entry_id(raw: bytes) -> uuid.UUID:
+    """The entry id a finding names for a body: its ``id`` when the body is
+    a JSON object whose ``id`` is a hyphenated UUID, in any case, else the
+    zero UUID. Read so even when the body is otherwise malformed."""
+    try:
+        value = loads_exact(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return ZERO_UUID
+    found = value.get("id") if isinstance(value, dict) else None
+    if isinstance(found, str) and _HYPHENATED_UUID.fullmatch(found):
+        return uuid.UUID(found)
+    return ZERO_UUID
+
+
+ZERO_UUID = uuid.UUID(int=0)
+"""The entry id of a finding about an entry whose body has no readable id."""
 
 
 def _malformed(value: Mapping[str, Any]) -> str | None:
@@ -531,8 +559,8 @@ def _malformed(value: Mapping[str, Any]) -> str | None:
         return "the body's commitments are not an object of groups to base64 text"
     if not isinstance(value["declared_at"], str):
         return "the body's declared_at is not a string"
-    if not isinstance(value["id"], str):
-        return "the body's id is not a string"
+    if not isinstance(value["id"], str) or not _HYPHENATED_UUID.fullmatch(value["id"]):
+        return "the body's id is not a hyphenated UUID"
     if not isinstance(value["type"], str) or not _TYPE.fullmatch(value["type"]):
         return "the body's type is not an entry type"
     version = value["type_version"]
@@ -541,9 +569,11 @@ def _malformed(value: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _lenient_b64(text: str) -> bytes | None:
+def _strict_b64(text: str) -> bytes | None:
+    """Base64 with ``=`` padding and no character outside the alphabet; the
+    bits after the last full byte may be set (not canonical, but read)."""
     try:
-        return base64.b64decode(text)
+        return base64.b64decode(text, validate=True)
     except (binascii.Error, ValueError):
         return None
 
@@ -600,6 +630,10 @@ class ChainVerifier:
             both ``verifier`` and ``key_history`` are given.
     """
 
+    check_columns = True
+    """Whether the queryable columns are compared with the body
+    (``COLUMN_MISMATCH``); a bundle carries no columns."""
+
     def __init__(
         self,
         chain: str,
@@ -619,6 +653,7 @@ class ChainVerifier:
         self.since = since
         self.failures: list[LedgerFinding] = []
         self.notes: list[LedgerFinding] = []
+        self._seen: set[LedgerFinding] = set()
         self.entries = 0
         self.frontier = start.frontier
         self.previous = start.previous
@@ -655,7 +690,11 @@ class ChainVerifier:
         self.reapply_from: StoredEntry | None = None
         self.reapply_items: dict[uuid.UUID, JournalErasure] = {}
 
-    # Findings.
+    # Findings. A report holds each finding about an entry once: two of the
+    # same kind with the same fields are one, whatever their detail, so that
+    # a verifier need not match how often another checks the same entry.
+    # Findings without an entry id (a host file, a checkpoint given) are
+    # each their own.
 
     def fail(
         self,
@@ -664,7 +703,7 @@ class ChainVerifier:
         entry: StoredEntry | None = None,
         **fields: Any,
     ) -> None:
-        self.failures.append(_finding(kind, detail, entry, fields))
+        self._add(self.failures, _finding(kind, detail, entry, fields))
 
     def note(
         self,
@@ -673,7 +712,16 @@ class ChainVerifier:
         entry: StoredEntry | None = None,
         **fields: Any,
     ) -> None:
-        self.notes.append(_finding(kind, detail, entry, fields))
+        self._add(self.notes, _finding(kind, detail, entry, fields))
+
+    def _add(self, found: list[LedgerFinding], finding: LedgerFinding) -> None:
+        if finding.entry_id is None:
+            found.append(finding)
+            return
+        key = dataclasses.replace(finding, detail="")
+        if key not in self._seen:
+            self._seen.add(key)
+            found.append(finding)
 
     # Entries.
 
@@ -702,7 +750,8 @@ class ChainVerifier:
         self._sequence(entry)
         self._leaf(entry)
         if body is not None:
-            self._columns(entry, body)
+            if self.check_columns:
+                self._columns(entry, body)
             self._payload(entry, body)
             check = ENTRY_CHECKS.get(entry.type)
             if check is not None:
@@ -802,11 +851,7 @@ class ChainVerifier:
                 ("type", entry.type == value["type"]),
                 ("type_version", entry.type_version == value["type_version"]),
                 ("actor", entry.actor == value["actor"]),
-                (
-                    "declared_at",
-                    body.declared_at is not None
-                    and entry.declared_at == body.declared_at,
-                ),
+                ("declared_at", entry.declared_at == body.declared_at),
                 ("attributes", _same_json(entry.attributes, value["attributes"])),
             )
             if not same
@@ -864,9 +909,7 @@ class ChainVerifier:
             problems.append("has a type_version other than 1")
         if entry.type in WITHOUT_ACTOR and body.value["actor"] is not None:
             problems.append("has an actor")
-        if entry.type in WRITTEN_IN_SQL and (
-            body.declared_at is not None and body.declared_at > entry.appended_at
-        ):
+        if entry.type in WRITTEN_IN_SQL and body.declared_at > entry.appended_at:
             problems.append("was declared after its append time")
         if problems:
             self.fail(

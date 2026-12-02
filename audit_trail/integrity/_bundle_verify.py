@@ -341,6 +341,12 @@ class _Reader:
 
     def lines(self, name: str) -> Iterator[tuple[int, dict[str, Any]]]:
         """``(line number, object)`` of each line of a ``.jsonl`` entry."""
+        for number, _raw, value in self.raw_lines(name):
+            yield number, value
+
+    def raw_lines(self, name: str) -> Iterator[tuple[int, bytes, dict[str, Any]]]:
+        """``(line number, bytes, object)`` of each line of a ``.jsonl``
+        entry, the bytes with their line feed."""
         # ZipExtFile.readline is Python code; a buffered reader's is not.
         with io.BufferedReader(cast(Any, self._archive.open(name)), _BUFFER) as handle:
             digest, size, number = hashlib.sha256(), 0, 0
@@ -350,7 +356,7 @@ class _Reader:
                 size += len(line)
                 if len(line) > MAX_LINE or not line.endswith(b"\n"):
                     raise BundleError(f"{name} line {number}: too long or not ended")
-                yield number, _object(line, _Line(name, number))
+                yield number, line, _object(line, _Line(name, number))
             self.read[name] = (digest.digest(), size)
 
     def data(self, name: str) -> bytes:

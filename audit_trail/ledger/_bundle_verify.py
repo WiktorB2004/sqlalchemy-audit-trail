@@ -47,7 +47,7 @@ from audit_trail.integrity._bundle_verify import (
     _Reader,
     _text,
 )
-from audit_trail.integrity._codec import decode_canonical, parse_rfc3339
+from audit_trail.integrity._codec import decode_canonical
 from audit_trail.integrity._history import KeyHistory, KeyProblem, history_from_mapping
 from audit_trail.integrity._note import NoteError, verify_note
 from audit_trail.integrity._sign import SignatureVerifier
@@ -90,15 +90,16 @@ from audit_trail.ledger._verify import (
     _identity,
     _proven_of,
     _restored_checkpoint,
+    body_entry_id,
     config_of,
     incarnation_start,
     make_report,
     read_body,
+    read_timestamp,
     reapplies,
 )
 
 _MAX_LEVEL = 63
-_NIL = uuid.UUID(int=0)
 
 
 @dataclass(frozen=True)
@@ -208,7 +209,9 @@ def _entry(record: Mapping[str, Any], where: object) -> StoredEntry:
     incarnation = _int(record, "incarnation", where)
     if seq < 1 or incarnation < 1:
         raise BundleError(f"{where}: seq or incarnation is below 1")
-    appended_at = parse_rfc3339(record.get("appended_at"))
+    # Only the exact form: the append time is in the leaf, so a reader that
+    # took another form could rebuild another leaf than a stricter one.
+    appended_at = read_timestamp(record.get("appended_at"))
     if appended_at is None:
         raise BundleError(f"{where}: appended_at is not a timestamp")
     body = _b64(record, "body", where)
@@ -232,11 +235,12 @@ def _entry(record: Mapping[str, Any], where: object) -> StoredEntry:
         raise BundleError(f"{where}: payload groups are not distinct and sorted")
     parsed, _problems = read_body(body)
     if parsed is None:
-        # The run fails the body; the columns are of no use then.
+        # The run fails the body; its findings name the body's id when it
+        # can be read, else the zero UUID.
         return StoredEntry(
             seq,
             incarnation,
-            _NIL,
+            body_entry_id(body),
             "",
             0,
             appended_at,
@@ -254,7 +258,7 @@ def _entry(record: Mapping[str, Any], where: object) -> StoredEntry:
         parsed.entry_id,
         value["type"],
         value["type_version"],
-        parsed.declared_at or appended_at,
+        parsed.declared_at,
         value["actor"],
         appended_at,
         value["attributes"],
@@ -376,6 +380,7 @@ class _Checker(ChainVerifier):
     """The verifier core, keeping the nodes each leaf closes."""
 
     nodes: _Nodes
+    check_columns = False
 
     def closed(self, nodes: list[_merkle.Node]) -> None:
         self.nodes.add(nodes)
@@ -550,18 +555,19 @@ class _Run:
             found[level, index] = digest
         return found
 
-    def _context(self) -> tuple[dict[int, StoredEntry], dict[int, dict[str, Any]]]:
+    def _context(self) -> tuple[dict[int, StoredEntry], dict[int, bytes]]:
+        """The context entries, and the bytes of each line, by ``seq``."""
         entries: dict[int, StoredEntry] = {}
-        records: dict[int, dict[str, Any]] = {}
+        records: dict[int, bytes] = {}
         previous = 0
-        for number, record in self.reader.lines(CONTEXT):
+        for number, raw, record in self.reader.raw_lines(CONTEXT):
             where = _Line(CONTEXT, number)
             entry = _entry(record, where)
             if entry.seq <= previous:
                 raise BundleError(f"{where}: not in seq order")
             previous = entry.seq
             entries[entry.seq] = entry
-            records[entry.seq] = record
+            records[entry.seq] = raw
         return entries, records
 
     def _listed(self) -> tuple[list[_Listed], list[_CheckpointLine]]:
@@ -721,17 +727,25 @@ class _Run:
         self,
         checker: _Checker,
         header: _Header,
-        context: dict[int, dict[str, Any]],
+        context: dict[int, bytes],
     ) -> None:
+        """Feed the entries in scope to the core, up to the first gap: after
+        one, positions in the tree are no longer ``seq``, so the run stops
+        there and ``finish`` reports the gap. The lines after it are still
+        read, for their form and the manifest."""
         previous = header.first - 1
-        for number, record in self.reader.lines(ENTRIES):
+        gap = False
+        for number, raw, record in self.reader.raw_lines(ENTRIES):
             where = _Line(ENTRIES, number)
             entry = _entry(record, where)
             if entry.seq <= previous or entry.seq > header.last:
                 raise BundleError(f"{where}: not in seq order, or outside the scope")
+            gap = gap or entry.seq != previous + 1
             previous = entry.seq
-            if entry.seq in context and context[entry.seq] != record:
+            if entry.seq in context and context[entry.seq] != raw:
                 raise BundleError(f"{where}: differs from its copy in {CONTEXT}")
+            if gap:
+                continue
             if not self.incarnations or self.incarnations[-1][1] != entry.incarnation:
                 self.incarnations.append((entry.seq, entry.incarnation))
             self._watch(entry)
@@ -786,8 +800,9 @@ class _Run:
     ) -> None:
         """Re-applied receipts a ``ledger.restored`` entry in scope announced
         and the scope ends before: the context carries them, outside the
-        tree the bundle shows, so they are counted and noted, not checked."""
-        if not checker.reapply_left:
+        tree the bundle shows, so they are counted and noted, not checked;
+        only when the run read every entry in scope."""
+        if not checker.reapply_left or checker.next_seq != last + 1:
             return
         seq = last
         while checker.reapply_left and reapplies(context.get(seq + 1)):

@@ -1,0 +1,29 @@
+{
+  "description": "MALFORMED_ENTRY: entry 6's declared_at has no fraction digits: not a timestamp, whatever time it names",
+  "bundle": "declared-at-no-fraction.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i1\n6\nuUsyNrVicanzsZxwoZumW1HumsFsMW+l5VKVbiJuibs=\n\n— audit.example/sealer Lyk2KoABlQA6m11nFv8qjqx8gPvUzB5KRWFRqekqtFH1L1O6fPBc5qS5Ubyh2Pbs6EafDoGUbYlXBr9gv5L2ApJ1Mgs=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 6,
+    "failures": [
+      {
+        "kind": "MALFORMED_ENTRY",
+        "seq": 6,
+        "entry_id": "00000000-0000-0000-0000-000000001006"
+      }
+    ],
+    "notes": []
+  }
+}
