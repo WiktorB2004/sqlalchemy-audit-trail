@@ -8,7 +8,7 @@ from typing import Any, NamedTuple
 from uuid import UUID
 
 import pytest
-from sqlalchemy import Engine, insert
+from sqlalchemy import Engine, event, insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session
 
@@ -337,3 +337,121 @@ async def test_unrestricted_skips_the_default(
         shown_async = await aread_all(env, query, async_engine, visibility=UNRESTRICTED)
 
     assert shown_sync == shown_async == expected(ALL)
+
+
+# Groups with hidden entries (`mark_hidden`)
+
+
+def partial(groups: list[Group]) -> set[str | None]:
+    """Labels shown by the groups marked partial."""
+    return {
+        row["object_label"]
+        for group in groups
+        if group.partial
+        for row in group.activities
+    }
+
+
+HIDE_NOTE = Visibility(exclude_object_types={"Note"}, mark_hidden=True)
+
+
+def test_partial_marks_groups_with_hidden_entries(env: Env) -> None:
+    with Session(env.engine) as session:
+        listed = env.trail.query.list_groups(session, visibility=HIDE_NOTE)
+        related = env.trail.query.related(session, CORRELATION, visibility=HIDE_NOTE)
+
+    # Transaction C shows "voided" and hides "note".
+    assert partial(listed.groups) == {"voided"}
+    assert partial(related.groups) == {"voided"}
+
+
+def test_partial_counts_rows_hidden_by_a_null_column(env: Env) -> None:
+    # An allowlist hides a row whose column is NULL: an untyped row next to
+    # "sent" makes transaction B partial.
+    sent = next(row for row in env.activities() if row["object_label"] == "sent")
+    with env.engine.begin() as conn:
+        conn.execute(
+            insert(env.trail.tables.activity).values(
+                transaction_id=sent["transaction_id"],
+                verb="system.noted",
+                severity=Sev.LOW,
+                object_label="untyped note",
+                created_at=sent["created_at"],
+                data={"v": 1, "payload": {}},
+            )
+        )
+    visibility = Visibility(
+        object_types={"Invoice", "Note", "Payment"}, mark_hidden=True
+    )
+
+    with Session(env.engine) as session:
+        page = env.trail.query.list_groups(session, visibility=visibility)
+
+    assert partial(page.groups) == {"sent"}
+
+
+def test_partial_is_off_without_mark_hidden(env: Env) -> None:
+    statements: list[str] = []
+
+    def record(*args: Any) -> None:
+        statements.append(args[2])
+
+    def read(visibility: Visibility) -> tuple[list[Group], int]:
+        statements.clear()
+        event.listen(env.engine, "before_cursor_execute", record)
+        try:
+            with Session(env.engine) as session:
+                page = env.trail.query.list_groups(session, visibility=visibility)
+        finally:
+            event.remove(env.engine, "before_cursor_execute", record)
+        return page.groups, len(statements)
+
+    unmarked, plain = read(Visibility(exclude_object_types={"Note"}))
+    marked, with_marker = read(HIDE_NOTE)
+
+    assert not [group for group in unmarked if group.partial]
+    assert partial(marked) == {"voided"}
+    assert with_marker == plain + 1
+
+
+@pytest.mark.parametrize(
+    ("visibility", "include_children", "expected"),
+    [
+        # "note" targets invoice 1, so it is in scope, and hidden.
+        (HIDE_NOTE, True, {"voided"}),
+        # Without children "note" is out of scope: not counted as hidden.
+        (HIDE_NOTE, False, set()),
+        (Visibility(mark_hidden=True), False, set()),
+        (Visibility(mark_hidden=True), True, set()),
+    ],
+    ids=["hidden child", "child out of scope", "nothing hidden", "children shown"],
+)
+def test_partial_in_object_history_counts_only_its_scope(
+    env: Env,
+    visibility: Visibility,
+    include_children: bool,
+    expected: set[str],
+) -> None:
+    with Session(env.engine) as session:
+        page = env.trail.query.object_history(
+            session,
+            "Invoice",
+            "1",
+            include_children=include_children,
+            visibility=visibility,
+        )
+
+    assert partial(page.groups) == expected
+
+
+def test_partial_follows_a_marking_default(env: Env) -> None:
+    query = AuditQuery(
+        env.trail.tables, list(Sev), visibility=lambda _: Visibility(mark_hidden=True)
+    )
+
+    with Session(env.engine) as session:
+        page = query.list_groups(
+            session, visibility=Visibility(exclude_object_types={"Note"})
+        )
+
+    assert partial(page.groups) == {"voided"}
