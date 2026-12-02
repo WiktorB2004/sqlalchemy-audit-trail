@@ -9,6 +9,8 @@ An audit log collects personal data by design: who did what, from which address,
 
 Retention (see [partitions](partitions.md#retention)) is the last layer: every entry, with its context snapshot, disappears when its partition expires.
 
+The [evidence ledger](ledger.md) erases differently: `ledger.erase()` deletes an entry's payload and appends a receipt, and entries are never retired. See [its erasure section](ledger.md#erasure).
+
 ## Column policies
 
 See [audited models](models.md#column-policies). Column names are not a redaction mechanism: `check_models()` reports columns that look sensitive and have no explicit policy, so each one is a decision.
