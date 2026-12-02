@@ -23,6 +23,12 @@ row audit and write in the same transaction.
 - ``append`` and ``append_many`` append entries on a connection,
   ``acreate_chain``, ``aappend`` and ``aappend_many`` on an
   ``AsyncConnection``.
+- ``verify`` checks a chain from its stored rows and returns a
+  ``LedgerReport``; ``inclusion_proof`` and ``consistency_proof`` serve
+  proofs from the stored nodes, which a client checks against roots it
+  trusts with ``InclusionProof.verify`` and ``ConsistencyProof.verify``.
+  Async forms ``averify``,
+  ``ainclusion_proof`` and ``aconsistency_proof``.
 - ``erase`` deletes an entry's payload through a second definer function
   and appends its receipt, ``ledger.erased``; ``change_config`` replaces a
   chain's config, recorded in ``ledger.config_changed``; ``aerase`` and
@@ -86,6 +92,14 @@ from audit_trail.ledger._migrations import (
     ledger_eraser_grant_statements,
     ledger_grant_statements,
 )
+from audit_trail.ledger._proof import (
+    ConsistencyProof,
+    InclusionProof,
+    aconsistency_proof,
+    ainclusion_proof,
+    consistency_proof,
+    inclusion_proof,
+)
 from audit_trail.ledger._schema import (
     CHAIN_PATTERN,
     GROUP_PATTERN,
@@ -94,6 +108,14 @@ from audit_trail.ledger._schema import (
     LedgerTables,
     build_ledger_tables,
 )
+from audit_trail.ledger._verify import (
+    LedgerFailure,
+    LedgerFinding,
+    LedgerHead,
+    LedgerNote,
+    LedgerReport,
+)
+from audit_trail.ledger._verify_db import averify, verify
 
 __all__ = [
     "CHAIN_PATTERN",
@@ -110,23 +132,34 @@ __all__ = [
     "RECREATED",
     "TYPE_PATTERN",
     "ChainConfig",
+    "ConsistencyProof",
     "Entry",
     "ErasureRefusedError",
     "Head",
+    "InclusionProof",
     "LedgerBusyError",
+    "LedgerFailure",
+    "LedgerFinding",
+    "LedgerHead",
+    "LedgerNote",
+    "LedgerReport",
     "LedgerTables",
     "PendingHead",
     "aappend",
     "aappend_many",
     "achange_config",
+    "aconsistency_proof",
     "acreate_chain",
     "add",
     "aerase",
+    "ainclusion_proof",
     "append",
     "append_many",
     "arecord_maintenance",
+    "averify",
     "build_ledger_tables",
     "change_config",
+    "consistency_proof",
     "create_chain",
     "create_ledger_sql",
     "create_ledger_statements",
@@ -135,8 +168,10 @@ __all__ = [
     "drop_ledger_tables",
     "entry_leaf_hash",
     "erase",
+    "inclusion_proof",
     "leaf_input",
     "ledger_eraser_grant_statements",
     "ledger_grant_statements",
     "record_maintenance",
+    "verify",
 ]
