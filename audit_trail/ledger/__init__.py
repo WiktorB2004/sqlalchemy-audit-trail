@@ -48,6 +48,11 @@ row audit and write in the same transaction.
   checkpoint may commit to the erasure journal of its size
   (``LedgerJournal``, ``erasure_journal``). Async forms
   ``aprepare_checkpoint``, ``arecord_checkpoint`` and ``aerasure_journal``.
+- ``record_restore`` records a database restore from the live app: it
+  appends ``ledger.restored`` with a trusted signed checkpoint, the lost
+  range and the incarnation it explains, and erases again what the
+  checkpoint's journal erased, within the prefix proven shared with it
+  (see ``audit_trail.ledger._restore``). Async form ``arecord_restore``.
 
 The entry body, the leaf input and the tree are described in
 ``audit_trail.ledger._entry``. Types and reason codes starting with
@@ -91,6 +96,7 @@ from audit_trail.ledger._entry import (
     NEW_CLUSTER,
     NEW_TIMELINE,
     RECREATED,
+    RESTORED,
     ChainConfig,
     Entry,
     Head,
@@ -121,6 +127,12 @@ from audit_trail.ledger._proof import (
     ainclusion_proof,
     consistency_proof,
     inclusion_proof,
+)
+from audit_trail.ledger._restore import (
+    RecordedRestore,
+    RestoreRefusedError,
+    arecord_restore,
+    record_restore,
 )
 from audit_trail.ledger._schema import (
     CHAIN_PATTERN,
@@ -153,6 +165,7 @@ __all__ = [
     "NEW_TIMELINE",
     "REASON_CODE_PATTERN",
     "RECREATED",
+    "RESTORED",
     "TYPE_PATTERN",
     "ChainConfig",
     "CheckpointRefusedError",
@@ -174,6 +187,8 @@ __all__ = [
     "PendingHead",
     "PreparedCheckpoint",
     "RecordedCheckpoint",
+    "RecordedRestore",
+    "RestoreRefusedError",
     "aappend",
     "aappend_many",
     "achange_config",
@@ -188,6 +203,7 @@ __all__ = [
     "aprepare_checkpoint",
     "arecord_checkpoint",
     "arecord_maintenance",
+    "arecord_restore",
     "averify",
     "build_ledger_tables",
     "change_config",
@@ -209,5 +225,6 @@ __all__ = [
     "prepare_checkpoint",
     "record_checkpoint",
     "record_maintenance",
+    "record_restore",
     "verify",
 ]

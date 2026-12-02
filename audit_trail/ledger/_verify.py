@@ -63,6 +63,22 @@ What it checks, per entry:
   ``KEY_COMPROMISED``). A checkpoint whose signatures were not checked,
   for want of a verifier or of a signature by a key it knows, is an
   ``UNCHECKED_SIGNATURES`` note.
+  ``ledger.restored`` has exactly the members ``_entry.RESTORED`` lists,
+  and a ``checkpoint`` that reads as a ledger checkpoint
+  (``MALFORMED_ENTRY``). It explains the incarnation it is in, which it
+  starts or restore detection started; its checkpoint names this chain and
+  an earlier incarnation; its restored size is the ``seq`` before the
+  incarnation started, or below the entry when the entry starts it; its
+  lost range is the sizes above it up to the checkpoint's; its proven
+  prefix is the checkpoint whole when the checkpoint is at or below the
+  restored size, else at most the restored size, its root the tree's at
+  that size (a consistency proof from the stored nodes) and its proof
+  leading from there to the checkpoint's root; and the re-applied receipts
+  it counts follow it (``RESTORE_MISMATCH``). Its signatures are checked as
+  a checkpoint's. A re-applied receipt (one with ``reapplies``) is checked
+  as a receipt, but under the config of the history it re-applies, not the
+  current one, and must follow such an entry and stay in its proven
+  prefix (``RECEIPT_MISMATCH``).
   A ``ledger.`` type this version does not know is an ``UNKNOWN_TYPE``
   note.
 
@@ -121,17 +137,24 @@ from audit_trail.ledger._entry import (
     MAINTENANCE,
     NEW_CLUSTER,
     NEW_TIMELINE,
+    REAPPLIES,
     RECREATED,
+    RESTORED,
     ChainConfig,
     entry_leaf_hash,
 )
-from audit_trail.ledger._journal import JournalErasure, LedgerJournal, journal_erasure
+from audit_trail.ledger._journal import (
+    RECEIPT_KEYS,
+    JournalErasure,
+    LedgerJournal,
+    journal_erasure,
+)
 
 CAUSES: frozenset[str] = frozenset({NEW_CLUSTER, RECREATED, NEW_TIMELINE})
 """The causes a ``ledger.incarnation_started`` may give."""
 
 WRITTEN_IN_SQL: frozenset[str] = frozenset(
-    {INCARNATION_STARTED, CLUSTER_CHANGED, MAINTENANCE}
+    {INCARNATION_STARTED, CLUSTER_CHANGED, MAINTENANCE, RESTORED}
 )
 """The package types the functions write themselves: their ``declared_at``
 is the time the function read just before the append read its own, so
@@ -175,6 +198,7 @@ class LedgerFailure(StrEnum):
     BAD_SIGNATURE = "BAD_SIGNATURE"
     KEY_NOT_VALID = "KEY_NOT_VALID"
     KEY_COMPROMISED = "KEY_COMPROMISED"
+    RESTORE_MISMATCH = "RESTORE_MISMATCH"
 
 
 class LedgerNote(StrEnum):
@@ -584,6 +608,11 @@ class ChainVerifier:
         self.erased_by: dict[uuid.UUID, int] = {}
         self.journal: list[JournalErasure] = []
         self.loaded = since is None
+        # The re-applied receipts a ledger.restored entry announced and not
+        # yet seen, the proven prefix they must stay in, and that entry.
+        self.reapply_left = 0
+        self.reapply_proven = 0
+        self.reapply_from: StoredEntry | None = None
 
     # Findings.
 
@@ -618,6 +647,12 @@ class ChainVerifier:
             )
             self.tree_broken = True
         self.next_seq = entry.seq + 1
+        if self.reapply_left and not (
+            entry.type == ERASED
+            and isinstance(entry.attributes, dict)
+            and REAPPLIES in entry.attributes
+        ):
+            self._short_of_receipts()
         body, problems = read_body(entry.body)
         for kind, detail in problems:
             self.fail(kind, detail, entry)
@@ -671,7 +706,7 @@ class ChainVerifier:
                 )
         elif not (
             entry.incarnation == previous.incarnation + 1
-            and entry.type == INCARNATION_STARTED
+            and entry.type in (INCARNATION_STARTED, RESTORED)
         ):
             self.fail(
                 LedgerFailure.INCARNATION_MISMATCH,
@@ -833,8 +868,10 @@ class ChainVerifier:
         target_seq = attributes.get("seq")
         target_incarnation = attributes.get("incarnation")
         reason = attributes.get("reason_code")
+        reapplied = REAPPLIES in attributes
         if (
-            set(attributes) != {"entry_id", "incarnation", "reason_code", "seq"}
+            set(attributes) - {REAPPLIES} != RECEIPT_KEYS
+            or (reapplied and _uuid(attributes[REAPPLIES]) is None)
             or target_id is None
             or not is_int(target_seq)
             or not is_int(target_incarnation)
@@ -866,8 +903,10 @@ class ChainVerifier:
                 problems.append("names another incarnation than its target's")
             if _schema.is_reserved(target.type):
                 problems.append("erases an entry of the package's own")
-            elif self.config is not None and target.type in (
-                self.config.protected_types
+            elif (
+                not reapplied
+                and self.config is not None
+                and target.type in self.config.protected_types
             ):
                 problems.append("erases an entry of a protected type")
             target_body, _problems = read_body(target.body)
@@ -879,7 +918,22 @@ class ChainVerifier:
                 problems.append(
                     f"erases an entry the receipt at seq {first} erased already"
                 )
-        if self.config is None or reason not in self.config.reason_codes:
+        if reapplied:
+            # An erasure of the history a restore lost, checked under the
+            # config of then: only where the ledger.restored entry before it
+            # proved the target is the journal's.
+            if not self.reapply_left:
+                problems.append(
+                    f"re-applies an erasure without a {RESTORED} entry announcing it"
+                )
+            else:
+                self.reapply_left -= 1
+                if target_seq > self.reapply_proven:
+                    problems.append(
+                        "re-applies an erasure outside the proven prefix "
+                        f"(size {self.reapply_proven})"
+                    )
+        elif self.config is None or reason not in self.config.reason_codes:
             problems.append("gives a reason code the chain's config does not allow")
         if problems:
             self.fail(
@@ -1083,6 +1137,100 @@ class ChainVerifier:
             )
         self._signatures(entry, checkpoint)
 
+    def check_restored(self, entry: StoredEntry, body: Body) -> None:
+        attributes = body.value["attributes"]
+        checkpoint = _restored_checkpoint(attributes)
+        proven = _proven_of(attributes.get("proven"))
+        steps = _steps_of(attributes.get("proof"))
+        lost = attributes.get("lost")
+        if checkpoint is None or proven is None or steps is None:
+            self.fail(
+                LedgerFailure.MALFORMED_ENTRY,
+                f"a {RESTORED} entry whose attributes are not a checkpoint, an "
+                "incarnation, a lost range, a proven prefix and its proof, a "
+                "count of re-applied receipts and a restored size",
+                entry,
+            )
+            return
+        restored = attributes["restored_size"]
+        size = checkpoint.size
+        proven_size, proven_root = proven
+        self.reapply_left = attributes["reapplied"]
+        self.reapply_proven = proven_size
+        self.reapply_from = entry
+        problems: list[str] = []
+        _host, chain, named = split_origin(checkpoint.origin)
+        if chain != self.chain:
+            problems.append(f"its checkpoint names chain {chain!r}")
+        if attributes["incarnation"] != entry.incarnation:
+            problems.append(
+                f"explains incarnation {attributes['incarnation']}, not its own, "
+                f"{entry.incarnation}"
+            )
+        if named >= entry.incarnation:
+            problems.append(
+                f"its checkpoint names incarnation {named}, not one from before "
+                "the restore"
+            )
+        starts = self.previous is not None and (
+            self.previous.incarnation != entry.incarnation
+        )
+        if starts:
+            if not 1 <= restored < entry.seq:
+                problems.append(f"names a restored size {restored} not below it")
+        elif entry.incarnation == _schema.FIRST_INCARNATION or (
+            restored != self.incarnation_start - 1
+        ):
+            problems.append(
+                f"names a restored size {restored}, not the size before its "
+                f"incarnation started at seq {self.incarnation_start}"
+            )
+        if lost != ([restored + 1, size] if size > restored else None):
+            problems.append("names another lost range than its sizes give")
+        if size <= restored:
+            if proven != (size, checkpoint.root) or steps:
+                problems.append(
+                    "does not prove its checkpoint whole, at or below the restored size"
+                )
+        elif not proven_size:
+            if steps:
+                problems.append("has a proof but no proven prefix")
+        elif proven_size > restored:
+            problems.append(f"names a proven size {proven_size} above the restored")
+        elif not _proof_leads(proven_size, proven_root, steps, size, checkpoint.root):
+            problems.append(
+                f"has a proof that does not lead from size {proven_size} to its "
+                "checkpoint"
+            )
+        if proven_size and proven_size < entry.seq and not self.tree_broken:
+            new_size = self.frontier.size
+            path = self.source.consistency(proven_size, new_size)
+            if path is None or not _merkle.verify_consistency(
+                proven_size, new_size, proven_root, _merkle.root(self.frontier), path
+            ):
+                problems.append(
+                    f"names a proven root that is not the chain's at size {proven_size}"
+                )
+        if problems:
+            self.fail(
+                LedgerFailure.RESTORE_MISMATCH,
+                "the restore " + "; ".join(problems),
+                entry,
+            )
+        self._signatures(entry, checkpoint)
+        self.explained.add(entry.incarnation)
+
+    def _short_of_receipts(self) -> None:
+        """The ``ledger.restored`` entry announced more re-applied receipts
+        than follow it."""
+        self.fail(
+            LedgerFailure.RESTORE_MISMATCH,
+            f"the restore announces {self.reapply_left} more re-applied receipts "
+            "than follow it",
+            self.reapply_from,
+        )
+        self.reapply_left = 0
+
     def _signatures(self, entry: StoredEntry, checkpoint: LedgerCheckpoint) -> None:
         if self.verifier is None:
             self.note(
@@ -1124,6 +1272,8 @@ class ChainVerifier:
     def finish(self) -> None:
         """Check what needs every entry: the end, the state, the receipts."""
         state = self.state
+        if self.reapply_left:
+            self._short_of_receipts()
         if self.next_seq - 1 < state.size:
             self.fail(
                 LedgerFailure.SEQ_GAP,
@@ -1194,7 +1344,7 @@ class ChainVerifier:
                 self.note(
                     LedgerNote.UNEXPLAINED_INCARNATION,
                     f"incarnation {incarnation} is not explained by a "
-                    f"{MAINTENANCE} entry",
+                    f"{MAINTENANCE} or {RESTORED} entry",
                     seq=seq,
                 )
 
@@ -1218,6 +1368,7 @@ ENTRY_CHECKS: dict[str, EntryCheck] = {
     CLUSTER_CHANGED: ChainVerifier.check_cluster_changed,
     MAINTENANCE: ChainVerifier.check_maintenance,
     CHECKPOINT: ChainVerifier.check_checkpoint,
+    RESTORED: ChainVerifier.check_restored,
 }
 """The checks of the package's own entry types, by type. A ``ledger.`` type
 missing here is an ``UNKNOWN_TYPE`` note."""
@@ -1316,3 +1467,98 @@ def _rule(old: Identity, new: Identity) -> str | None:
     if new_timeline != timeline:
         return NEW_TIMELINE
     return None
+
+
+RESTORED_KEYS = frozenset(
+    {
+        "checkpoint",
+        "incarnation",
+        "lost",
+        "proof",
+        "proven",
+        "reapplied",
+        "restored_size",
+    }
+)
+"""The attributes of a ``ledger.restored`` entry."""
+
+ProofStep = tuple[int, bytes, tuple[bytes, ...]]
+"""A consistency proof step of ``ledger.restored``: new size, root, path."""
+
+
+def _restored_checkpoint(attributes: Mapping[str, Any]) -> LedgerCheckpoint | None:
+    """The checkpoint of ``ledger.restored`` attributes with the right members
+    and number types; ``None`` otherwise."""
+    if set(attributes) != RESTORED_KEYS or not all(
+        is_int(attributes[k]) for k in ("incarnation", "reapplied", "restored_size")
+    ):
+        return None
+    lost = attributes["lost"]
+    if attributes["reapplied"] < 0 or not (
+        lost is None
+        or (isinstance(lost, list) and len(lost) == 2 and all(map(is_int, lost)))
+    ):
+        return None
+    note = attributes["checkpoint"]
+    try:
+        return LedgerCheckpoint.from_note(note) if isinstance(note, str) else None
+    except NoteError:
+        return None
+
+
+def _digest(value: object) -> bytes | None:
+    """32 bytes from canonical base64, or ``None``."""
+    if not isinstance(value, str):
+        return None
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return raw if len(raw) == _merkle.HASH_SIZE and b64(raw) == value else None
+
+
+def _proven_of(value: object) -> tuple[int, bytes] | None:
+    """``(size, root)`` of a proven prefix, ``(0, b"")`` for none (null),
+    ``None`` when malformed."""
+    if value is None:
+        return 0, b""
+    if not isinstance(value, dict) or set(value) != {"root", "size"}:
+        return None
+    root = _digest(value["root"])
+    if root is None or not is_int(value["size"]) or value["size"] < 1:
+        return None
+    return int(value["size"]), root
+
+
+def _steps_of(value: object) -> list[ProofStep] | None:
+    """The proof steps, or ``None`` when malformed."""
+    if not isinstance(value, list):
+        return None
+    steps: list[ProofStep] = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"path", "root", "size"}:
+            return None
+        root = _digest(item["root"])
+        path = item["path"]
+        if root is None or not is_int(item["size"]) or not isinstance(path, list):
+            return None
+        hashes = [_digest(h) for h in path]
+        if any(h is None for h in hashes):
+            return None
+        steps.append((int(item["size"]), root, tuple(h for h in hashes if h)))
+    return steps
+
+
+def _proof_leads(
+    size: int, root: bytes, steps: Sequence[ProofStep], to_size: int, to_root: bytes
+) -> bool:
+    """Whether the steps lead from ``(size, root)`` to ``(to_size, to_root)``."""
+    if not steps or steps[-1][:2] != (to_size, to_root):
+        return False
+    for new_size, new_root, path in steps:
+        if new_size <= size or not _merkle.verify_consistency(
+            size, new_size, root, new_root, list(path)
+        ):
+            return False
+        size, root = new_size, new_root
+    return True
