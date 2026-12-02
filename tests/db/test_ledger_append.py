@@ -354,29 +354,29 @@ def body(**changes: Any) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize(
-    ("bodies", "message"),
-    [
-        pytest.param([body(type="ledger.erased")], "package", id="reserved-type"),
-        pytest.param([body(type="LEDGER.erased")], "package", id="reserved-any-case"),
-        pytest.param([body(extra=1)], "not an entry body", id="extra-key"),
-        pytest.param([body(type_version=0)], "not an entry body", id="version"),
-        pytest.param([body(id="not-a-uuid")], "not an entry body", id="id"),
-        pytest.param(
-            [body(declared_at="2026-12-02T10:00:00Z")],
-            "not an entry body",
-            id="declared-at",
-        ),
-        pytest.param([body(attributes=[1])], "not an entry body", id="attributes"),
-        pytest.param([body(actor=5)], "not an entry body", id="actor"),
-        pytest.param([[1, 2]], "not an entry body", id="not-an-object"),
-        pytest.param(
-            [body(commitments={"name": base64.b64encode(bytes(32)).decode()})],
-            "commitments",
-            id="commitment-without-payload",
-        ),
-    ],
-)
+BAD_BODIES = [
+    pytest.param([body(type="ledger.erased")], "package", id="reserved-type"),
+    pytest.param([body(type="LEDGER.erased")], "package", id="reserved-any-case"),
+    pytest.param([body(extra=1)], "not an entry body", id="extra-key"),
+    pytest.param([body(type_version=0)], "not an entry body", id="version"),
+    pytest.param([body(id="not-a-uuid")], "not an entry body", id="id"),
+    pytest.param(
+        [body(declared_at="2026-12-02T10:00:00Z")],
+        "not an entry body",
+        id="declared-at",
+    ),
+    pytest.param([body(attributes=[1])], "not an entry body", id="attributes"),
+    pytest.param([body(actor=5)], "not an entry body", id="actor"),
+    pytest.param([[1, 2]], "not an entry body", id="not-an-object"),
+    pytest.param(
+        [body(commitments={"name": base64.b64encode(bytes(32)).decode()})],
+        "commitments",
+        id="commitment-without-payload",
+    ),
+]
+
+
+@pytest.mark.parametrize(("bodies", "message"), BAD_BODIES)
 def test_the_append_function_refuses_a_bad_body(
     engine: Engine,
     tables: LedgerTables,
@@ -657,79 +657,77 @@ def padding_bits_set(value: str) -> str:
     return value[:42] + alphabet[last + 1] + "="
 
 
-@pytest.mark.parametrize(
-    ("raw", "payload"),
-    [
-        pytest.param(
-            edited('"type":"note.added"', '"type":"ledger.erased","type":"note.added"'),
-            [],
-            id="type-twice",
+NON_CANONICAL_BODIES = [
+    pytest.param(
+        edited('"type":"note.added"', '"type":"ledger.erased","type":"note.added"'),
+        [],
+        id="type-twice",
+    ),
+    pytest.param(
+        edited('"attributes":{}', '"attributes":{},"type":"ledger.erased"'),
+        [],
+        id="type-hidden-after-attributes",
+    ),
+    pytest.param(
+        b'{"type":"ledger.erased",' + canonical(body())[1:],
+        [],
+        id="type-first-and-last",
+    ),
+    pytest.param(
+        edited('"attributes":{}', '"attributes":{},"actor":"root"'),
+        [],
+        id="actor-twice",
+    ),
+    pytest.param(
+        edited('"attributes":{}', '"attributes":{},"a":1,"a":{}'),
+        [],
+        id="eighth-key",
+    ),
+    pytest.param(
+        edited('"type_version":1', '"type_version":1e0'), [], id="version-1e0"
+    ),
+    pytest.param(
+        edited('"type_version":1', '"type_version":1.0'), [], id="version-1.0"
+    ),
+    pytest.param(
+        edited('"type_version":1', '"type_version":10E-1'), [], id="version-10E-1"
+    ),
+    pytest.param(edited("10:00:00.000000Z", "23:59:60.000000Z"), [], id="leap-second"),
+    pytest.param(edited("10:00:00.000000Z", "24:00:00.000000Z"), [], id="hour-24"),
+    pytest.param(edited('{"actor"', '{ "actor"'), [], id="whitespace"),
+    pytest.param(
+        canonical(body(commitments={"name": GOOD[:20] + "\n" + GOOD[20:]})),
+        ADA,
+        id="commitment-line-break",
+    ),
+    pytest.param(
+        canonical(body(commitments={"name": GOOD[:20] + " " + GOOD[20:]})),
+        ADA,
+        id="commitment-space",
+    ),
+    pytest.param(
+        canonical(body(commitments={"name": padding_bits_set(GOOD)})),
+        ADA,
+        id="commitment-padding-bits",
+    ),
+    pytest.param(
+        canonical(body(commitments={"name": GOOD[:-1]})),
+        ADA,
+        id="commitment-without-padding",
+    ),
+    pytest.param(
+        edited(
+            f'"commitments":{{"name":"{GOOD}"}}',
+            f'"commitments":{{"name":"{GOOD}","name":"{GOOD}"}}',
+            commitments={"name": GOOD},
         ),
-        pytest.param(
-            edited('"attributes":{}', '"attributes":{},"type":"ledger.erased"'),
-            [],
-            id="type-hidden-after-attributes",
-        ),
-        pytest.param(
-            b'{"type":"ledger.erased",' + canonical(body())[1:],
-            [],
-            id="type-first-and-last",
-        ),
-        pytest.param(
-            edited('"attributes":{}', '"attributes":{},"actor":"root"'),
-            [],
-            id="actor-twice",
-        ),
-        pytest.param(
-            edited('"attributes":{}', '"attributes":{},"a":1,"a":{}'),
-            [],
-            id="eighth-key",
-        ),
-        pytest.param(
-            edited('"type_version":1', '"type_version":1e0'), [], id="version-1e0"
-        ),
-        pytest.param(
-            edited('"type_version":1', '"type_version":1.0'), [], id="version-1.0"
-        ),
-        pytest.param(
-            edited('"type_version":1', '"type_version":10E-1'), [], id="version-10E-1"
-        ),
-        pytest.param(
-            edited("10:00:00.000000Z", "23:59:60.000000Z"), [], id="leap-second"
-        ),
-        pytest.param(edited("10:00:00.000000Z", "24:00:00.000000Z"), [], id="hour-24"),
-        pytest.param(edited('{"actor"', '{ "actor"'), [], id="whitespace"),
-        pytest.param(
-            canonical(body(commitments={"name": GOOD[:20] + "\n" + GOOD[20:]})),
-            ADA,
-            id="commitment-line-break",
-        ),
-        pytest.param(
-            canonical(body(commitments={"name": GOOD[:20] + " " + GOOD[20:]})),
-            ADA,
-            id="commitment-space",
-        ),
-        pytest.param(
-            canonical(body(commitments={"name": padding_bits_set(GOOD)})),
-            ADA,
-            id="commitment-padding-bits",
-        ),
-        pytest.param(
-            canonical(body(commitments={"name": GOOD[:-1]})),
-            ADA,
-            id="commitment-without-padding",
-        ),
-        pytest.param(
-            edited(
-                f'"commitments":{{"name":"{GOOD}"}}',
-                f'"commitments":{{"name":"{GOOD}","name":"{GOOD}"}}',
-                commitments={"name": GOOD},
-            ),
-            ADA,
-            id="group-twice",
-        ),
-    ],
-)
+        ADA,
+        id="group-twice",
+    ),
+]
+
+
+@pytest.mark.parametrize(("raw", "payload"), NON_CANONICAL_BODIES)
 def test_the_app_role_cannot_append_a_non_canonical_body(
     engine: Engine,
     tables: LedgerTables,

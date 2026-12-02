@@ -149,11 +149,55 @@ BODY_PATTERN = (
     f'"declared_at":"{_DECLARED_AT}","id":"{_UUID}",'
     f'"type":"{_bare(_schema.TYPE_PATTERN)}","type_version":[1-9][0-9]{{0,8}}[}}]$'
 )
-"""The layout of an entry body's text, as the append function matches it.
+"""The layout of an entry body's text, which the append function checks.
 
 The members are the ones ``encode_entry`` writes, in its order, without
 whitespace. The groups capture the ``attributes`` text and the text inside
-the ``commitments`` braces."""
+the ``commitments`` braces.
+
+The function does not run this pattern: matched with its groups by
+PostgreSQL, it costs about a millisecond a body. It checks the same layout
+in parts, the prefix and the suffix around the attributes, each without
+groups and the suffix without bounded quantifiers, and the bounds as
+lengths. The tests check that both accept the same bodies."""
+
+
+def _unbounded(pattern: str) -> str:
+    """A pattern with each ``{0,n}`` quantifier made ``*``."""
+    return re.sub(r"[{]0,[0-9]+[}]", "*", pattern)
+
+
+_TYPE_LENGTH = 128
+_GROUP_LENGTH = 64
+_COMMITMENT_LENGTH = 44
+_TYPE_VERSION_DIGITS = 9
+assert _schema.TYPE_PATTERN.endswith(f"{{0,{_TYPE_LENGTH - 1}}}$")
+assert _schema.GROUP_PATTERN.endswith(f"{{0,{_GROUP_LENGTH - 1}}}$")
+
+BODY_PREFIX_PATTERN = f'^[{{]"actor":(?:null|{_JSON_STRING}),"attributes":'
+"""What comes before the ``attributes`` value, as ``BODY_PATTERN`` has it.
+
+A JSON string ends at its first unescaped quote, so at most one prefix of a
+text matches."""
+
+BODY_COMMITMENTS_MARK = ',"commitments":{'
+"""The text between the ``attributes`` value and the commitments.
+
+In a body that has the layout, it is the last place this text occurs: the
+part after it holds no other quote followed by ``commitments``. Its quote
+cannot be inside a JSON string, where a quote follows a backslash."""
+
+_COMMITMENT_SHAPE = "[A-Za-z0-9+/]*[AEIMQUYcgkosw048]="
+_MEMBER_SHAPE = f'"{_unbounded(_bare(_schema.GROUP_PATTERN))}":"{_COMMITMENT_SHAPE}"'
+BODY_SUFFIX_PATTERN = (
+    f"^(?:{_MEMBER_SHAPE}(?:,{_MEMBER_SHAPE})*)?[}}],"
+    f'"declared_at":"{_DECLARED_AT}","id":"{_UUID}",'
+    f'"type":"{_unbounded(_bare(_schema.TYPE_PATTERN))}","type_version":[1-9][0-9]*[}}]$'
+)
+"""What follows ``BODY_COMMITMENTS_MARK`` in ``BODY_PATTERN``, with the
+lengths of the group names, commitments, type and type version left to be
+checked apart: at most 64, exactly 44, at most 128 characters and at most 9
+digits."""
 
 _HEAD_COLUMNS = (
     "incarnation integer, seq bigint, leaf_hash bytea, size bigint, root bytea"
@@ -190,7 +234,10 @@ DECLARE
     v_time timestamptz;
     v_time_us bigint;
     v_text text;
-    v_parts text[];
+    v_prefix text;
+    v_suffix text;
+    v_attributes text;
+    v_members text;
     v_body jsonb;
     v_leaf bytea;
     v_hash bytea;
@@ -234,26 +281,52 @@ BEGIN
         v_text := convert_from(p_bodies[v_i], 'UTF8');
         v_body := v_text::jsonb;
         -- The text has the members encode_entry writes, once each, in its
-        -- order: the prefix and the suffix are matched exactly, and what is
-        -- left between them must be the one attributes value. Were other
-        -- members hidden there, wrapping it as the value of a key that is
-        -- not a body key would give an object of more than one key (or the
-        -- body an eighth key).
-        v_parts := regexp_match(v_text, '@body_pattern@');
-        IF v_parts IS NULL THEN
+        -- order (BODY_PATTERN): the prefix and the suffix are matched
+        -- exactly, and what is left between them must be the one attributes
+        -- value. Were other members hidden there, wrapping it as the value
+        -- of a key that is not a body key would give an object of more than
+        -- one key (or the body an eighth key). The suffix starts after the
+        -- last commitments mark, the only place it can start; neither part
+        -- is matched with groups or bounded quantifiers, which make
+        -- PostgreSQL's matcher slow, and the bounds are checked as lengths.
+        v_prefix := substring(v_text FROM '@body_prefix_pattern@');
+        v_suffix := split_part(v_text, '@body_commitments_mark@', -1);
+        -- Without the mark, the suffix is the whole text: too long.
+        IF v_prefix IS NULL
+            OR char_length(v_prefix) + @body_commitments_mark_length@
+                + char_length(v_suffix) > char_length(v_text)
+            OR v_suffix !~ '@body_suffix_pattern@'
+        THEN
             RAISE EXCEPTION 'ledger: body % is not an entry body', v_i
                 USING ERRCODE = '22023';
         END IF;
+        v_attributes := substr(
+            v_text,
+            char_length(v_prefix) + 1,
+            char_length(v_text) - char_length(v_prefix)
+                - @body_commitments_mark_length@ - char_length(v_suffix)
+        );
+        -- No commitment holds a brace: the first one closes them.
+        v_members := split_part(v_suffix, '}', 1);
         IF coalesce(
             jsonb_typeof(v_body -> 'attributes') <> 'object'
             OR (SELECT count(*) FROM jsonb_object_keys(v_body)) <> @body_key_count@
             OR (
                 SELECT count(*)
-                FROM jsonb_object_keys(('{"a":' || v_parts[1] || '}')::jsonb)
+                FROM jsonb_object_keys(('{"a":' || v_attributes || '}')::jsonb)
             ) <> 1
             -- No group committed twice: as many members in the text as keys.
-            OR (SELECT count(*) FROM regexp_matches(v_parts[2], ':', 'g'))
-                <> (SELECT count(*) FROM jsonb_object_keys(v_body -> 'commitments')),
+            OR char_length(v_members) - char_length(replace(v_members, ':', ''))
+                <> (SELECT count(*) FROM jsonb_object_keys(v_body -> 'commitments'))
+            -- The suffix is the end of the text, so these are its values.
+            OR char_length(v_body ->> 'type') > @type_length@
+            OR char_length(v_body ->> 'type_version') > @type_version_digits@
+            OR EXISTS (
+                SELECT
+                FROM jsonb_each_text(v_body -> 'commitments') AS c (key, value)
+                WHERE char_length(c.key) > @group_length@
+                    OR char_length(c.value) <> @commitment_length@
+            ),
             true
         ) THEN
             RAISE EXCEPTION 'ledger: body % is not an entry body', v_i
@@ -838,7 +911,14 @@ def _render(template: str, tables: LedgerTables, fn: str) -> str:
         "precondition_pattern": _schema.PRECONDITION_PATTERN,
         "reserved_prefix": _schema.RESERVED_PREFIX,
         "reserved_length": str(len(_schema.RESERVED_PREFIX)),
-        "body_pattern": BODY_PATTERN,
+        "body_prefix_pattern": BODY_PREFIX_PATTERN,
+        "body_suffix_pattern": BODY_SUFFIX_PATTERN,
+        "body_commitments_mark": BODY_COMMITMENTS_MARK,
+        "body_commitments_mark_length": str(len(BODY_COMMITMENTS_MARK)),
+        "type_length": str(_TYPE_LENGTH),
+        "type_version_digits": str(_TYPE_VERSION_DIGITS),
+        "group_length": str(_GROUP_LENGTH),
+        "commitment_length": str(_COMMITMENT_LENGTH),
         "salt_length": str(SALT_LENGTH),
         "leaf_context": _entry.LEAF_CONTEXT.decode(),
         "commit_context": COMMIT_CONTEXT.decode(),

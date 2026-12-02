@@ -600,7 +600,8 @@ Every ledger call works behind transaction pooling: the chain's lock is a row lo
 
 ### Sizing
 
-- **Appends** to one chain are serialized: each holds the chain's lock from its append to its commit, so a chain's throughput is bound by how long writers hold it. Append last, or use `add()`, which appends at the commit; spread writers over several chains. One `append_many()` call is one statement for any number of entries, and restore detection runs once per call, not per entry.
+- **Appends** to one chain are serialized: each holds the chain's lock from its append to its commit, so a chain's throughput is bound by how long writers hold it. Append last, or use `add()`, which appends at the commit. One `append_many()` call is one statement for any number of entries, and restore detection runs once per call, not per entry.
+- **A chain's ceiling**: on a laptop with a local PostgreSQL 18, one `append_many()` of 5,000 entries took about 1.3 s, some 3,900 entries a second (3,300 with one payload group per entry), Python's encoding included. That is the most one chain takes, however many writers wait on its lock. For more, spread the load over several chains, by tenant or by source say: chains append in parallel, and each is verified and checkpointed on its own.
 - **Storage**: per entry, one entry row (the body, its query columns and the leaf hash), one payload row per group, and on average one 32-byte node: a tree of `n` entries stores fewer than `n` nodes. Nothing is ever deleted but erased payload.
 - **Proofs** read O(log n) stored hashes in one statement.
 - **`verify()`** reads `chunk_rows` entries (2000 by default) per `READ ONLY` transaction. Its memory grows with the number of erasures, not with the chain. Each recorded checkpoint costs one consistency proof from the stored nodes.
