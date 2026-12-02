@@ -723,7 +723,7 @@ Every ledger call works behind transaction pooling: the chain's lock is a row lo
 
 ### Permission errors
 
-A ledger call denied a privilege raises `LedgerPermissionError`, a `PermissionError` whose message is the server's followed by the row of this table that matches it; the driver's error is its `__cause__`. Roll the transaction back, fix the grant and run the call again.
+A ledger call denied a privilege raises `LedgerPermissionError`, whose message is the server's followed by the row of this table that matches it. It is both a `PermissionError` and a SQLAlchemy `ProgrammingError`, so a handler of `ProgrammingError` or `DBAPIError` still catches it; it keeps the driver error's `statement`, `params` and `orig`, and that error is its `__cause__`. Roll the transaction back, fix the grant and run the call again.
 
 | Error | Who may do it | Fix |
 |---|---|---|

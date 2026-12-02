@@ -74,8 +74,9 @@ row audit and write in the same transaction.
   it as ``kit=``.
 
 A call denied a privilege (SQLSTATE 42501) raises
-``LedgerPermissionError``, a ``PermissionError`` whose message says who may
-do it and the grant to run; the driver's error is its ``__cause__``.
+``LedgerPermissionError``, both a ``PermissionError`` and a SQLAlchemy
+``ProgrammingError``, whose message says who may do it and the grant to
+run; the driver's error is its ``__cause__``.
 
 The integrity names a ledger caller needs are re-exported here, so that
 ``audit_trail.ledger`` alone is enough: ``Status``, ``Anchor``,

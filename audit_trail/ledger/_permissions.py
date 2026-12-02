@@ -2,9 +2,10 @@
 
 A role missing a grant gets ``permission denied`` (SQLSTATE 42501) from
 PostgreSQL. ``explains_permissions`` wraps a public call so that the driver
-error comes back as ``LedgerPermissionError``, whose message adds who may
-do what was denied and how to fix it. The hints are ``HINTS``, which a test
-checks against the "Permission errors" table of ``docs/guides/ledger.md``.
+error comes back as ``LedgerPermissionError``, still a SQLAlchemy
+``ProgrammingError``, whose message adds who may do what was denied and how
+to fix it. The hints are ``HINTS``, which a test checks against the
+"Permission errors" table of ``docs/guides/ledger.md``.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, ParamSpec, TypeVar, cast
 
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, ProgrammingError
 
 from audit_trail import _pg
 from audit_trail.ledger import _schema
@@ -35,15 +36,77 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
-class LedgerPermissionError(PermissionError):
+class LedgerPermissionError(PermissionError, ProgrammingError):
     """A ledger call was denied a privilege (SQLSTATE 42501).
+
+    It is both a ``PermissionError`` and a SQLAlchemy ``ProgrammingError``
+    (so a ``DBAPIError``): code that caught the driver's error around a
+    ledger call still catches it. It keeps that error's ``statement``,
+    ``params`` and ``orig``, and the error is its ``__cause__``.
 
     The message is the server's, followed by who may do what was denied and
     the fix, as in the "Permission errors" table of the ledger guide; for
     an object the table does not list, it points at that table. The
-    driver's error is the ``__cause__``. The transaction is aborted: roll
-    it back.
+    transaction is aborted: roll it back.
     """
+
+    def __init__(
+        self,
+        message: str,
+        statement: str | None,
+        params: Any,
+        orig: BaseException,
+        hide_parameters: bool = False,
+        connection_invalidated: bool = False,
+        code: str | None = None,
+        ismulti: bool | None = None,
+    ) -> None:
+        ProgrammingError.__init__(
+            self,
+            statement,
+            params,
+            orig,
+            hide_parameters=hide_parameters,
+            connection_invalidated=connection_invalidated,
+            code=code,
+            ismulti=ismulti,
+        )
+        self.args = (message,)
+
+    @classmethod
+    def wrap(cls, exc: DBAPIError) -> LedgerPermissionError:
+        """The error for a driver error of SQLSTATE 42501, explained."""
+        error = cls(
+            explain(exc),
+            exc.statement,
+            exc.params,
+            exc.orig if exc.orig is not None else exc,
+            hide_parameters=exc.hide_parameters,
+            connection_invalidated=exc.connection_invalidated,
+            code=exc.__dict__.get("code"),
+            ismulti=exc.ismulti,
+        )
+        error.detail = list(exc.detail)
+        return error
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (
+            self.__class__,
+            (
+                self.args[0],
+                self.statement,
+                self.params,
+                self.orig,
+                self.hide_parameters,
+                self.connection_invalidated,
+                self.__dict__.get("code"),
+                self.ismulti,
+            ),
+            {"detail": self.detail},
+        )
 
 
 @dataclass(frozen=True)
@@ -157,7 +220,7 @@ def permission_errors() -> Iterator[None]:
     except DBAPIError as exc:
         if not _pg.is_sqlstate(exc, INSUFFICIENT_PRIVILEGE):
             raise
-        raise LedgerPermissionError(explain(exc)) from exc
+        raise LedgerPermissionError.wrap(exc) from exc
 
 
 def explains_permissions(call: Callable[_P, _R]) -> Callable[_P, _R]:

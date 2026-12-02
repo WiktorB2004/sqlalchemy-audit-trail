@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pickle
 import re
 from pathlib import Path
 from typing import Any
@@ -191,3 +192,37 @@ def test_the_asyncpg_adapter_gives_the_message_of_its_cause() -> None:
         permission_errors(),
     ):
         raise _driver_error(orig)
+
+
+def test_the_error_is_still_the_sqlalchemy_error() -> None:
+    orig = _Orig("42501", "permission denied for function audit_ledger_append")
+    error = _driver_error(orig, "SELECT audit_ledger_append(%(chain)s)")
+    error.params = {"chain": "box-1"}
+    try:
+        with permission_errors():
+            raise error
+    except DBAPIError as caught:
+        raised = caught
+    assert isinstance(raised, ledger.LedgerPermissionError)
+    assert isinstance(raised, PermissionError)
+    assert isinstance(raised, ProgrammingError)
+    assert raised.statement == "SELECT audit_ledger_append(%(chain)s)"
+    assert raised.params == {"chain": "box-1"}
+    assert raised.orig is orig
+    assert raised.__cause__ is error
+    assert str(raised) == (
+        "permission denied for function audit_ledger_append. "
+        "Who may do it: the application role. "
+        "Fix: run ledger_grant_statements() for the role, as the owner. " + GUIDE
+    )
+
+
+def test_the_error_pickles() -> None:
+    error = ledger.LedgerPermissionError(
+        "denied. " + GUIDE, "SELECT 1", {"a": 1}, Exception("denied"), code="f405"
+    )
+    copy = pickle.loads(pickle.dumps(error))
+    assert type(copy) is ledger.LedgerPermissionError
+    assert str(copy) == str(error)
+    assert (copy.statement, copy.params, copy.code) == ("SELECT 1", {"a": 1}, "f405")
+    assert str(copy.orig) == "denied"

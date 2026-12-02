@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 from sqlalchemy import Connection, Engine, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from audit_trail import ledger
@@ -87,6 +87,26 @@ def test_appending_needs_the_application_grant(
         "Who may do it: the application role. "
         "Fix: run ledger_grant_statements() for the role, as the owner."
     )
+
+
+def test_a_handler_of_the_sqlalchemy_error_still_catches_it(
+    engine: Engine, tables: LedgerTables, make_role: Callable[[Grant], str]
+) -> None:
+    role = make_role(ledger.ledger_reader_grant_statements)
+    with engine.connect() as conn:
+        conn.execute(text(f'SET LOCAL ROLE "{role}"'))
+        try:
+            ledger.append(conn, tables, CHAIN, Entry("note.a"))
+        except ProgrammingError as caught:
+            error = caught
+        else:
+            pytest.fail("the append was not denied")
+        conn.rollback()
+    assert isinstance(error, ledger.LedgerPermissionError)
+    assert error.statement is not None
+    assert "audit_ledger_append" in error.statement
+    assert error.orig is not None
+    assert getattr(error.orig, "sqlstate", None) == "42501"
 
 
 def test_erasing_needs_the_eraser_grant(
