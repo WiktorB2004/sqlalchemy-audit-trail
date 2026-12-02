@@ -55,6 +55,7 @@ from audit_trail.ledger._entry import (
     INCARNATION_STARTED,
     REAPPLIES,
     RESTORED,
+    UPGRADE_CONFIRMED,
     ChainConfig,
     entry_leaf_hash,
 )
@@ -237,6 +238,18 @@ class Chain:
             attributes[REAPPLIES] = str(reapplies)
         self.add(ERASED, attributes, **options)
 
+    def confirm(self, seq: int) -> None:
+        """Append ``ledger.upgrade_confirmed`` naming the entry at ``seq``."""
+        target = self.entries[seq - 1]
+        self.add(
+            UPGRADE_CONFIRMED,
+            {
+                "entry_id": str(target.entry_id),
+                "incarnation": target.incarnation,
+                "seq": seq,
+            },
+        )
+
 
 def base(*, erase: bool = False, host: Mapping[str, bytes] = HOST) -> Chain:
     """The chain most vectors start from: a config, two notes with payload,
@@ -327,7 +340,7 @@ def entries_of(
     context: dict[int, StoredEntry] = {}
     pairs: list[tuple[int, int]] = []
     for entry in scope:
-        if entry.type == ERASED:
+        if entry.type in (ERASED, UPGRADE_CONFIRMED):
             target = entry.attributes["seq"]
             context[target] = by_seq[target]
         if entry.type == CHECKPOINT:
@@ -357,6 +370,8 @@ def entries_of(
             first <= e.attributes["seq"] <= last
             or (e.seq <= announced and REAPPLIES in e.attributes)
         ):
+            context[e.seq] = e
+        if e.type == UPGRADE_CONFIRMED and first <= e.attributes["seq"] <= last:
             context[e.seq] = e
     below = {c.size for _s, _q, c in listed if c.size < start}
     for size in below:
@@ -955,11 +970,67 @@ def vectors() -> list[Vector]:
         },
     )
     add(
-        "cluster-changed",
-        "CLUSTER_CHANGED: a pg_upgrade recorded at seq 2",
+        "unconfirmed-upgrade",
+        "CLUSTER_CHANGED, UNCONFIRMED_UPGRADE: a pg_upgrade recorded at seq 2 "
+        "that no ledger.upgrade_confirmed entry confirms",
         bundle(entries_of(upgraded, hosts={})),
-        [N.CLUSTER_CHANGED],
+        [N.CLUSTER_CHANGED, N.UNCONFIRMED_UPGRADE],
         Options(checkpoints=[note_of(upgraded.checkpoint(2))]),
+    )
+    confirmed = dataclasses.replace(
+        upgraded, entries=list(upgraded.entries), nodes=dict(upgraded.nodes)
+    )
+    confirmed.confirm(2)
+    add(
+        "cluster-changed",
+        "CLUSTER_CHANGED: a pg_upgrade recorded at seq 2, confirmed by the "
+        "ledger.upgrade_confirmed entry at seq 3",
+        bundle(entries_of(confirmed, hosts={})),
+        [N.CLUSTER_CHANGED],
+        Options(checkpoints=[note_of(confirmed.checkpoint(3))]),
+    )
+    add(
+        "upgrade-confirmed-range",
+        "VALID: entry 3 alone, the ledger.upgrade_confirmed entry; the "
+        "ledger.cluster_changed entry it names, before the scope, is in "
+        "context.jsonl",
+        bundle(entries_of(confirmed, first=3, hosts={})),
+        options=Options(checkpoints=[note_of(confirmed.checkpoint(3))]),
+    )
+    add(
+        "upgrade-confirmed-after-scope",
+        "CLUSTER_CHANGED, OUT_OF_SCOPE: entries 1 and 2; the "
+        "ledger.upgrade_confirmed entry at seq 3, after the scope, in "
+        "context.jsonl, confirms the cluster change at seq 2 as a note",
+        bundle(entries_of(confirmed, last=2, hosts={})),
+        [N.CLUSTER_CHANGED, N.OUT_OF_SCOPE],
+        Options(checkpoints=[note_of(confirmed.checkpoint(2))]),
+    )
+    twice = dataclasses.replace(
+        confirmed, entries=list(confirmed.entries), nodes=dict(confirmed.nodes)
+    )
+    twice.confirm(2)
+    add(
+        "upgrade-confirmed-twice",
+        "CLUSTER_CHANGED, MALFORMED_ENTRY: the ledger.upgrade_confirmed entry "
+        "at seq 4 confirms the cluster change at seq 2 a second time",
+        bundle(entries_of(twice, hosts={})),
+        [N.CLUSTER_CHANGED, F.MALFORMED_ENTRY],
+        Options(checkpoints=[note_of(twice.checkpoint(4))]),
+    )
+    elsewhere = dataclasses.replace(
+        upgraded, entries=list(upgraded.entries), nodes=dict(upgraded.nodes)
+    )
+    elsewhere.confirm(1)
+    add(
+        "upgrade-confirmed-elsewhere",
+        "MALFORMED_ENTRY, CLUSTER_CHANGED, UNCONFIRMED_UPGRADE: the "
+        "ledger.upgrade_confirmed entry at seq 3 names entry 1, the "
+        "ledger.chain_started, so the cluster change at seq 2 stays "
+        "unconfirmed",
+        bundle(entries_of(elsewhere, hosts={})),
+        [F.MALFORMED_ENTRY, N.CLUSTER_CHANGED, N.UNCONFIRMED_UPGRADE],
+        Options(checkpoints=[note_of(elsewhere.checkpoint(3))]),
     )
     future = Chain()
     future.add(CHAIN_STARTED, CONFIG.as_dict())

@@ -161,12 +161,35 @@ def test_record_maintenance_checks_before_the_database(
         )
 
 
+@pytest.mark.parametrize(
+    ("chain", "seq", "actor", "error"),
+    [
+        ("box 1", 2, None, ValueError),
+        ("box-1", 0, None, ValueError),
+        ("box-1", -1, None, ValueError),
+        ("box-1", True, None, ValueError),
+        ("box-1", 2.0, None, ValueError),
+        ("box-1", "2", None, ValueError),
+        ("box-1", 2, 3, TypeError),
+        ("box-1", 2, "\x00", ValueError),
+        ("box-1", 2, "\ud800", ValueError),
+    ],
+)
+def test_confirm_upgrade_checks_before_the_database(
+    chain: str, seq: Any, actor: Any, error: type[Exception]
+) -> None:
+    tables = ledger.build_ledger_tables()
+    with pytest.raises(error):
+        ledger.confirm_upgrade(cast(Connection, None), tables, chain, seq, actor=actor)
+
+
 def test_the_functions_write_the_package_types_and_detect_before_the_lock() -> None:
     tables = ledger.build_ledger_tables(schema="ev")
     sql = ledger.create_ledger_sql(tables)
     for kind in (
         ledger.INCARNATION_STARTED,
         ledger.CLUSTER_CHANGED,
+        ledger.UPGRADE_CONFIRMED,
         ledger.MAINTENANCE,
     ):
         assert f"'{kind}'" in sql
@@ -217,7 +240,7 @@ def test_the_functions_run_as_definer_with_a_fixed_search_path() -> None:
     tables = ledger.build_ledger_tables(schema="ev")
     statements = ledger.create_ledger_statements(tables)
     functions = [s for s in statements if s.startswith("CREATE OR REPLACE FUNCTION")]
-    assert len(functions) == 11
+    assert len(functions) == 12
     for function in functions:
         assert "SECURITY DEFINER" in function
         assert "SET search_path = pg_catalog, pg_temp" in function
@@ -247,6 +270,8 @@ def test_the_functions_run_as_definer_with_a_fixed_search_path() -> None:
         "bytea, text) FROM PUBLIC",
         "REVOKE ALL ON FUNCTION ev.audit_ledger_record_restore(text, text, text, "
         "bigint, bigint, bytea, text, text) FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION ev.audit_ledger_confirm_upgrade(text, bigint, "
+        "text) FROM PUBLIC",
     ]
     assert all("IF NOT EXISTS" in s for s in statements if s.startswith("CREATE TABLE"))
     assert ledger.create_ledger_sql(tables).count(";\n") >= len(statements)
@@ -265,6 +290,8 @@ REVOKES = [
     'text, text) FROM "app user"',
     "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_record_restore(text, text, text, "
     'bigint, bigint, bytea, text, text) FROM "app user"',
+    "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_confirm_upgrade(text, bigint, "
+    'text) FROM "app user"',
 ]
 TABLES = (
     "ev.audit_ledger_state, ev.audit_ledger_entry, ev.audit_ledger_payload, "

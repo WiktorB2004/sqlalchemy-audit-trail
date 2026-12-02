@@ -356,6 +356,7 @@ def test_the_app_role_appends_across_a_restore_but_calls_nothing_else(
         f'SELECT * FROM "{schema}".audit_ledger_cluster_identity()',
         f"SELECT * FROM \"{schema}\".audit_ledger_record_maintenance('{CHAIN}', "
         "'UPGRADE', NULL)",
+        f"SELECT * FROM \"{schema}\".audit_ledger_confirm_upgrade('{CHAIN}', 4, NULL)",
     ]
     with engine.connect() as conn:
         conn.execute(text(f'SET LOCAL ROLE "{app_role}"'))
@@ -367,8 +368,13 @@ def test_the_app_role_appends_across_a_restore_but_calls_nothing_else(
                 conn.begin_nested(),
             ):
                 conn.execute(text(statement))
-        with pytest.raises(ProgrammingError, match="permission denied"):
+        with (
+            pytest.raises(ProgrammingError, match="permission denied"),
+            conn.begin_nested(),
+        ):
             ledger.record_maintenance(conn, tables, CHAIN, "UPGRADE")
+        with pytest.raises(ProgrammingError, match="permission denied"):
+            ledger.confirm_upgrade(conn, tables, CHAIN, 4)
         conn.rollback()
 
 
@@ -473,3 +479,121 @@ async def test_arecord_maintenance(
     assert (head.incarnation, head.seq) == (1, 4)
     with engine.connect() as conn:
         check_tree(conn, tables, CHAIN, {4: head})
+
+
+# --- confirming an upgrade --------------------------------------------------
+
+UPGRADED = replace(OLD, system_identifier=NEW_SYSTEM, server_major=18)
+
+
+@pytest.fixture
+def upgraded(engine: Engine, tables: LedgerTables, chain: list[Head]) -> list[Head]:
+    """The chain after a pg_upgrade: ``ledger.cluster_changed`` at seq 4."""
+    with engine.begin() as conn:
+        observe(conn, tables, UPGRADED)
+        heads = ledger.append_many(conn, tables, CHAIN, notes(1))
+        assert rows(conn, tables)[3].type == ledger.CLUSTER_CHANGED
+    return [*chain, *heads]
+
+
+def test_confirm_upgrade_names_the_cluster_change(
+    engine: Engine, tables: LedgerTables, upgraded: list[Head]
+) -> None:
+    with engine.begin() as conn:
+        head = ledger.confirm_upgrade(conn, tables, CHAIN, 4, actor="ops")
+    assert (head.incarnation, head.seq) == (1, 6)
+    with engine.connect() as conn:
+        written = rows(conn, tables)
+        check_tree(conn, tables, CHAIN, {6: head})
+    changed, confirmed = written[3], written[5]
+    assert confirmed.type == ledger.UPGRADE_CONFIRMED
+    assert confirmed.attributes == {
+        "entry_id": str(changed.entry_id),
+        "incarnation": 1,
+        "seq": 4,
+    }
+    assert confirmed.actor == "ops"
+    assert confirmed.declared_at <= confirmed.appended_at
+
+
+@pytest.mark.parametrize(
+    ("seq", "error"),
+    [
+        pytest.param(2, "is note.added, not ledger.cluster_changed", id="other-type"),
+        pytest.param(1, "is ledger.chain_started", id="package-type"),
+        pytest.param(99, "no entry at seq 99", id="missing"),
+    ],
+)
+def test_confirm_upgrade_refuses_an_entry_that_is_not_a_cluster_change(
+    engine: Engine, tables: LedgerTables, upgraded: list[Head], seq: int, error: str
+) -> None:
+    with engine.connect() as conn:
+        with pytest.raises(ValueError, match=error), conn.begin_nested():
+            ledger.confirm_upgrade(conn, tables, CHAIN, seq)
+        # The function refuses it too.
+        with pytest.raises(DBAPIError, match=error):
+            conn.execute(
+                text(
+                    f'SELECT * FROM "{tables.schema}".audit_ledger_confirm_upgrade('
+                    "CAST(:chain AS text), CAST(:seq AS bigint), NULL)"
+                ),
+                {"chain": CHAIN, "seq": seq},
+            )
+
+
+def test_confirm_upgrade_refuses_a_second_confirmation(
+    engine: Engine, tables: LedgerTables, upgraded: list[Head]
+) -> None:
+    with engine.begin() as conn:
+        ledger.confirm_upgrade(conn, tables, CHAIN, 4)
+    with engine.connect() as conn, pytest.raises(ValueError, match="confirmed already"):
+        ledger.confirm_upgrade(conn, tables, CHAIN, 4)
+    with engine.connect() as conn:
+        assert len(rows(conn, tables)) == 6
+
+
+def test_confirm_upgrade_detects_first(
+    engine: Engine, tables: LedgerTables, chain: list[Head]
+) -> None:
+    # The confirming call sees the upgrade itself: it writes the cluster
+    # change first, then confirms it.
+    with engine.begin() as conn:
+        observe(conn, tables, UPGRADED)
+        head = ledger.confirm_upgrade(conn, tables, CHAIN, 4)
+    assert head.seq == 5
+    with engine.connect() as conn:
+        assert [r.type for r in rows(conn, tables)[3:]] == [
+            ledger.CLUSTER_CHANGED,
+            ledger.UPGRADE_CONFIRMED,
+        ]
+
+
+def test_confirm_upgrade_refuses_an_unknown_chain(
+    engine: Engine, tables: LedgerTables
+) -> None:
+    with engine.connect() as conn, pytest.raises(ValueError, match="no chain named"):
+        ledger.confirm_upgrade(conn, tables, "nope", 4)
+
+
+def test_confirm_upgrade_takes_a_lock_timeout(
+    engine: Engine, tables: LedgerTables, upgraded: list[Head]
+) -> None:
+    with engine.connect() as holder, engine.connect() as waiter:
+        ledger.append(holder, tables, CHAIN, Entry("note.added"))
+        with pytest.raises(ledger.LedgerBusyError):
+            ledger.confirm_upgrade(waiter, tables, CHAIN, 4, lock_timeout="100ms")
+        waiter.rollback()
+        holder.rollback()
+
+
+async def test_aconfirm_upgrade(
+    async_engine: AsyncEngine,
+    engine: Engine,
+    tables: LedgerTables,
+    upgraded: list[Head],
+) -> None:
+    async with async_engine.begin() as conn:
+        head = await ledger.aconfirm_upgrade(conn, tables, CHAIN, 4, actor="admin")
+    assert (head.incarnation, head.seq) == (1, 6)
+    with engine.connect() as conn:
+        check_tree(conn, tables, CHAIN, {6: head})

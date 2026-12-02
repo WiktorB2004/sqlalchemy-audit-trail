@@ -31,7 +31,8 @@ What it checks, per entry:
 - The package's own entries, by type (``ENTRY_CHECKS``), in the formats of
   ``_entry``. Each has no commitments and ``type_version`` 1; those the
   functions write (``ledger.incarnation_started``,
-  ``ledger.cluster_changed``, ``ledger.maintenance``) were declared in
+  ``ledger.cluster_changed``, ``ledger.maintenance``,
+  ``ledger.upgrade_confirmed`` and the others) were declared in
   the call that appended them, so not after their append time, the first
   two with a null actor (``MALFORMED_ENTRY``).
   A receipt (``ledger.erased``) has exactly ``entry_id``, ``incarnation``,
@@ -45,7 +46,12 @@ What it checks, per entry:
   ``ledger.incarnation_started`` has exactly ``cause``, ``from`` and ``to``,
   two cluster identities whose difference gives that cause by the rules of
   restore detection; ``ledger.cluster_changed`` has ``from`` and ``to``
-  that show a ``pg_upgrade``, and is a ``CLUSTER_CHANGED`` note.
+  that show a ``pg_upgrade``, and is a ``CLUSTER_CHANGED`` note; one that
+  no ``ledger.upgrade_confirmed`` later in the run names is also an
+  ``UNCONFIRMED_UPGRADE`` note at the end. ``ledger.upgrade_confirmed`` has
+  exactly ``entry_id``, ``incarnation`` and ``seq``, of an earlier
+  ``ledger.cluster_changed`` read from the source, as a receipt's target
+  is, that no earlier confirmation in the run named (``MALFORMED_ENTRY``).
   ``ledger.maintenance`` has exactly ``incarnation``, the one it was
   appended in, and a ``reason`` code; it explains that incarnation, and an
   incarnation it does not explain is an ``UNEXPLAINED_INCARNATION`` note.
@@ -169,6 +175,7 @@ from audit_trail.ledger._entry import (
     REAPPLIES,
     RECREATED,
     RESTORED,
+    UPGRADE_CONFIRMED,
     ChainConfig,
     entry_leaf_hash,
 )
@@ -183,7 +190,14 @@ CAUSES: frozenset[str] = frozenset({NEW_CLUSTER, RECREATED, NEW_TIMELINE})
 """The causes a ``ledger.incarnation_started`` may give."""
 
 WRITTEN_IN_SQL: frozenset[str] = frozenset(
-    {INCARNATION_STARTED, CLUSTER_CHANGED, MAINTENANCE, BUNDLE_MANIFEST, RESTORED}
+    {
+        INCARNATION_STARTED,
+        CLUSTER_CHANGED,
+        MAINTENANCE,
+        BUNDLE_MANIFEST,
+        RESTORED,
+        UPGRADE_CONFIRMED,
+    }
 )
 """The package types the functions write themselves: their ``declared_at``
 is the time the function read just before the append read its own, so
@@ -197,6 +211,9 @@ IDENTITY_KEYS: frozenset[str] = frozenset(
 )
 """The members of a cluster identity in ``ledger.incarnation_started`` and
 ``ledger.cluster_changed``."""
+
+UPGRADE_KEYS: frozenset[str] = frozenset({"entry_id", "incarnation", "seq"})
+"""The attributes of a ``ledger.upgrade_confirmed`` entry."""
 
 _GROUP = re.compile(_schema.GROUP_PATTERN)
 _TYPE = re.compile(_schema.TYPE_PATTERN)
@@ -239,6 +256,7 @@ class LedgerNote(StrEnum):
     ERASED = "ERASED"
     UNEXPLAINED_INCARNATION = "UNEXPLAINED_INCARNATION"
     CLUSTER_CHANGED = "CLUSTER_CHANGED"
+    UNCONFIRMED_UPGRADE = "UNCONFIRMED_UPGRADE"
     UNKNOWN_TYPE = "UNKNOWN_TYPE"
     UNCHECKED_SIGNATURES = "UNCHECKED_SIGNATURES"
     OUT_OF_SCOPE = "OUT_OF_SCOPE"
@@ -688,6 +706,11 @@ class ChainVerifier:
         self.require_signatures = require_signatures
         self.incarnation_start = start.incarnation_start
         self.identity = start.identity
+        # The ledger.cluster_changed entries of the run no confirmation
+        # named yet, by entry id: their seq. And the entries a confirmation
+        # named, by entry id: the seq of that confirmation.
+        self.unconfirmed: dict[uuid.UUID, int] = {}
+        self.confirmed: dict[uuid.UUID, int] = {}
         # The receipts read so far, by the entry they erase (its first
         # receipt's seq), and as journal items. Memory grows with the
         # number of erasures only. A run after an earlier head reads the
@@ -1148,6 +1171,49 @@ class ChainVerifier:
             "against the newest external anchor",
             entry,
         )
+        self.unconfirmed.setdefault(entry.entry_id, entry.seq)
+
+    def check_upgrade_confirmed(self, entry: StoredEntry, body: Body) -> None:
+        attributes = body.value["attributes"]
+        target_id = _uuid(attributes.get("entry_id"))
+        target_seq = attributes.get("seq")
+        target_incarnation = attributes.get("incarnation")
+        if (
+            set(attributes) != UPGRADE_KEYS
+            or target_id is None
+            or not is_int(target_seq)
+            or not is_int(target_incarnation)
+        ):
+            self.fail(
+                LedgerFailure.MALFORMED_ENTRY,
+                f"a {UPGRADE_CONFIRMED} entry whose attributes are not the "
+                f"entry_id, incarnation and seq of a {CLUSTER_CHANGED} entry",
+                entry,
+            )
+            return
+        # As a receipt's target: read from the source, also in the run.
+        target = self.source.entry(target_seq) if 1 <= target_seq < entry.seq else None
+        problem = None
+        if target is None:
+            problem = f"names no earlier entry at seq {target_seq}"
+        elif target.type != CLUSTER_CHANGED:
+            problem = f"names an entry that is not a {CLUSTER_CHANGED}"
+        elif (target.entry_id, target.incarnation) != (target_id, target_incarnation):
+            problem = "names another entry id or incarnation than the one at its seq"
+        elif target_id in self.confirmed:
+            problem = (
+                "confirms a cluster change the entry at seq "
+                f"{self.confirmed[target_id]} confirmed already"
+            )
+        if problem is not None:
+            self.fail(
+                LedgerFailure.MALFORMED_ENTRY,
+                f"a {UPGRADE_CONFIRMED} entry that {problem}",
+                entry,
+            )
+            return
+        self.confirmed[target_id] = entry.seq
+        self.unconfirmed.pop(target_id, None)
 
     def check_maintenance(self, entry: StoredEntry, body: Body) -> None:
         attributes = body.value["attributes"]
@@ -1571,6 +1637,16 @@ class ChainVerifier:
                     f"{MAINTENANCE} or {RESTORED} entry",
                     seq=seq,
                 )
+        for target_id, seq in self.unconfirmed.items():
+            self.note(
+                LedgerNote.UNCONFIRMED_UPGRADE,
+                f"no {UPGRADE_CONFIRMED} entry confirms this cluster change: "
+                "restore detection cannot tell a pg_upgrade from a data-only "
+                "restore of an older dump into a newer cluster; check the chain "
+                "against a checkpoint taken before the upgrade, then confirm it",
+                seq=seq,
+                entry_id=target_id,
+            )
 
     def report(self) -> LedgerReport:
         """The report, after ``finish``."""
@@ -1594,6 +1670,7 @@ ENTRY_CHECKS: dict[str, EntryCheck] = {
     CHECKPOINT: ChainVerifier.check_checkpoint,
     BUNDLE_MANIFEST: ChainVerifier.check_bundle_manifest,
     RESTORED: ChainVerifier.check_restored,
+    UPGRADE_CONFIRMED: ChainVerifier.check_upgrade_confirmed,
 }
 """The checks of the package's own entry types, by type. A ``ledger.`` type
 missing here is an ``UNKNOWN_TYPE`` note."""

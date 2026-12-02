@@ -42,7 +42,7 @@ from audit_trail.ledger import (
 )
 from audit_trail.ledger._bundle_verify import kinds_not_reported
 from audit_trail.ledger._entry import encode_entry
-from tests.db.test_ledger_incarnations import OLD, observe
+from tests.db.test_ledger_incarnations import OLD, UPGRADED, observe
 from tests.db.test_ledger_verify import entry_at, erase, forge, rebuild
 
 CHAIN = "box-1"
@@ -286,6 +286,68 @@ def test_a_range_ending_before_an_erasure_notes_the_later_receipt(
 def entry_id(engine: Engine, tables: LedgerTables, seq: int) -> Any:
     with engine.connect() as conn:
         return entry_at(conn, tables, seq).entry_id
+
+
+def upgrade(engine: Engine, tables: LedgerTables, *, confirm: bool) -> None:
+    """A pg_upgrade after the chain: ``ledger.cluster_changed`` at 20, a note
+    at 21, the confirmation at 22 when ``confirm``, and a note after it."""
+    with engine.begin() as conn:
+        observe(conn, tables, UPGRADED)
+        ledger.append(conn, tables, CHAIN, Entry("note.added"))
+        assert entry_at(conn, tables, 20).type == ledger.CLUSTER_CHANGED
+        if confirm:
+            assert ledger.confirm_upgrade(conn, tables, CHAIN, 20).seq == 22
+        ledger.append(conn, tables, CHAIN, Entry("note.added"))
+
+
+def test_an_unconfirmed_upgrade_is_noted_in_a_bundle(
+    engine: Engine, tables: LedgerTables, chain: None
+) -> None:
+    upgrade(engine, tables, confirm=False)
+    report = check(export(engine, tables))
+    assert report.status is Status.VALID_WITH_NOTES, report.failures
+    (note,) = [n for n in report.notes if n.kind is LedgerNote.UNCONFIRMED_UPGRADE]
+    assert (note.seq, note.entry_id) == (20, entry_id(engine, tables, 20))
+    same(report, run(engine, tables))
+
+
+@pytest.mark.parametrize(
+    ("first", "last", "expected"),
+    [
+        pytest.param(
+            1,
+            23,
+            {LedgerNote.ERASED, LedgerNote.CLUSTER_CHANGED},
+            id="whole",
+        ),
+        pytest.param(
+            16,
+            21,
+            {LedgerNote.CLUSTER_CHANGED, LedgerNote.OUT_OF_SCOPE},
+            id="confirmed-after-scope",
+        ),
+        pytest.param(22, 23, set(), id="change-before-scope"),
+    ],
+)
+def test_a_confirmed_upgrade_in_a_bundle(
+    engine: Engine,
+    tables: LedgerTables,
+    chain: None,
+    first: int,
+    last: int,
+    expected: set[Any],
+) -> None:
+    upgrade(engine, tables, confirm=True)
+    report = check(export(engine, tables, scope=EntryRange(first, last)))
+    assert not report.failures, report.failures
+    assert (
+        kinds(report) - {LedgerNote.UNANCHORED, LedgerNote.UNANCHORED_TAIL} == expected
+    ), report.notes
+    if first == 1:
+        same(report, run(engine, tables))
+    if LedgerNote.OUT_OF_SCOPE in expected:
+        (note,) = [n for n in report.notes if n.kind is LedgerNote.OUT_OF_SCOPE]
+        assert (note.seq, note.entry_id) == (20, entry_id(engine, tables, 20))
 
 
 def test_a_range_needs_a_trusted_checkpoint_to_be_anchored(

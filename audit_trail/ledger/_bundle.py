@@ -17,10 +17,12 @@ the ledger's own entries, specified in ``docs/spec/ledger-v1.md``:
     in ``seq`` order, as entry records: before the scope, the entry before
     it, the newest config, incarnation, ``ledger.restored`` and identity
     entries, every ``ledger.erased`` receipt, and the entries at the size of
-    checkpoints below the scope; the entries the receipts in scope erase;
-    the receipts after the scope that erase an entry in it, and the
-    re-applied receipts a ``ledger.restored`` entry in scope announced that
-    follow the scope.
+    checkpoints below the scope; the entries the receipts and the
+    ``ledger.upgrade_confirmed`` entries in scope name; the receipts after
+    the scope that erase an entry in it, the re-applied receipts a
+    ``ledger.restored`` entry in scope announced that follow the scope, and
+    the ``ledger.upgrade_confirmed`` entries after the scope that confirm a
+    cluster change in it.
 ``nodes.jsonl``
     Stored hashes of the tree before the scope: the frontier at its start,
     and the nodes the inclusion proofs of the context entries before it and
@@ -88,6 +90,7 @@ from audit_trail.ledger._entry import (
     INCARNATION_STARTED,
     REAPPLIES,
     RESTORED,
+    UPGRADE_CONFIRMED,
     Head,
 )
 from audit_trail.ledger._proof import needed
@@ -497,7 +500,7 @@ def _see(entry: StoredEntry, start: int, seen: _Seen) -> None:
     assert seen.key_ids is not None
     seen.entries += 1
     attributes = entry.attributes if isinstance(entry.attributes, dict) else {}
-    if entry.type == ERASED:
+    if entry.type in (ERASED, UPGRADE_CONFIRMED):
         target = attributes.get("seq")
         if is_int(target) and 1 <= target < entry.seq:
             seen.targets.add(target)
@@ -718,6 +721,22 @@ def _context(
             receipt.seq <= announced and REAPPLIES in attributes
         ):
             add(receipt)
+    # The confirmations after the scope of a cluster change in it.
+    for confirmation in read_of_type_after(
+        conn,
+        tables,
+        chain,
+        UPGRADE_CONFIRMED,
+        after=last,
+        chunk_rows=job.chunk_rows,
+        own=own,
+    ):
+        attributes = (
+            confirmation.attributes if isinstance(confirmation.attributes, dict) else {}
+        )
+        target = attributes.get("seq")
+        if is_int(target) and first <= target <= last:
+            add(confirmation)
     return [found[seq] for seq in sorted(found)]
 
 
