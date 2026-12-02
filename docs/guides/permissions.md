@@ -99,6 +99,7 @@ with owner_engine.begin() as conn:
     for statement in (
         *ledger.ledger_grant_statements(tables, "app_user"),
         *ledger.ledger_eraser_grant_statements(tables, "ledger_eraser"),
+        *ledger.ledger_reader_grant_statements(tables, "ledger_verifier"),
     ):
         conn.execute(text(statement))
 ```
@@ -108,8 +109,9 @@ with owner_engine.begin() as conn:
 | the owner (`audit_maintenance`) | everything: `create_chain()`, `change_config()`, `record_maintenance()`, `record_restore()`, and what the others may | (owner of the tables and functions) |
 | `app_user`, with `ledger_grant_statements()` | `append()`, `append_many()`, `add()`, `record_checkpoint()`, `record_bundle_manifest()`, and every read: `verify()`, proofs, `prepare_checkpoint()`, `erasure_journal()`, `export_bundle()` | insert, update or delete rows; write a `ledger.` entry other than a checkpoint or bundle manifest; erase; create a chain or change its config |
 | `ledger_eraser`, with `ledger_eraser_grant_statements()` | `erase()` | append, record a checkpoint, delete payload rows itself, change the config |
+| `ledger_verifier`, with `ledger_reader_grant_statements()` | every read: `verify()`, proofs, `prepare_checkpoint()`, `erasure_journal()`, `export_bundle()` | append, `add()`, record a checkpoint or a bundle manifest, erase, create a chain or change its config, insert, update or delete rows |
 
-`ledger_grant_statements(tables, "app_user", erase=True)` lets the application erase instead of a separate role. Both helpers revoke `EXECUTE` on the functions the role must not call, and every privilege on the five tables before they grant `SELECT`, in case `ALTER DEFAULT PRIVILEGES` granted them. A read-only verifier needs only `USAGE` on the schema and `SELECT` on the five `audit_ledger_*` tables.
+`ledger_grant_statements(tables, "app_user", erase=True)` lets the application erase instead of a separate role. All three helpers revoke `EXECUTE` on the functions the role must not call, and every privilege on the five tables before they grant `SELECT`, in case `ALTER DEFAULT PRIVILEGES` granted them. A read-only verifier or auditor needs only `USAGE` on the schema and `SELECT` on the five `audit_ledger_*` tables: give it what `ledger_reader_grant_statements()` lists, which also revokes `EXECUTE` on every ledger function.
 
 ## Using two roles from Python
 

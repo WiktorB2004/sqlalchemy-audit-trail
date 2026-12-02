@@ -1657,6 +1657,28 @@ def signature_problem(
     return None
 
 
+def trust_problem(
+    checkpoint: LedgerCheckpoint,
+    verifier: SignatureVerifier | None,
+    key_history: KeyHistory | None,
+    *,
+    require_signatures: bool,
+) -> tuple[LedgerFailure, str] | None:
+    """Why a trusted checkpoint given to a verifier may not be used: it is
+    unsigned and signatures are required (``BAD_SIGNATURE``), or its
+    signatures do not verify under ``verifier`` (``signature_problem``).
+    ``None`` when it may: an unsigned one is taken on the caller's word
+    unless signatures are required, and a signed one is checked only given
+    a ``verifier``."""
+    if not checkpoint.signatures:
+        if require_signatures:
+            return LedgerFailure.BAD_SIGNATURE, "an unsigned checkpoint"
+        return None
+    if verifier is None:
+        return None
+    return signature_problem(checkpoint, verifier, key_history)
+
+
 def read_checkpoints(checkpoints: Iterable[object]) -> list[LedgerCheckpoint]:
     """Trusted checkpoints given as ``LedgerCheckpoint`` objects or note
     texts.

@@ -80,6 +80,8 @@ with owner_engine.begin() as conn:
         conn.execute(text(statement))
 ```
 
+A **read-only role**, for a verifier or an auditor, gets what `ledger_reader_grant_statements(tables, role)` lists: `USAGE` on the schema and `SELECT` on the five tables, and nothing else. That is enough for `verify()`, the proofs, `prepare_checkpoint()`, `erasure_journal()` and `export_bundle()`, which only read; it cannot append, record a checkpoint or a bundle manifest, erase, create a chain or write a row. Like the other helpers, its statements first revoke `EXECUTE` on every ledger function and every privilege on the tables, which default privileges may have granted.
+
 Creating a chain, changing its config, recording maintenance and recording a restore stay with the owner. The [roles page](permissions.md#the-evidence-ledger) sums up who may do what.
 
 ### READ COMMITTED
@@ -475,7 +477,9 @@ It reads the state row first and checks the chain up to the size it names, so it
 
 The `LedgerReport` has a `status` (`VALID`, `VALID_WITH_NOTES` or `FAILED`), the `head` (`chain`, `incarnation`, `size`, `root`), and `failures` and `notes`, each a `LedgerFinding` with a `kind`, a `detail` sentence, and the `seq` and `entry_id` it concerns. A finding never holds a stored value or a salt. The kinds and when each is raised are listed in the [spec's findings table](../spec/ledger-v1.md#findings).
 
-Without `verifier`, each recorded checkpoint is an `UNCHECKED_SIGNATURES` note. With one, a signature of a known key must verify, inside its window. The checkpoint of a `ledger.restored` entry is what its re-applied erasures are trusted through: given `verifier`, an unsigned one fails with `RESTORE_MISMATCH`, since `record_restore()` never records one; given both `verifier` and `key_history`, so does one that no known key signed; `verify_bundle(require_signatures=True)` and `--require-signatures` fail it too.
+Without `verifier`, each recorded checkpoint is an `UNCHECKED_SIGNATURES` note. With one, a signature of a known key must verify, inside its window. The checkpoint of a `ledger.restored` entry is what its re-applied erasures are trusted through: given `verifier`, an unsigned one fails with `RESTORE_MISMATCH`, since `record_restore()` never records one; given both `verifier` and `key_history`, so does one that no known key signed; `verify(require_signatures=True)`, `verify_bundle(require_signatures=True)` and `--require-signatures` fail it too.
+
+**Requiring signatures.** `verify(require_signatures=True)` (and `averify()`) means what it means for `verify_bundle()`: every checkpoint the run relies on must carry a valid signature of a key `verifier` knows, inside its window of `key_history`. An unsigned checkpoint given as `checkpoints=` fails with `BAD_SIGNATURE` and is not used, and a `ledger.restored` entry whose checkpoint no known key signed fails with `RESTORE_MISMATCH`. A recorded `ledger.checkpoint` entry is not relied on, since the application role can record unsigned ones: without a signature of a known key it stays an `UNCHECKED_SIGNATURES` note. It needs `verifier`, and raises `ValueError` without one.
 
 **Catching up.** `verify(since=report)` takes an earlier report without failures and reads only the entries after its head, after checking that the head is still a head of the stored tree (`TRUNCATED` or `CHAIN_MISMATCH` otherwise). Keep running full verifications on a schedule, and catch up between them:
 
@@ -512,7 +516,7 @@ if report.status is Status.FAILED or report.anchor is not Anchor.ANCHORED:
 ```
 
 - Each checkpoint, a `LedgerCheckpoint` or its note text, must name this chain and a head of the stored tree in the incarnation its origin names, checked by the stored frontier of its size and a consistency proof from the stored nodes: a chain shorter than one fails with `TRUNCATED`, another root or incarnation at its size with `CHAIN_MISMATCH`.
-- With `verifier`, a signed checkpoint must verify (`BAD_SIGNATURE`, `UNKNOWN_KEY`), each key inside its window of `key_history` (`KEY_NOT_VALID`, `KEY_COMPROMISED`), or it is not used. An unsigned one is taken on your word: you gave it.
+- With `verifier`, a signed checkpoint must verify (`BAD_SIGNATURE`, `UNKNOWN_KEY`), each key inside its window of `key_history` (`KEY_NOT_VALID`, `KEY_COMPROMISED`), or it is not used. An unsigned one is taken on your word, you gave it, unless `require_signatures=True`: then it fails with `BAD_SIGNATURE` and is not used.
 - `report.anchor` is `ANCHORED` when one matched, else `UNANCHORED`; the entries after the largest one that matched are an `UNANCHORED_TAIL` note, to be covered by the next checkpoint.
 - It works with `since=` too: the checkpoints are checked against the stored tree, whatever the run reads.
 

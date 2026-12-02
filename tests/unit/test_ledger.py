@@ -313,6 +313,20 @@ def test_grants() -> None:
         'GRANT SELECT ON ev.audit_ledger_entry TO "app user"',
         "GRANT EXECUTE " + ERASE.format("TO"),
     ]
+    assert ledger.ledger_reader_grant_statements(tables, "app user") == [
+        *REVOKES,
+        "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_append(text, bytea[], "
+        'integer[], text[], bytea[], bytea[]) FROM "app user"',
+        "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_record_checkpoint(text, "
+        'bytea) FROM "app user"',
+        "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_record_bundle_manifest("
+        'text, bytea, text) FROM "app user"',
+        "REVOKE EXECUTE " + ERASE.format("FROM"),
+        *GRANTS[:3],
+    ]
+    reader = ledger.ledger_reader_grant_statements(tables, "app user")
+    revoked = [s for s in reader if s.startswith("REVOKE EXECUTE")]
+    assert len(revoked) == len(ledger._migrations._FUNCTIONS)
 
 
 def test_erase_and_change_config_check_their_arguments_first() -> None:
