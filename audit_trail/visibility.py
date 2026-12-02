@@ -3,7 +3,9 @@
 A ``Visibility`` holds row rules and field rules. The row rules (allowlists,
 exclusions and per-type verb rules) become one SQL condition on
 ``audit_activity``, so paging and counts only ever see the rows the caller
-may see. The field rules name values to hide in the rows that are shown.
+may see. The field rules name values to hide in the rows that are shown:
+they are masked in Python after the rows are read and compacted, and never
+written back.
 
 ``narrow`` combines two of them into one that shows only what both show.
 ``UNRESTRICTED`` is the ``Visibility`` that restricts nothing, and
@@ -12,16 +14,23 @@ may see. The field rules name values to hide in the rows that are shown.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 from sqlalchemy import ColumnElement, and_, or_, true
 
-from audit_trail.query import _check_collection, _member_of
+from audit_trail.diff import MASKED
+from audit_trail.query import AccessCount, _check_collection, _member_of
 
 if TYPE_CHECKING:
     from sqlalchemy import ColumnClause, Table
+
+    from audit_trail._compaction import ActivityRow, FieldChange
+    from audit_trail.context import ContextSnapshot
+    from audit_trail.query import TransactionHeader
+    from audit_trail.serialization import JSONValue
 
 __all__ = ["UNRESTRICTED", "TypeRule", "Visibility"]
 
@@ -97,6 +106,24 @@ class Visibility:
 
     ``types`` adds rules for single object types (see ``TypeRule``). A type
     without a rule gets only the global rules.
+
+    The field rules mask values in what a read returns, after compaction, so
+    compaction still works on the real values:
+
+    - A hidden field (``hidden_fields``, or the ``hidden_fields`` of the
+      entry's type rule) keeps its key in ``data.changes`` and
+      ``data.payload``, and each of its non-null values becomes ``MASKED``
+      (``"[hidden]"``): both sides of ``[old, new]`` and every id of a
+      relationship change. ``None`` stays ``None``; a redacted, erased or
+      hashed value is masked like any other. An update whose fields are all
+      hidden is still shown.
+    - A hidden header field is ``None`` on ``TransactionHeader`` and listed
+      in its ``masked``, and is left out of each entry's ``data.context``.
+      ``actor_id`` and ``scope_id`` also become ``MASKED`` in each entry's
+      column of that name (when not ``None``), and ``correlation_id`` becomes
+      ``None`` in it. ``meta`` hides all of ``meta``, ``meta.<key>`` one key
+      of it. With ``actor_id`` hidden, ``access_summary`` returns a single
+      count over all actors.
 
     Attributes:
         object_types: Allowed ``object_type`` values.
@@ -271,3 +298,100 @@ def _check_header_field(name: str) -> None:
     raise ValueError(
         f"hidden_header_fields: {name!r} is not a header field, 'meta' or 'meta.<key>'"
     )
+
+
+def _mask_activity(row: ActivityRow, visibility: Visibility) -> ActivityRow:
+    # A copy of `row` with the values `visibility` hides masked; `row` and
+    # the values it shares with other rows are left as they are.
+    fields = frozenset(visibility.hidden_fields)
+    object_type = row["object_type"]
+    rule = None if object_type is None else visibility.types.get(object_type)
+    if rule is not None:
+        fields |= frozenset(rule.hidden_fields)
+    header = frozenset(visibility.hidden_header_fields)
+    if not fields and not header:
+        return row
+    masked = row.copy()
+    data = row["data"].copy()
+    if "changes" in data:
+        data["changes"] = {
+            key: _mask_change(change) if key in fields else change
+            for key, change in data["changes"].items()
+        }
+    if "payload" in data:
+        data["payload"] = {
+            key: _mask_value(value) if key in fields else value
+            for key, value in data["payload"].items()
+        }
+    if "context" in data:
+        data["context"] = _mask_context(data["context"], header)
+    masked["data"] = data
+    if "actor_id" in header:
+        masked["actor_id"] = _mask_value(row["actor_id"])
+    if "scope_id" in header:
+        masked["scope_id"] = _mask_value(row["scope_id"])
+    if "correlation_id" in header:
+        masked["correlation_id"] = None
+    return masked
+
+
+def _mask_header(
+    header: TransactionHeader, visibility: Visibility
+) -> TransactionHeader:
+    # A copy of `header` with the fields `visibility` hides set to None.
+    hidden = frozenset(visibility.hidden_header_fields)
+    if not hidden:
+        return header
+    changes: dict[str, Any] = dict.fromkeys(hidden & _HEADER_FIELDS)
+    if header.meta is not None and "meta" not in hidden:
+        changes["meta"] = _without_keys(header.meta, hidden)
+    return dataclasses.replace(header, masked=hidden, **changes)
+
+
+def _mask_counts(
+    counts: list[AccessCount], visibility: Visibility
+) -> list[AccessCount]:
+    # One count over all actors when `visibility` hides `actor_id`.
+    if "actor_id" not in visibility.hidden_header_fields or not counts:
+        return counts
+    anyone = any(count.actor_id is not None for count in counts)
+    return [
+        AccessCount(
+            actor_id=MASKED if anyone else None,
+            entries=sum(count.entries for count in counts),
+            first_at=min(count.first_at for count in counts),
+            last_at=max(count.last_at for count in counts),
+        )
+    ]
+
+
+def _mask_change(change: FieldChange) -> FieldChange:
+    if isinstance(change, list):
+        return [_mask_value(value) for value in change]
+    return {
+        "added": [MASKED for _ in change["added"]],
+        "removed": [MASKED for _ in change["removed"]],
+    }
+
+
+def _mask_value(value: JSONValue) -> str | None:
+    return None if value is None else MASKED
+
+
+def _mask_context(context: ContextSnapshot, hidden: frozenset[str]) -> ContextSnapshot:
+    # The snapshot's keys are header field names; `actor_id`, `scope_id`
+    # and `correlation_id` are columns, never in the snapshot.
+    kept: dict[str, object] = {
+        key: value for key, value in context.items() if key not in hidden
+    }
+    meta = kept.get("meta")
+    if isinstance(meta, dict):
+        kept["meta"] = _without_keys(meta, hidden)
+    return cast("ContextSnapshot", kept)
+
+
+def _without_keys(meta: dict[str, Any], hidden: frozenset[str]) -> dict[str, Any]:
+    # `meta` without the keys hidden as `meta.<key>`.
+    return {
+        key: value for key, value in meta.items() if _META_PREFIX + key not in hidden
+    }
