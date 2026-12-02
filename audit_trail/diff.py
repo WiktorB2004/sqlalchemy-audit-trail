@@ -61,6 +61,10 @@ UNKNOWN = "<unknown>"
 ERASED = "[erased]"
 """Stored by ``scrub`` in place of a non-null value."""
 
+MASKED = "[hidden]"
+"""Returned by a read in place of a non-null value that the caller's
+``Visibility`` hides; never stored."""
+
 SNAPSHOT_INFO_KEY = "audit_trail.snapshot"
 """``InstanceState.info`` key holding the ``snapshot_on_load`` copies."""
 
