@@ -1,0 +1,339 @@
+# Visibility
+
+Not every user of your application should see the whole audit log. A support agent may see who changed an invoice, but not its IBAN. A customer may see the history of their own invoices, but not which employee made each change, and nothing of another tenant.
+
+A `Visibility` says what one caller may see. The library knows nothing about your users or roles: you map them to a `Visibility` once, and every read applies it.
+
+A `Visibility` has two kinds of rules:
+
+- **Row rules** decide which entries are shown: allowed object types, verbs and scopes, exclusions, and rules per object type. They become one SQL condition, so paging and counts only ever see the rows the caller may see.
+- **Field rules** decide which values are hidden in the entries that are shown: fields of a change, and header fields such as the actor or the client's address. Hidden values are masked after the rows are read. Nothing is written back.
+
+Visibility is a filter in the library, not in the database. See [limitations](#limitations).
+
+## A complete example
+
+A FastAPI application with four roles: admins see everything, managers see their own tenant, support agents see their tenant without IBANs or client addresses, and customers see only invoices of their tenant, without IBANs, internal notes or who made each change. The full file is `examples/visibility_fastapi.py`; it is run by the test suite.
+
+Your roles and users, as you already have them:
+
+<!-- fmt: off -->
+```python
+--8<-- "examples/visibility_fastapi.py:roles"
+```
+<!-- fmt: on -->
+
+The audited model. Field rules that belong to one model can live on it, per role (see [rules on models](#rules-on-models)):
+
+<!-- fmt: off -->
+```python
+--8<-- "examples/visibility_fastapi.py:models"
+```
+<!-- fmt: on -->
+
+The default visibility, set once on `AuditTrail`. `by_actor_type` picks a `Visibility` by the caller's actor type, which here is the user's role:
+
+<!-- fmt: off -->
+```python
+--8<-- "examples/visibility_fastapi.py:setup"
+```
+<!-- fmt: on -->
+
+- `UNRESTRICTED` and `Visibility()` both show everything.
+- `same_scope=True` narrows every role to the caller's `scope_id`, here the tenant. `unscoped` lists the roles it leaves alone, so admins see every tenant and managers only their own.
+- A role that is not in the mapping, and a request without a user (actor type `"anonymous"`), see nothing.
+
+After authentication, record the user with `set_actor`. The role becomes the actor type and the tenant the scope (see the [FastAPI guide](fastapi.md#the-actor)):
+
+<!-- fmt: off -->
+```python
+--8<-- "examples/visibility_fastapi.py:auth"
+```
+<!-- fmt: on -->
+
+Reads need no `visibility` argument. Each read resolves the default for the current request:
+
+<!-- fmt: off -->
+```python
+--8<-- "examples/visibility_fastapi.py:reads"
+```
+<!-- fmt: on -->
+
+`ada` (manager) creates `INV-1` with an IBAN, `bob` (support) adds an internal note, and `ada` sends the invoice. The oldest group of `GET /invoices/1/history` then looks like this to each user:
+
+As `ada` (manager) or `root` (admin):
+
+```json
+{"actor_id": "1", "actor_label": "ada@acme.test", "hidden": [], "partial": false,
+ "entries": [{"verb": "entity.created", "actor_id": "1",
+              "changes": {"id": [null, 1], "iban": [null, "DE89"], "total": [null, "120.00"],
+                          "number": [null, "INV-1"], "status": [null, "draft"],
+                          "internal_note": [null, null]}}]}
+```
+
+As `bob` (support), the IBAN is masked and the client's address and user agent are hidden:
+
+```json
+{"actor_id": "1", "actor_label": "ada@acme.test", "hidden": ["remote_addr", "user_agent"], "partial": false,
+ "entries": [{"verb": "entity.created", "actor_id": "1",
+              "changes": {"id": [null, 1], "iban": [null, "[hidden]"], "total": [null, "120.00"],
+                          "number": [null, "INV-1"], "status": [null, "draft"],
+                          "internal_note": [null, null]}}]}
+```
+
+As `carol` (customer), the actor is hidden too. `bob`'s update is still listed, with the note masked: `{"internal_note": [null, "[hidden]"]}`.
+
+```json
+{"actor_id": null, "actor_label": null,
+ "hidden": ["actor_id", "actor_label", "remote_addr", "user_agent"], "partial": false,
+ "entries": [{"verb": "entity.created", "actor_id": "[hidden]",
+              "changes": {"id": [null, 1], "iban": [null, "[hidden]"], "total": [null, "120.00"],
+                          "number": [null, "INV-1"], "status": [null, "draft"],
+                          "internal_note": [null, null]}}]}
+```
+
+As `dan`, a manager of another tenant, the history is empty.
+
+## Choosing a visibility per caller
+
+`by_actor_type(mapping, *, default=Visibility.NOTHING, same_scope=False, unscoped=(), models=None)` builds the resolver:
+
+- `mapping` maps an actor type to its `Visibility`. `StrEnum` members match their value, so `UserRole.SUPPORT` and `"support"` are the same key.
+- An actor type that is not in `mapping` gets `default`, which shows nothing unless you give another one. A warning is logged on `audit_trail.visibility` the first time each such actor type is seen.
+- `same_scope=True` narrows each `Visibility` to `scope_ids={ctx.scope_id}`. A context without a `scope_id` then sees nothing. Actor types in `unscoped` are left as they are, for example admins who see every tenant.
+- `models` adds the rules declared on your models (see [rules on models](#rules-on-models)).
+
+The actor type is what `by_actor_type` reads, and it is also stored on every entry the caller writes. If you would rather keep one actor type such as `"user"` for all users, write your own resolver. It is any function from `AuditContext` to `Visibility`:
+
+```python
+from audit_trail import AuditContext, AuditTrail, Visibility
+
+RULES = {
+    UserRole.MANAGER: Visibility(),
+    UserRole.SUPPORT: Visibility(hidden_fields={"iban"}),
+}
+
+
+def visibility(ctx: AuditContext) -> Visibility:
+    user = cached_user(ctx.actor_id)  # your own lookup; keep it cheap
+    if user is None:
+        return Visibility.NOTHING
+    return RULES.get(user.role, Visibility.NOTHING).narrow(
+        Visibility(scope_ids={user.tenant_id})
+    )
+
+
+audit = AuditTrail(engine, visibility=visibility)
+```
+
+The resolver is called once at the start of each read, with the context of the read's session: a context bound with `audit.bind`, else `context_provider()`, else the active `audit.context(...)` block or request context, else an anonymous `AuditContext()`. An async read calls it before it leaves your task, so context variables are seen. It must return a `Visibility`, or the read raises `TypeError`. If it raises, the read fails; it never falls back to showing everything.
+
+## Row rules
+
+| Field | Shows entries |
+|---|---|
+| `object_types` | on these object types |
+| `verbs` | with these verbs |
+| `scope_ids` | in these scopes |
+| `exclude_object_types` | not on these object types |
+| `exclude_verbs` | without these verbs |
+| `types` | that also pass the rule for their object type (see [below](#rules-per-object-type)) |
+
+```python
+from audit_trail import Visibility
+
+Visibility(
+    scope_ids={"acme"},
+    exclude_object_types={"ApiKey"},
+    exclude_verbs={"entity.deleted"},
+)
+```
+
+- `object_types`, `verbs` and `scope_ids` are allowlists. `None` means no restriction; an empty set allows nothing. A `NULL` column never passes an allowlist that is set: with `scope_ids={"acme"}`, entries without a scope are hidden.
+- The exclusions hide rows whose column is one of their values. They never hide a row whose column is `NULL`.
+- Pass sets, not a single string: `verbs="entity.created"` raises `TypeError`.
+
+A hidden entry is hidden everywhere: `list_groups` does not list a transaction unless one of its entries is visible, a group shows only its visible entries, and `get` returns `None` for a hidden entry, the same as for a missing one.
+
+## Rules per object type
+
+`types` maps an object type to a `TypeRule(verbs=None, exclude_verbs=(), hidden_fields=())`. It applies on top of the global rules and can only hide more:
+
+```python
+from audit_trail import TypeRule, Visibility
+
+Visibility(
+    types={
+        "Invoice": TypeRule(
+            verbs={"entity.created", "entity.updated", "billing.invoice_sent"},
+            hidden_fields={"iban"},
+        ),
+        "User": TypeRule(exclude_verbs={"user.logged_in"}),
+    },
+)
+```
+
+- `verbs` is an allowlist for that type. A verb added later stays hidden until you allow it. `None` means no restriction; an empty set hides every entry of the type.
+- `exclude_verbs` hides these verbs of the type.
+- `hidden_fields` masks these fields in the type's changes and event payloads.
+
+A type without a rule gets only the global rules.
+
+## Rules on models
+
+Field and verb rules that belong to one model can live on the model, in `AuditOptions(visibility={actor_type: TypeRule(...)})`. `by_actor_type(..., models=Base)` adds them to that actor type's `types` for the model's object type:
+
+```python
+from audit_trail import Audited, AuditOptions, TypeRule, Visibility, by_actor_type
+
+
+class Invoice(Base, Audited):
+    __tablename__ = "invoice"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    iban: Mapped[str | None]
+
+    __audit__ = AuditOptions(
+        visibility={
+            UserRole.SUPPORT: TypeRule(hidden_fields={"iban"}),
+            UserRole.CUSTOMER: TypeRule(exclude_verbs={"entity.deleted"}),
+        },
+    )
+
+
+visibility = by_actor_type(
+    {UserRole.SUPPORT: Visibility(), UserRole.CUSTOMER: Visibility()},
+    models=Base,
+)
+```
+
+- `models` takes a declarative base, a registry, or a sequence of them when your models live in several.
+- The object type is the one the model's entries are written with: `AuditOptions.object_type`, or the class name.
+- A model's rules are those of every `__audit__` up its class hierarchy, combined. A subclass with its own `__audit__` keeps its bases' rules.
+- Model rules only hide more. They also narrow an actor type mapped to `UNRESTRICTED`. An actor type named only on a model is not in the mapping, so it still gets `default`.
+- The models are read on the first read, not when the resolver is built, so the order of imports does not matter. They are read again when a registry gains mappers.
+- Every hidden field must be an audited column or a tracked collection relationship of the model. A field that is not, also in the mapping's `types` rules for a model's object type, makes reads raise `ValueError` naming the model, the actor type and the field. `check_models()` reports it as `unknown-hidden-field`, so a test catches it before a read does (see [checking your models](models.md#checking-models-in-ci)).
+
+## Field masking
+
+`hidden_fields` masks fields of changes and event payloads, for every object type. `hidden_header_fields` hides fields of the transaction header and of each entry's context:
+
+```python
+from audit_trail import Visibility
+
+Visibility(
+    hidden_fields={"iban", "tax_id"},
+    hidden_header_fields={"actor_id", "actor_label", "remote_addr", "meta.ip_country"},
+)
+```
+
+A hidden field of a change keeps its key, so `changed_fields()` still lists it and a UI can say "changed, hidden". Each non-null value becomes `MASKED` (`"[hidden]"`):
+
+| Stored | Shown |
+|---|---|
+| `{"iban": [null, "DE89..."]}` | `{"iban": [null, "[hidden]"]}` |
+| `{"iban": ["DE89...", "FR76..."]}` | `{"iban": ["[hidden]", "[hidden]"]}` |
+| `{"iban": ["***", "***"]}` (redacted) | `{"iban": ["[hidden]", "[hidden]"]}` |
+| `{"tags": {"added": ["3"], "removed": []}}` | `{"tags": {"added": ["[hidden]"], "removed": []}}` |
+
+`None` stays `None`. A redacted, erased or hashed value is masked like any other, so a hidden field does not reveal whether it was erased. An update whose fields are all hidden is still shown: the caller sees that something changed.
+
+`hidden_header_fields` takes the names of `TransactionHeader` fields: `actor_type`, `actor_id`, `actor_label`, `remote_addr`, `user_agent`, `method`, `path`, `channel`, `auth_method`, `request_id`, `correlation_id`, `scope_id` and `meta`, or `meta.<key>` for one key of `meta`. Any other name raises `ValueError`. A hidden header field:
+
+- is `None` on `TransactionHeader`, and listed in `TransactionHeader.masked`;
+- is left out of each entry's `data["context"]`;
+- for `actor_id` and `scope_id`, becomes `"[hidden]"` in the entry's column of that name (when not `None`); for `correlation_id`, becomes `None` there.
+
+`meta` hides all of `meta`; `meta.<key>` leaves the other keys. With `actor_id` hidden, `access_summary` returns a single count over all actors, with `actor_id` set to `"[hidden]"`, so it does not reveal how many actors there were.
+
+Masking runs after [compaction](querying.md#compaction), so compaction still works on the real values.
+
+## The default and per-call visibility
+
+Every read takes a `visibility` argument: `list_groups`, `get`, `object_history`, `related`, `access_summary`, `LabelResolver.resolve` and their async variants. With a default set on `AuditTrail`:
+
+| `visibility=` | The read applies |
+|---|---|
+| `None` (the default) | the resolver's `Visibility` |
+| a `Visibility` | the resolver's `Visibility`, narrowed by it |
+| `UNRESTRICTED` | nothing: the default is skipped |
+
+Without a default, `visibility` is applied as given, and `None` shows everything.
+
+A per-call `visibility` can only hide more. Use it for a view that shows less than the caller may see:
+
+```python
+from audit_trail import Visibility
+
+page = audit.query.list_groups(session, visibility=Visibility(object_types={"Invoice"}))
+```
+
+`a.narrow(b)` is what both `a` and `b` show: allowlists intersect, globally and per type; exclusions and hidden fields add up; `mark_hidden` is set when either sets it. A type with a rule on one side only keeps that rule.
+
+## `UNRESTRICTED` and `NOTHING`
+
+`UNRESTRICTED` restricts nothing. Passed to a read, it skips the default, for code that is not acting for a user, such as a scheduled job or an admin tool:
+
+```python
+from audit_trail import UNRESTRICTED
+
+page = audit.query.list_groups(session, since=since, visibility=UNRESTRICTED)
+```
+
+It is easy to search for, so every place that skips the default can be reviewed. Only `UNRESTRICTED` itself skips it: an equal `Visibility()` passed to a read narrows the default by nothing, so the default applies.
+
+In a `by_actor_type` mapping, `UNRESTRICTED` and `Visibility()` behave the same: `same_scope` and [model rules](#rules-on-models) narrow both.
+
+`Visibility.NOTHING` allows no entry. It is the default of `by_actor_type` for an actor type it does not know.
+
+## Labels
+
+`LabelResolver` labels the objects that ids in changes refer to (see [labels](querying.md#labels-for-ids-in-changes)). Build it with `audit.label_resolver(Base)` to get the trail's default visibility:
+
+```python
+resolver = audit.label_resolver(Base)
+labels = resolver.resolve(
+    session, [a for group in page.groups for a in group.activities]
+)
+```
+
+The label of an object is taken from the entries the caller may see, so an object of a hidden type or scope gets `#<id>`. Fields the visibility hides for the entry's object type are not labelled.
+
+## Partial groups
+
+A group shows only the entries the caller may see, so by itself it does not say that its transaction did more. With `Visibility(mark_hidden=True)`, `Group.partial` is `True` on the groups of `list_groups`, `object_history` and `related` whose transaction has entries that the row rules hide:
+
+```python
+for group in page.groups:
+    if group.partial:
+        print("Some changes in this transaction are hidden.")
+```
+
+It costs one more query per page. Entries that compaction merges away, or that `object_history` leaves out as not part of the record's history, do not count. Without `mark_hidden`, `partial` is always `False`.
+
+## Checking the effective rules
+
+`audit.visibility_for(ctx)` returns the `Visibility` a read without a `visibility` argument would apply for a context, with a short `repr` that lists only the rules that are set:
+
+```python
+from audit_trail import AuditContext
+
+print(audit.visibility_for(AuditContext(actor_type="support", scope_id="acme")))
+# Visibility(scope_ids={'acme'}, hidden_header_fields={'remote_addr', 'user_agent'}, types={'Invoice': TypeRule(hidden_fields={'iban'})})
+```
+
+Without `ctx` it uses the current context. It returns `None` when no default is set. Use it in tests, to pin what each role sees:
+
+```python
+def test_support_never_sees_ibans() -> None:
+    visibility = audit.visibility_for(AuditContext(actor_type="support", scope_id="t1"))
+    assert "iban" in visibility.types["Invoice"].hidden_fields
+```
+
+## Limitations
+
+- **The database is not restricted.** Visibility is a read filter in the library. Your database role can still read every row, and so can any code that queries the audit tables without `audit.query`. Row-level security in PostgreSQL is not part of this release.
+- **Only `audit.query` and `LabelResolver` apply it.** Exports, tamper-evidence verification, the evidence ledger, `scrub` and the `testing` helpers read every row. To never store a value at all, use the write-time policies `redact`, `hash` and `exclude`, or `global_redact` (see [audited models](models.md#column-policies)).
+- **Filters match hidden values.** The `actor_id`, `scope_ids` and `correlation_id` filters of `list_groups`, and the correlation id of `related`, match the stored values, also of header fields the visibility hides. A caller who chooses the filter value can find out which transactions match, even though the page shows the value masked. Do not take such a filter from a user who may not see that field.
+- **A `LabelResolver` built by hand applies no default.** `LabelResolver(audit.tables, Base)` does not know the trail's resolver. Use `audit.label_resolver(Base)`, or pass `visibility=` yourself. Pass it rows read with the same visibility: it does not mask the rows it is given.
+- **`"[hidden]"` is a marker.** A stored value that is literally `"[hidden]"` looks the same as a masked one, and compaction treats it as a marker, as it does `"***"`.

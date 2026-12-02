@@ -78,6 +78,10 @@ The target of an entry is computed when the entry is written. A child moved to a
 
 `actor_id` should be an internal id, not an e-mail address or login: `scrub_actor` does not clear it. See [actor ids](guides/privacy.md#actor-ids).
 
+## Visibility is a read filter
+
+`Visibility` is applied by `audit.query` and `LabelResolver`, in the library. The database role can still read every row, and exports, verification, the ledger and `scrub` ignore it. Filters such as `actor_id` match the stored values even when the visibility hides them. To never store a value, use a write-time policy. See [visibility limitations](guides/visibility.md#limitations).
+
 ## Time of an entry and tailing
 
 `created_at` is the time the database transaction **started**, not when it committed, and all entries of a transaction share it. A loop that exports "everything since the last run" must stay behind the current time by at least the longest time a transaction can stay open, or it misses transactions that committed late. The library does not do this for you: pass an `until` that lags, as in [exporting and tailing](guides/querying.md#exporting-and-tailing).

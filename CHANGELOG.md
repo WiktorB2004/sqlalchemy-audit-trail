@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Docs: a visibility guide (`guides/visibility.md`), with a complete FastAPI example for user roles (`examples/visibility_fastapi.py`, run by the tests), the row and field rules, rules per object type and on models, the default and per-call visibility, `UNRESTRICTED` and `Visibility.NOTHING`, labels, partial groups, `audit.visibility_for` and the limitations. The Visibility section of the querying guide now shows the default and links to it, and the limitations page has an entry
 - Docs: the ledger format spec's table of package entry types lists `journal` among the attributes of `ledger.restored`, as its restores section already did
 
 ### Added

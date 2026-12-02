@@ -25,7 +25,7 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
-from audit_trail import Audited, AuditEvent, AuditTrail, Severity, event
+from audit_trail import MASKED, Audited, AuditEvent, AuditTrail, Severity, event
 from audit_trail.integrity import (
     Anchor,
     FailureKind,
@@ -218,6 +218,90 @@ async def test_quickstart_fastapi(
     assert context["remote_addr"] == "203.0.113.9"
     assert context["auth_method"] == "header"
     assert context["channel"] == "api"
+
+
+async def test_visibility_fastapi(
+    engine: Engine,
+    database: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    example = load(
+        "visibility_fastapi", url_of(engine, database, "asyncpg"), monkeypatch
+    )
+    app = example.app
+    transport = httpx.ASGITransport(app=app, client=("203.0.113.9", 50000))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+
+        async def call(method: str, url: str, user: str, **kwargs: Any) -> Any:
+            response = await client.request(
+                method, url, headers={"X-User": user}, **kwargs
+            )
+            assert response.status_code < 300, response.text
+            return response.json()
+
+        await call(
+            "POST",
+            "/invoices",
+            "ada",
+            json={"number": "INV-1", "total": "120.00", "iban": "DE89"},
+        )
+        await call("PATCH", "/invoices/1", "bob", json={"internal_note": "late"})
+        await call("PATCH", "/invoices/1", "ada", json={"status": "sent"})
+        seen = {
+            user: await call("GET", "/invoices/1/history", user)
+            for user in ("ada", "bob", "carol", "dan", "root")
+        }
+        updates = await call("GET", "/activity?updates_only=true", "ada")
+
+    def entries(user: str) -> list[dict[str, Any]]:
+        return [entry for group in seen[user] for entry in group["entries"]]
+
+    assert entries("ada")[2] == {
+        "verb": "entity.created",
+        "actor_id": "1",
+        "changes": {
+            "id": [None, 1],
+            "iban": [None, "DE89"],
+            "total": [None, "120.00"],
+            "number": [None, "INV-1"],
+            "status": [None, "draft"],
+            "internal_note": [None, None],
+        },
+    }
+    assert seen["root"] == seen["ada"]
+    # Support: the IBAN is masked, the client's address is hidden.
+    assert entries("bob")[2]["changes"]["iban"] == [None, MASKED]
+    assert entries("bob")[1]["changes"] == {"internal_note": [None, "late"]}
+    assert {group["actor_label"] for group in seen["bob"]} == {
+        "ada@acme.test",
+        "bob@acme.test",
+    }
+    assert seen["bob"][0]["hidden"] == ["remote_addr", "user_agent"]
+    # Customer: no actor, no IBAN, no internal note; the update is still shown.
+    for group in seen["carol"]:
+        assert group["actor_id"] is None
+        assert group["actor_label"] is None
+        assert group["hidden"] == [
+            "actor_id",
+            "actor_label",
+            "remote_addr",
+            "user_agent",
+        ]
+        assert group["partial"] is False
+    assert [entry["actor_id"] for entry in entries("carol")] == [MASKED] * 3
+    assert entries("carol")[1]["changes"] == {"internal_note": [None, MASKED]}
+    assert entries("carol")[2]["changes"]["iban"] == [None, MASKED]
+    assert entries("carol")[0]["changes"] == {"status": ["draft", "sent"]}
+    # Another tenant sees nothing of it.
+    assert seen["dan"] == []
+    # The per-call visibility narrows the default to updates.
+    assert [entry["verb"] for group in updates for entry in group["entries"]] == [
+        "entity.updated",
+        "entity.updated",
+    ]
 
 
 # --- roles.sql ---------------------------------------------------------------
