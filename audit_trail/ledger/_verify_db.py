@@ -63,6 +63,7 @@ from audit_trail.ledger._verify import (
     StoredState,
     _identity,
     config_of,
+    incarnation_open,
     incarnation_start,
     make_report,
     read_checkpoints,
@@ -279,6 +280,7 @@ def _after(
         config_seq=None if recorded is None else recorded.seq,
         incarnation_start=incarnation_start(previous, starters),
         identity=identity,
+        incarnation_open=incarnation_open(previous, *starters),
     )
 
 

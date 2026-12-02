@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -65,6 +66,7 @@ type verifier struct {
 	named     map[string]bool
 	prev      *Entry
 	incStart  int64
+	incOpen   bool // restore detection started the incarnation and it holds no ledger.restored yet
 	identity  *Value
 	restore   *restoreState
 	explained map[int64]bool // incarnations a maintenance or restored entry explains
@@ -73,7 +75,6 @@ type verifier struct {
 	erasedOK  map[int64]bool // seqs whose missing payload a receipt explains
 	changes   []*Entry
 	confirmed map[string]bool
-	confNamed map[string]bool
 	manifests []*Entry
 	read      []*Entry
 	matched   []int64
@@ -109,7 +110,6 @@ func Verify(data []byte, opt Options) (*Report, error) {
 		b: b, opt: opt, rep: newReport(), tree: NewTree(), start: b.Start(),
 		ctx: map[int64]*Entry{}, named: map[string]bool{}, explained: map[int64]bool{},
 		started: map[int64]int64{}, erasedOK: map[int64]bool{}, confirmed: map[string]bool{},
-		confNamed: map[string]bool{},
 	}
 	v.resume()
 	v.run()
@@ -196,6 +196,8 @@ func (v *verifier) resume() {
 	if first > 0 {
 		v.incStart = first
 	}
+	v.incOpen = lastStarted != nil && lastStarted.Rec.Incarnation == inc &&
+		(lastRestored == nil || lastRestored.Rec.Incarnation != inc)
 	// The scope may start inside the re-applied receipts of a restore.
 	if lastRestored != nil {
 		info, ok := v.readRestored(lastRestored)
@@ -214,7 +216,11 @@ func (v *verifier) resume() {
 	}
 }
 
+// takeIdentity takes the to identity of an identity entry before the
+// scope; the last identity is the newest entry's, none when its to is not an
+// identity.
 func (v *verifier) takeIdentity(e *Entry) {
+	v.identity = nil
 	if to := e.Attrs.Get("to"); isIdentity(to) {
 		v.identity = to
 	}
@@ -303,6 +309,7 @@ func (v *verifier) checkIncarnation(e *Entry) {
 	}
 	if e.Seq() == 1 || inc != p {
 		v.incStart = e.Seq()
+		v.incOpen = e.Type == "ledger.incarnation_started" && e.Seq() != 1
 		if e.Type == "ledger.incarnation_started" && e.Seq() != 1 {
 			v.started[inc] = e.Seq()
 		}
@@ -462,7 +469,7 @@ func (v *verifier) checkReceiptTarget(e *Entry, reapplied bool, rs *restoreState
 	keysOK := a.HasExactly("entry_id", "incarnation", "reason_code", "seq") ||
 		a.HasExactly("entry_id", "incarnation", "reason_code", "seq", "reapplies")
 	entryID, inc, seq, reason := a.Get("entry_id"), a.Get("incarnation"), a.Get("seq"), a.Get("reason_code")
-	if !keysOK || !isLowerUUID(entryID) || !inc.IsInteger() || !seq.IsInteger() || !reason.IsString() ||
+	if !keysOK || !isLowerUUID(entryID) || !inc.IsInt64() || !seq.IsInt64() || !reason.IsString() ||
 		(reapplied && !isLowerUUID(a.Get("reapplies"))) {
 		v.fail(MalformedEntry, e, "a receipt is not its four attributes, or those and reapplies")
 		return
@@ -539,21 +546,42 @@ func isIdentity(v *Value) bool {
 		return false
 	}
 	sid := v.Get("system_identifier")
-	if !sid.IsString() || sid.Str == "" {
+	if !sid.IsString() || !systemIdentifierPattern.MatchString(sid.Str) {
 		return false
 	}
-	for i := 0; i < len(sid.Str); i++ {
-		if !isDigit(sid.Str[i]) {
+	return v.Get("server_major").IsInt64() && v.Get("table_oid").IsInt64() && v.Get("timeline").IsInt64()
+}
+
+// systemIdentifierPattern is a decimal integer with an optional - sign and
+// no leading zeros.
+var systemIdentifierPattern = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
+
+// systemIdentifier is an identity's system identifier as the integer it
+// names, in its shortest text: "-0" is "0".
+func systemIdentifier(id *Value) string {
+	if s := id.Get("system_identifier").Str; s != "-0" {
+		return s
+	}
+	return "0"
+}
+
+// sameIdentity reports whether two identities name the same integers.
+func sameIdentity(a, b *Value) bool {
+	if systemIdentifier(a) != systemIdentifier(b) {
+		return false
+	}
+	for _, k := range []string{"server_major", "table_oid", "timeline"} {
+		if !sameJSON(a.Get(k), b.Get(k)) {
 			return false
 		}
 	}
-	return v.Get("server_major").IsInteger() && v.Get("table_oid").IsInteger() && v.Get("timeline").IsInteger()
+	return true
 }
 
 // detect applies restore detection's rules to two identities.
 func detect(from, to *Value) string {
 	changed := func(k string) bool { return !sameJSON(from.Get(k), to.Get(k)) }
-	sidChanged := from.Get("system_identifier").Str != to.Get("system_identifier").Str
+	sidChanged := systemIdentifier(from) != systemIdentifier(to)
 	switch {
 	case changed("table_oid"):
 		if sidChanged {
@@ -576,24 +604,28 @@ func detect(from, to *Value) string {
 func (v *verifier) checkIdentityEntry(e *Entry) {
 	a := e.Attrs
 	from, to := a.Get("from"), a.Get("to")
-	var ok bool
+	var ok, read bool
 	if e.Type == "ledger.incarnation_started" {
 		cause := a.Get("cause")
-		ok = a.HasExactly("cause", "from", "to") && isIdentity(from) && isIdentity(to) && cause.IsString() &&
+		read = a.HasExactly("cause", "from", "to") && isIdentity(from) && isIdentity(to)
+		ok = read && cause.IsString() &&
 			(cause.Str == "new_cluster" || cause.Str == "recreated" || cause.Str == "new_timeline") &&
 			detect(from, to) == cause.Str
 	} else {
-		ok = a.HasExactly("from", "to") && isIdentity(from) && isIdentity(to) && detect(from, to) == "cluster_changed"
+		read = a.HasExactly("from", "to") && isIdentity(from) && isIdentity(to)
+		ok = read && detect(from, to) == "cluster_changed"
 		v.rep.add(Finding{Kind: ClusterChanged, Seq: i64(e.Seq()), EntryID: e.ID, Detail: "a pg_upgrade"})
 		v.changes = append(v.changes, e)
 	}
-	if ok && v.identity != nil && !sameJSON(from, v.identity) {
+	if ok && v.identity != nil && !sameIdentity(from, v.identity) {
 		ok = false
 	}
 	if !ok {
 		v.fail(MalformedEntry, e, "not the identities restore detection writes")
 	}
-	if isIdentity(to) {
+	// The next from is compared with this to only when the entry has
+	// exactly its attributes and two identities.
+	if read {
 		v.identity = to
 	}
 }
@@ -601,12 +633,12 @@ func (v *verifier) checkIdentityEntry(e *Entry) {
 func (v *verifier) checkConfirmation(e *Entry) {
 	a := e.Attrs
 	entryID, inc, seq := a.Get("entry_id"), a.Get("incarnation"), a.Get("seq")
-	if !a.HasExactly("entry_id", "incarnation", "seq") || !isLowerUUID(entryID) || !inc.IsInteger() || !seq.IsInteger() {
+	if !a.HasExactly("entry_id", "incarnation", "seq") || !isLowerUUID(entryID) || !inc.IsInt64() || !seq.IsInt64() {
 		v.fail(MalformedEntry, e, "ledger.upgrade_confirmed is not its three attributes")
 		return
 	}
-	earlier := v.confNamed[entryID.Str]
-	v.confNamed[entryID.Str] = true
+	// Only a confirmation that confirmed it blocks a later one.
+	earlier := v.confirmed[entryID.Str]
 	ts, ok := seq.Int64()
 	var target *Entry
 	if ok && ts < e.Seq() {
@@ -636,11 +668,11 @@ func (v *verifier) checkSignatures(e *Entry, cp *Checkpoint, restored bool) bool
 		}
 	}
 	if sc.Known == 0 {
-		keysGiven := len(v.opt.Keys) > 0
+		// A bundle verifier is always given trusted keys, maybe none.
 		switch {
-		case restored && ((keysGiven && v.opt.History != nil) || v.opt.RequireSignatures):
+		case restored && (v.opt.History != nil || v.opt.RequireSignatures):
 			v.fail(RestoreMismatch, e, "the restore's checkpoint has no signature of a trusted key")
-		case restored && keysGiven && len(cp.Note.Sigs) == 0:
+		case restored && len(cp.Note.Sigs) == 0:
 			v.fail(RestoreMismatch, e, "the restore's checkpoint is unsigned")
 		default:
 			v.fail(UncheckedSignatures, e, "the checkpoint has no signature of a known key")
@@ -788,7 +820,7 @@ func (v *verifier) readRestored(e *Entry) (*restoredInfo, bool) {
 		return nil, false
 	}
 	lost := a.Get("lost")
-	if lost.Kind != Null && (lost.Kind != Array || len(lost.Arr) != 2 || !lost.Arr[0].IsInteger() || !lost.Arr[1].IsInteger()) {
+	if lost.Kind != Null && (lost.Kind != Array || len(lost.Arr) != 2 || !lost.Arr[0].IsInt64() || !lost.Arr[1].IsInt64()) {
 		return nil, false
 	}
 	info.lost = lost
@@ -869,6 +901,8 @@ func (v *verifier) committedJournal(info *restoredInfo) *journal {
 }
 
 func (v *verifier) checkRestored(e *Entry) {
+	explainable := v.incOpen
+	v.incOpen = false
 	info, ok := v.readRestored(e)
 	if !ok {
 		v.fail(MalformedEntry, e, "ledger.restored is not its attributes, each of its type")
@@ -892,6 +926,8 @@ func (v *verifier) checkRestored(e *Entry) {
 		if R < 1 || R >= e.Seq() {
 			mismatch("the restored size is not below the entry")
 		}
+	} else if !explainable {
+		mismatch("the incarnation was not started by restore detection, or holds a ledger.restored already")
 	} else if e.Rec.Incarnation == 1 || R != v.incStart-1 {
 		mismatch("the restored size is not the seq before the incarnation")
 	}
@@ -1001,8 +1037,8 @@ func (v *verifier) afterScope() {
 			if c.Seq() <= last || c.Malformed || c.Type != "ledger.erased" {
 				continue
 			}
-			id, seq := c.Attrs.Get("entry_id"), c.Attrs.Get("seq")
-			if id.IsString() && id.Str == e.ID && !bigNotEq(seq, e.Seq()) {
+			// Named by its entry id alone, in any case; the seq is not compared.
+			if id := c.Attrs.Get("entry_id"); isUUID(id) && strings.ToLower(id.Str) == e.ID {
 				outside = true
 				break
 			}

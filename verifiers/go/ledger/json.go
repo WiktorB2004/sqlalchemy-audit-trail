@@ -95,6 +95,12 @@ func (v *Value) IsInteger() bool {
 	return !strings.ContainsAny(v.Num, ".eEIN")
 }
 
+// IsInt64 reports whether v is an integer that fits a signed 64-bit integer.
+func (v *Value) IsInt64() bool {
+	_, ok := v.Int64()
+	return ok
+}
+
 // BigInt returns an integer's value.
 func (v *Value) BigInt() (*big.Int, bool) {
 	if !v.IsInteger() {

@@ -114,18 +114,37 @@ func ParseCheckpoint(s string) (*Checkpoint, error) {
 
 const reservedPrefix = "sqlalchemy-audit-trail/"
 
-// validExtensionLine applies the reader's rule for extension lines
-// (bundle-v1.md, Checkpoints), with the ledger's reserved prefix in any case.
+// validExtensionLine applies the writer's rule for extension lines
+// (bundle-v1.md, Checkpoints), as a ledger reader does: at most 1024 bytes
+// of UTF-8, not empty or only whitespace, without a control, format,
+// surrogate, line or paragraph separator, private-use or unassigned code
+// point or an invisible letter, and not starting with the reserved prefix
+// in any case.
 func validExtensionLine(line string) bool {
 	if line == "" || len(line) > 1024 || !utf8.ValidString(line) {
 		return false
 	}
+	blank := true
 	for _, r := range line {
-		if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Cs, unicode.Zl, unicode.Zp) {
+		if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Cs, unicode.Zl, unicode.Zp, unicode.Co) ||
+			!assigned(r) || invisibleLetters[r] {
 			return false
 		}
+		if !unicode.IsSpace(r) {
+			blank = false
+		}
 	}
-	return !hasPrefixFold(line, reservedPrefix)
+	return !blank && !hasPrefixFold(line, reservedPrefix)
+}
+
+// invisibleLetters render as blank space: the Hangul fillers and the
+// braille blank.
+var invisibleLetters = map[rune]bool{0x115F: true, 0x1160: true, 0x3164: true, 0xFFA0: true, 0x2800: true}
+
+// assigned reports whether a code point is assigned (not Cn) in the Unicode
+// version of the Go release.
+func assigned(r rune) bool {
+	return unicode.In(r, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z, unicode.C)
 }
 
 // hasPrefixFold reports whether s starts with prefix under Unicode simple

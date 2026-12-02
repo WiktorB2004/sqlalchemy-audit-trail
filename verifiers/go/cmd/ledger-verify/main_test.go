@@ -51,6 +51,17 @@ func TestExitCodes(t *testing.T) {
 	}
 }
 
+func TestNoKeys(t *testing.T) {
+	args := vectorArgs(t, "valid")
+	var out, errOut bytes.Buffer
+	if got := run(args[len(args)-1:], &out, &errOut); got != 2 {
+		t.Fatalf("exit %d without keys, want 2", got)
+	}
+	if !strings.Contains(errOut.String(), "no trusted verifier key") {
+		t.Fatalf("no error: %s", errOut.String())
+	}
+}
+
 func TestFlagsAfterBundle(t *testing.T) {
 	args := vectorArgs(t, "unanchored-tail")
 	bundle := args[len(args)-1]

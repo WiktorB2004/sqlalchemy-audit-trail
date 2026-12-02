@@ -1,0 +1,29 @@
+{
+  "description": "PAYLOAD_MISSING: entries 1 to 3; the receipt at seq 4, after the scope, names entry 2 by its entry id in braces, which is not a UUID as the spec writes one, so it explains nothing",
+  "bundle": "out-of-scope-receipt-braced-id.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i1\n3\nNJdYSoxQ/uUA6Q/ZNAzcPYSxUQx65IOwXnoZD2W5blI=\n\n— audit.example/sealer Lyk2KkOGtTmLx+kFVZNZuuHfWQfcKg6aMdD8uHFhwodPB6Cg4WJK7ktNknl1mXurBAwmcL4cjExCq3lY2oaQKeJopQA=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 3,
+    "failures": [
+      {
+        "kind": "PAYLOAD_MISSING",
+        "seq": 2,
+        "entry_id": "00000000-0000-0000-0000-000000001002"
+      }
+    ],
+    "notes": []
+  }
+}
