@@ -5,7 +5,7 @@ PostgreSQL. ``explains_permissions`` wraps a public call so that the driver
 error comes back as ``LedgerPermissionError``, still a SQLAlchemy
 ``ProgrammingError``, whose message adds who may do what was denied and how
 to fix it. The hints are ``HINTS``, which a test checks against the
-"Permission errors" table of ``docs/guides/ledger.md``.
+"Permission errors" table of the ledger guide (``docs/guides/ledger.md``).
 """
 
 from __future__ import annotations
@@ -26,7 +26,10 @@ from audit_trail.ledger import _schema
 INSUFFICIENT_PRIVILEGE = "42501"
 """SQLSTATE of ``permission denied``, and of the ledger's own ownership checks."""
 
-GUIDE = 'See "Permission errors" in docs/guides/ledger.md.'
+GUIDE = (
+    'See "Permission errors" in the ledger guide: '
+    "https://wiktorb2004.github.io/sqlalchemy-audit-trail/guides/ledger/#permission-errors."
+)
 """Where the message points for the grants each ledger role needs."""
 
 _DENIED = re.compile(r"permission denied for (\w+) (\S+)")
