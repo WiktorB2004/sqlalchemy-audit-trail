@@ -111,6 +111,12 @@ DETECT_RESTORE_ARGUMENTS = "text"
 RECORD_MAINTENANCE_ARGUMENTS = "text, text, text"
 """The argument types of the maintenance function."""
 
+CONFIRM_UPGRADE_FUNCTION = "audit_ledger_confirm_upgrade"
+"""The definer function that appends ``ledger.upgrade_confirmed``."""
+
+CONFIRM_UPGRADE_ARGUMENTS = "text, bigint, text"
+"""The argument types of the confirm-upgrade function."""
+
 RECORD_BUNDLE_MANIFEST_FUNCTION = "audit_ledger_record_bundle_manifest"
 """The definer function that appends ``ledger.bundle_manifest``."""
 

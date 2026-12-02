@@ -82,7 +82,7 @@ with owner_engine.begin() as conn:
 
 A **read-only role**, for a verifier or an auditor, gets what `ledger_reader_grant_statements(tables, role)` lists: `USAGE` on the schema and `SELECT` on the five tables, and nothing else. That is enough for `verify()`, the proofs, `prepare_checkpoint()`, `erasure_journal()` and `export_bundle()`, which only read; it cannot append, record a checkpoint or a bundle manifest, erase, create a chain or write a row. Like the other helpers, its statements first revoke `EXECUTE` on every ledger function and every privilege on the tables, which default privileges may have granted.
 
-Creating a chain, changing its config, recording maintenance and recording a restore stay with the owner. The [roles page](permissions.md#the-evidence-ledger) sums up who may do what.
+Creating a chain, changing its config, recording maintenance, recording a restore and confirming an upgrade stay with the owner. The [roles page](permissions.md#the-evidence-ledger) sums up who may do what.
 
 ### READ COMMITTED
 
@@ -312,7 +312,7 @@ With `detect_restores` on, every append first compares the cluster identity stor
 | What changed | Typical cause | Result |
 |---|---|---|
 | The state table's OID | `pg_dump` / `pg_restore`, into a new cluster (`new_cluster`) or the same one (`recreated`) | a new incarnation |
-| The system identifier, with a higher major version | `pg_upgrade` | a `ledger.cluster_changed` entry, no new incarnation |
+| The system identifier, with a higher major version | `pg_upgrade` | a `ledger.cluster_changed` entry, no new incarnation, unconfirmed until [the owner confirms it](#major-upgrades) |
 | The system identifier | `pg_createsubscriber` on a standby | a new incarnation, `new_cluster` |
 | The timeline | point-in-time recovery, a promoted standby | a new incarnation, `new_timeline` |
 
@@ -328,6 +328,40 @@ A new incarnation starts with a `ledger.incarnation_started` entry, appended bef
     ```
 
 - **`record_restore()`**, for a restore from a backup, below.
+
+### Major upgrades
+
+The second rule assumes that a new system identifier with a higher major version, and the same state table OID, is `pg_upgrade`, which keeps the data files as they were. It cannot tell that from a data-only restore of an older dump into a fresh cluster of a higher major version whose ledger tables were created by the same migrations: a fresh cluster gives out OIDs in the same order, so the state table gets its old OID back. The entries written after the dump are then gone, and the chain shows only a `ledger.cluster_changed` entry.
+
+So a cluster change stays **unconfirmed** until the owner confirms it. Appends go on meanwhile: nothing is blocked. `verify()`, and a bundle verifier, note each `ledger.cluster_changed` that no confirmation names as `UNCONFIRMED_UPGRADE`; the report stays valid, with notes. To upgrade:
+
+1. Right before the upgrade, stop the writers, take a checkpoint (`prepare_checkpoint()`, sign, `record_checkpoint()`) and store its kit off the database.
+2. Upgrade. The first append after it writes `ledger.cluster_changed`; note its `seq`.
+3. Verify the chain against that checkpoint. It must be `ANCHORED`, with no failures: a chain that lost entries fails with `TRUNCATED` or `CHAIN_MISMATCH`, and is a restore to record with `record_restore()`, not an upgrade.
+4. Confirm the upgrade as the owner with `confirm_upgrade()`, which appends `ledger.upgrade_confirmed` naming that entry:
+
+```python
+from audit_trail.ledger import Anchor, RestoreKit
+
+before = RestoreKit.from_json(kit_text)  # taken right before the upgrade
+with engine.connect() as conn:
+    report = ledger.verify(
+        conn,
+        tables,
+        "evidence",
+        checkpoints=[before.checkpoint],
+        verifier=KEYS,
+        key_history=HISTORY,
+    )
+changed = [n for n in report.notes if n.kind is ledger.LedgerNote.UNCONFIRMED_UPGRADE]
+if report.failures or report.anchor is not Anchor.ANCHORED:
+    raise RuntimeError("the chain lost entries: record a restore, do not confirm")
+with owner_engine.begin() as conn:
+    for note in changed:
+        ledger.confirm_upgrade(conn, tables, "evidence", note.seq, actor="ops")
+```
+
+`confirm_upgrade()` refuses, with `ValueError`, a `seq` that is not a `ledger.cluster_changed` entry and one that is confirmed already; `aconfirm_upgrade()` is its async form. Only the owner may call them: the application, eraser and reader roles get no `EXECUTE` on the function. A verifier fails a confirmation that names anything else, or the same cluster change twice, with `MALFORMED_ENTRY`, and it confirms nothing.
 
 ## Checkpoints
 
@@ -619,6 +653,7 @@ What the ledger cannot detect, or does not prevent:
 - **Signatures are not checked in SQL.** The application role may call the record-checkpoint function directly, with a note whose signatures are forged or of no known key: the function checks the head against the tree, and the note's form as the reader reads it (origin, journal line, extension lines, signature lines), so that no note it records stops later checkpoints, but not the signatures, which `record_checkpoint()` does in Python. `verify()` with a `verifier` fails such a checkpoint with `BAD_SIGNATURE`, or notes `UNCHECKED_SIGNATURES` when no known key signed it. A recorded checkpoint is never an anchor by itself. The same holds for the bundle-manifest function: any digest the application records is in the log, anchoring only what it registered.
 - **The owner and superusers can rewrite the chain.** They can change the tables directly and recompute every hash. `verify()` alone then finds nothing: only a checkpoint stored off the database shows it, for the history the checkpoint covers. Everything after the newest checkpoint can be rewritten undetected.
 - **Restores the database cannot see.** Restore detection compares the cluster identity, so it misses a rollback of a VM or file-system snapshot, a file-level copy started without archive recovery, and a data-only restore into the existing tables; and a restore followed by `pg_upgrade` before the next append shows only as `ledger.cluster_changed`. After any of these, compare the chain with your newest checkpoint and record the restore with `record_restore()`.
+- **A cluster change is taken for `pg_upgrade`.** A data-only restore of an older dump into a fresh cluster of a higher major version gives the state table its old OID, so it shows as `ledger.cluster_changed`, not a new incarnation, and the entries written after the dump are lost without a failure. `verify()` notes it `UNCONFIRMED_UPGRADE` until you check the chain against a checkpoint taken before the upgrade and run `confirm_upgrade()` (see [major upgrades](#major-upgrades)).
 - **Erasures in the lost range need a proof.** Without a restore kit, or a consistency proof, kept from before the restore, `record_restore()` erases nothing above the restored size again, and reports those entries in `unproven`.
 - **Erased payload lives on elsewhere.** Erasing deletes the rows in the ledger, not copies in backups, bundles already exported, logs or replicas that have not caught up. A restore brings it back until `record_restore()` runs.
 - **A checkpoint's window, not its time.** A key history limits which positions a key may attest, not when it signed: whoever holds a retired key can still sign an earlier head inside its window.

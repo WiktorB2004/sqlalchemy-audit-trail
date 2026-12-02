@@ -1,0 +1,40 @@
+{
+  "description": "MALFORMED_ENTRY, CLUSTER_CHANGED, UNCONFIRMED_UPGRADE: the ledger.upgrade_confirmed entry at seq 3 names entry 1, the ledger.chain_started, so the cluster change at seq 2 stays unconfirmed",
+  "bundle": "upgrade-confirmed-elsewhere.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i1\n3\nBiM2xZEw1d2xXIvK9kyLXXZE7r8vmQMz+toOsysdEpQ=\n\n— audit.example/sealer Lyk2KnYN3CXOgbifWhD4JoTDAUcTBcNvuIkUjcyjO34vhzSK8BZM5lDjQ5OF1BmH8Rx8mvLBB2KaJ+MTLGl+ogJtVAA=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 3,
+    "failures": [
+      {
+        "kind": "MALFORMED_ENTRY",
+        "seq": 3,
+        "entry_id": "00000000-0000-0000-0000-000000001003"
+      }
+    ],
+    "notes": [
+      {
+        "kind": "CLUSTER_CHANGED",
+        "seq": 2,
+        "entry_id": "00000000-0000-0000-0000-000000001002"
+      },
+      {
+        "kind": "UNCONFIRMED_UPGRADE",
+        "seq": 2,
+        "entry_id": "00000000-0000-0000-0000-000000001002"
+      }
+    ]
+  }
+}

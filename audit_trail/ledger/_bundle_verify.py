@@ -74,6 +74,7 @@ from audit_trail.ledger._entry import (
     ERASED,
     INCARNATION_STARTED,
     RESTORED,
+    UPGRADE_CONFIRMED,
     entry_leaf_hash,
 )
 from audit_trail.ledger._tree import Position, frontier_positions, span, tree_root
@@ -90,6 +91,7 @@ from audit_trail.ledger._verify import (
     _identity,
     _proven_of,
     _restored_checkpoint,
+    _uuid,
     body_entry_id,
     config_of,
     incarnation_start,
@@ -772,8 +774,11 @@ class _Run:
         self, checker: _Checker, context: dict[int, StoredEntry], last: int
     ) -> None:
         """Receipts after the scope explain a payload gone from an entry in
-        it, as notes: they are outside the tree the bundle shows."""
+        it, as notes: they are outside the tree the bundle shows. So do
+        confirmations after it of a cluster change in it."""
         for seq, receipt in sorted(context.items()):
+            if seq > last and receipt.type == UPGRADE_CONFIRMED:
+                self._confirmed_after_scope(checker, receipt)
             if seq <= last or receipt.type != ERASED:
                 continue
             attributes = receipt.attributes
@@ -795,6 +800,30 @@ class _Run:
                 seq=target_seq,
                 entry_id=target_id,
             )
+
+    def _confirmed_after_scope(
+        self, checker: _Checker, confirmation: StoredEntry
+    ) -> None:
+        """A ``ledger.upgrade_confirmed`` after the scope that names a
+        cluster change read and not yet confirmed confirms it as a note."""
+        attributes = confirmation.attributes
+        if not isinstance(attributes, dict):
+            return
+        target_id = _uuid(attributes.get("entry_id"))
+        if target_id is None:
+            return
+        seq = checker.unconfirmed.get(target_id)
+        if seq is None or attributes.get("seq") != seq:
+            return
+        del checker.unconfirmed[target_id]
+        checker.note(
+            LedgerNote.OUT_OF_SCOPE,
+            f"the {UPGRADE_CONFIRMED} entry at seq {confirmation.seq}, after "
+            "the scope, confirms this cluster change, which the bundle cannot "
+            "check",
+            seq=seq,
+            entry_id=target_id,
+        )
 
     def _reapplied_after_scope(
         self, checker: _Checker, context: dict[int, StoredEntry], last: int

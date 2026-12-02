@@ -1,5 +1,5 @@
 {
-  "description": "CLUSTER_CHANGED: a pg_upgrade recorded at seq 2",
+  "description": "CLUSTER_CHANGED: a pg_upgrade recorded at seq 2, confirmed by the ledger.upgrade_confirmed entry at seq 3",
   "bundle": "cluster-changed.zip",
   "options": {
     "keys": [
@@ -7,7 +7,7 @@
       "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
     ],
     "checkpoints": [
-      "audit.example/ledger/box-1/i1\n2\nfdup2MWxFbcwqRw+7wU574rvP+cdJFibtq0FPVbgEW4=\n\n— audit.example/sealer Lyk2Krt/89PpRKawHGV9Z2sbmKsxErOUUwX4nvrfnGBgZASUMcBhUCJ9IPBM1o52b1D2EqjAG4yY7eqa9q4rLbSjFAc=\n"
+      "audit.example/ledger/box-1/i1\n3\nPdAgyYnspH5b766TmMtPUYQ1K37yykN71F9Wf3cNTfw=\n\n— audit.example/sealer Lyk2KkaKPYdc/EaZULqwDVlbaTELypMhSnQblGj1aeB2KeOXp+AIHrvQNg2LIMK700UpL8ziR7uH0MYD0cwYjy67xgA=\n"
     ],
     "key_history": null,
     "require_signatures": false,
@@ -16,7 +16,7 @@
   "expected": {
     "status": "VALID_WITH_NOTES",
     "anchor": "ANCHORED",
-    "verified_to": 2,
+    "verified_to": 3,
     "failures": [],
     "notes": [
       {

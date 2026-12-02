@@ -1295,7 +1295,113 @@ def test_a_cluster_change_and_an_unknown_package_type_are_noted(
     assert [(n.kind, n.seq) for n in report.notes] == [
         (LedgerNote.CLUSTER_CHANGED, 21),
         (LedgerNote.UNKNOWN_TYPE, 23),
+        (LedgerNote.UNCONFIRMED_UPGRADE, 21),
     ]
+    (unconfirmed,) = [
+        n for n in report.notes if n.kind is LedgerNote.UNCONFIRMED_UPGRADE
+    ]
+    assert unconfirmed.entry_id == heads_entry_id(engine, tables, 21)
+
+
+def test_a_confirmed_cluster_change_is_noted_only_as_a_change(
+    engine: Engine, tables: LedgerTables, heads: dict[int, Head]
+) -> None:
+    with engine.begin() as conn:
+        restore(conn, tables, UPGRADE)
+    before = run(engine, tables)
+    assert LedgerNote.UNCONFIRMED_UPGRADE in before.kinds()
+    with engine.begin() as conn:
+        confirmed = ledger.confirm_upgrade(conn, tables, CHAIN, 21, actor="ops")
+        written = entry_at(conn, tables, 23)
+    assert confirmed.seq == 23
+    assert written.attributes == {
+        "entry_id": str(heads_entry_id(engine, tables, 21)),
+        "incarnation": 1,
+        "seq": 21,
+    }
+    report = run(engine, tables)
+    assert report.status is Status.VALID_WITH_NOTES, report.failures
+    assert [(n.kind, n.seq) for n in report.notes] == [(LedgerNote.CLUSTER_CHANGED, 21)]
+    # A run after the cluster change reads the entry it names from the table.
+    later = run(engine, tables, since=before)
+    assert later.entries == 1
+    assert later.status is Status.VALID, later.failures + later.notes
+
+
+def confirmation(target: Any, **changes: Any) -> Entry:
+    attributes = {
+        "entry_id": str(target.entry_id),
+        "incarnation": target.incarnation,
+        "seq": target.seq,
+        **changes,
+    }
+    return Entry("ledger.upgrade_confirmed", attributes=attributes)
+
+
+@pytest.mark.parametrize(
+    ("changes", "at", "detail"),
+    [
+        pytest.param({}, 5, "not a ledger.cluster_changed", id="not-a-change"),
+        pytest.param({"seq": 99}, 21, "no earlier entry", id="no-entry"),
+        pytest.param(
+            {"entry_id": str(uuid.UUID(int=7))}, 21, "another entry id", id="id"
+        ),
+        pytest.param({"incarnation": 2}, 21, "incarnation", id="incarnation"),
+        pytest.param({"seq": "21"}, 21, "attributes", id="seq-text"),
+        pytest.param({"note": "x"}, 21, "attributes", id="extra"),
+        pytest.param({"entry_id": "NOT-A-UUID"}, 21, "attributes", id="entry-id-form"),
+    ],
+)
+def test_a_confirmation_that_names_no_cluster_change_fails(
+    engine: Engine,
+    tables: LedgerTables,
+    heads: dict[int, Head],
+    changes: dict[str, Any],
+    at: int,
+    detail: str,
+) -> None:
+    with engine.begin() as conn:
+        restore(conn, tables, UPGRADE)
+        forge(conn, tables, confirmation(entry_at(conn, tables, at), **changes))
+    report = run(engine, tables)
+    only(report, LedgerFailure.MALFORMED_ENTRY)
+    assert report.failures[0].seq == 23
+    assert detail in report.failures[0].detail
+    assert LedgerNote.UNCONFIRMED_UPGRADE in report.kinds()
+
+
+def test_a_second_confirmation_fails(
+    engine: Engine, tables: LedgerTables, heads: dict[int, Head]
+) -> None:
+    with engine.begin() as conn:
+        restore(conn, tables, UPGRADE)
+        ledger.confirm_upgrade(conn, tables, CHAIN, 21)
+        forge(conn, tables, confirmation(entry_at(conn, tables, 21)))
+    report = run(engine, tables)
+    only(report, LedgerFailure.MALFORMED_ENTRY)
+    assert report.failures[0].seq == 24
+    assert "confirmed already" in report.failures[0].detail
+    assert report.kinds() == {
+        LedgerFailure.MALFORMED_ENTRY,
+        LedgerNote.CLUSTER_CHANGED,
+    }
+
+
+async def test_averify_reports_an_unconfirmed_upgrade(
+    async_engine: AsyncEngine,
+    engine: Engine,
+    tables: LedgerTables,
+    heads: dict[int, Head],
+) -> None:
+    with engine.begin() as conn:
+        restore(conn, tables, UPGRADE)
+    async with async_engine.connect() as conn:
+        report = await ledger.averify(conn, tables, CHAIN)
+    assert report.status is Status.VALID_WITH_NOTES
+    assert report.kinds() == {
+        LedgerNote.CLUSTER_CHANGED,
+        LedgerNote.UNCONFIRMED_UPGRADE,
+    }
 
 
 @pytest.mark.parametrize(
@@ -1319,6 +1425,7 @@ def test_a_malformed_cluster_change(
     assert report.kinds() == {
         LedgerFailure.MALFORMED_ENTRY,
         LedgerNote.CLUSTER_CHANGED,
+        LedgerNote.UNCONFIRMED_UPGRADE,
     }
 
 

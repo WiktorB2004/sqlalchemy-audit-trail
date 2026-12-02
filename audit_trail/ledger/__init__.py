@@ -41,7 +41,11 @@ row audit and write in the same transaction.
   was (see "Restore detection" in ``audit_trail.ledger._migrations``).
   ``record_maintenance`` and ``arecord_maintenance`` append
   ``ledger.maintenance`` with a reason code, to explain an incarnation
-  that planned work started.
+  that planned work started. A ``pg_upgrade`` gives
+  ``ledger.cluster_changed`` and no new incarnation; ``confirm_upgrade``
+  and ``aconfirm_upgrade`` append ``ledger.upgrade_confirmed`` once the
+  owner has checked the chain against a checkpoint taken before it, and
+  until then a verifier notes it ``UNCONFIRMED_UPGRADE``.
 - ``prepare_checkpoint`` returns the unsigned checkpoint of a verified
   head, a C2SP tlog-checkpoint whose origin names the chain and its
   incarnation, holding no lock while the host signs it;
@@ -147,6 +151,7 @@ if TYPE_CHECKING:
         NEW_TIMELINE,
         RECREATED,
         RESTORED,
+        UPGRADE_CONFIRMED,
         ChainConfig,
         Entry,
         Head,
@@ -202,6 +207,10 @@ if TYPE_CHECKING:
     from audit_trail.ledger._tree import (
         ConsistencyProof,
         InclusionProof,
+    )
+    from audit_trail.ledger._upgrade import (
+        aconfirm_upgrade,
+        confirm_upgrade,
     )
     from audit_trail.ledger._verify import (
         LedgerFailure,
@@ -271,9 +280,11 @@ _LAZY = {
     "RestoreKit": "_kit",
     "RestoreRefusedError": "_restore",
     "TYPE_PATTERN": "_schema",
+    "UPGRADE_CONFIRMED": "_entry",
     "aappend": "_append",
     "aappend_many": "_append",
     "achange_config": "_erase",
+    "aconfirm_upgrade": "_upgrade",
     "aconsistency_proof": "_proof",
     "acreate_chain": "_append",
     "add": "_buffer",
@@ -292,6 +303,7 @@ _LAZY = {
     "build_ledger_tables": "_schema",
     "change_config": "_erase",
     "checkpoint_origin": "_checkpoint",
+    "confirm_upgrade": "_upgrade",
     "consistency_proof": "_proof",
     "create_chain": "_append",
     "create_ledger_sql": "_migrations",
@@ -351,6 +363,7 @@ __all__ = [
     "RECREATED",
     "RESTORED",
     "TYPE_PATTERN",
+    "UPGRADE_CONFIRMED",
     "Anchor",
     "BundleError",
     "CanonicalEncodingError",
@@ -388,6 +401,7 @@ __all__ = [
     "aappend",
     "aappend_many",
     "achange_config",
+    "aconfirm_upgrade",
     "aconsistency_proof",
     "acreate_chain",
     "add",
@@ -406,6 +420,7 @@ __all__ = [
     "build_ledger_tables",
     "change_config",
     "checkpoint_origin",
+    "confirm_upgrade",
     "consistency_proof",
     "create_chain",
     "create_ledger_sql",
