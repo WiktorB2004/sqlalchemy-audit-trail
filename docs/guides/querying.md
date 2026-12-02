@@ -175,6 +175,8 @@ page = audit.query.list_groups(session, visibility=visibility)
 
 Each field is a set of allowed values: `object_types`, `verbs` and `scope_ids`. `None` means no restriction and an empty set allows nothing. A `NULL` column never passes a restriction that is set, so with `scope_ids={"t1"}`, entries without a scope are hidden. In `list_groups` it restricts both which transactions are listed and which of their entries a group shows. `get`, `object_history`, `related`, `access_summary` and `LabelResolver.resolve` take the same `visibility` argument; pass it to every call.
 
+A group shows only the entries the caller may see, so it does not say by itself that its transaction did more. With `Visibility(mark_hidden=True)`, `Group.partial` is `True` on the groups of `list_groups`, `object_history` and `related` whose transaction has entries that the row rules hide, so a list view can show "some changes are hidden". It costs one more query per page, over the page's partitions only. Entries that compaction merges away, or that `object_history` leaves out as not part of the record's history, do not count. Without `mark_hidden`, `partial` is always `False`.
+
 ## One entry
 
 ```python

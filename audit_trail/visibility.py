@@ -167,7 +167,9 @@ class Visibility:
             or ``meta.<key>`` for one key of ``meta``.
         types: Rules per object type.
         mark_hidden: Whether a group says that some of its entries are
-            hidden.
+            hidden: sets ``Group.partial`` on the groups of ``list_groups``,
+            ``object_history`` and ``related`` whose transaction has entries
+            that the row rules hide, at the cost of one more query per page.
 
     Raises:
         TypeError: A collection field is a ``str`` instead of a collection of
