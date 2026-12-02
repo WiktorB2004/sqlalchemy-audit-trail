@@ -28,6 +28,12 @@ row audit and write in the same transaction.
   chain's config, recorded in ``ledger.config_changed``; ``aerase`` and
   ``achange_config`` are their async forms. ``ledger_eraser_grant_statements``
   lists the grants of an optional eraser role.
+- Every append first checks whether the database was restored, and starts
+  a new incarnation with a ``ledger.incarnation_started`` entry when it
+  was (see "Restore detection" in ``audit_trail.ledger._migrations``).
+  ``record_maintenance`` and ``arecord_maintenance`` append
+  ``ledger.maintenance`` with a reason code, to explain an incarnation
+  that planned work started.
 
 The entry body, the leaf input and the tree are described in
 ``audit_trail.ledger._entry``. Types and reason codes starting with
@@ -43,13 +49,21 @@ from audit_trail.ledger._append import (
     acreate_chain,
     append,
     append_many,
+    arecord_maintenance,
     create_chain,
+    record_maintenance,
 )
 from audit_trail.ledger._buffer import PendingHead, add
 from audit_trail.ledger._entry import (
     CHAIN_STARTED,
+    CLUSTER_CHANGED,
     CONFIG_CHANGED,
     ERASED,
+    INCARNATION_STARTED,
+    MAINTENANCE,
+    NEW_CLUSTER,
+    NEW_TIMELINE,
+    RECREATED,
     ChainConfig,
     Entry,
     Head,
@@ -84,10 +98,16 @@ from audit_trail.ledger._schema import (
 __all__ = [
     "CHAIN_PATTERN",
     "CHAIN_STARTED",
+    "CLUSTER_CHANGED",
     "CONFIG_CHANGED",
     "ERASED",
     "GROUP_PATTERN",
+    "INCARNATION_STARTED",
+    "MAINTENANCE",
+    "NEW_CLUSTER",
+    "NEW_TIMELINE",
     "REASON_CODE_PATTERN",
+    "RECREATED",
     "TYPE_PATTERN",
     "ChainConfig",
     "Entry",
@@ -104,6 +124,7 @@ __all__ = [
     "aerase",
     "append",
     "append_many",
+    "arecord_maintenance",
     "build_ledger_tables",
     "change_config",
     "create_chain",
@@ -117,4 +138,5 @@ __all__ = [
     "leaf_input",
     "ledger_eraser_grant_statements",
     "ledger_grant_statements",
+    "record_maintenance",
 ]

@@ -41,6 +41,48 @@ the columns say and what the leaf hashes. They do not prove that the
 ``attributes``, the ``actor`` string or the payload values are canonical
 (sorted keys, no duplicate keys inside, the canonical escapes and
 numbers): that is the verifier's job, which re-encodes the stored bytes.
+
+Restore detection
+-----------------
+
+When the chain's config has ``detect_restores`` on, every append first
+calls ``audit_ledger_detect_restore``, which takes the chain's lock, reads
+the setting under it, and compares the identity stored on the state row
+with the one ``audit_ledger_cluster_identity`` observes: the system
+identifier (``pg_control_system()``), the WAL timeline (the first 8 hex
+digits of ``pg_walfile_name(pg_current_wal_lsn())``; the checkpoint's
+timeline lags a promotion by seconds), the state table's OID and the
+server's major version. The first rule that matches applies:
+
+1. The state table's OID changed: a new incarnation, cause
+   ``new_cluster`` if the system identifier changed too, else
+   ``recreated`` (a dump restored into the same cluster).
+2. The system identifier changed and the major version is higher
+   (``pg_upgrade``): a ``ledger.cluster_changed`` entry and no new
+   incarnation, whatever the timeline did (``pg_upgrade`` starts the new
+   cluster's own).
+3. The system identifier changed: a new incarnation, cause
+   ``new_cluster`` (``pg_createsubscriber`` on a standby, say).
+4. The timeline changed: a new incarnation, cause ``new_timeline``
+   (point-in-time recovery, a promoted standby).
+5. Otherwise nothing.
+
+A new incarnation increments ``incarnation`` and appends
+``ledger.incarnation_started`` as its first entry, before the caller's
+entries; the sequence and the tree go on. The stored identity is updated
+in the same call, whatever the rule. A chain whose only entry is its
+``ledger.chain_started`` has nothing to protect: its identity is updated,
+and nothing is appended.
+
+The database cannot see a rollback of a VM or file-system snapshot, a
+file-level copy started without archive recovery, or a data-only restore
+into the existing tables, and a restore followed by ``pg_upgrade`` before
+the next append shows only as ``ledger.cluster_changed``. Compare the
+chain with the newest external checkpoint after one.
+
+A standby cannot append or create a chain: its transactions are read-only,
+and ``pg_walfile_name`` refuses to run during recovery as well. A standby
+promoted to a primary appends again, in a new incarnation (rule 4).
 """
 
 from __future__ import annotations
@@ -148,7 +190,10 @@ BEGIN
     END IF;
 
     -- The chain's lock: every append to the chain waits here, under the
-    -- caller's lock_timeout, until the transaction holding it ends.
+    -- caller's lock_timeout, until the transaction holding it ends. The
+    -- detect function takes it first, and may append the package's entry
+    -- for a restore it detects (through this function) before the bodies.
+    PERFORM @detect_restore@(p_chain);
     SELECT s.incarnation, s.size, s.frontier
     INTO v_incarnation, v_size, v_frontier
     FROM @state@ AS s
@@ -360,15 +405,11 @@ BEGIN
     END IF;
     v_detect := (p_config ->> 'detect_restores')::boolean;
     IF v_detect THEN
-        -- The cluster identity; this fails where the functions cannot be
-        -- called, which the config must then say by turning detection off.
-        SELECT c.system_identifier INTO v_system_identifier
-        FROM pg_control_system() AS c;
-        -- The first 8 hex digits of a WAL file name are its timeline.
-        v_timeline := ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))
-            ::bit(32)::bigint;
-        v_table_oid := to_regclass('@state_name@')::oid::bigint;
-        v_server_major := current_setting('server_version_num')::integer / 10000;
+        -- This fails where the identity functions cannot be called, which
+        -- the config must then say by turning detection off.
+        SELECT i.system_identifier, i.timeline, i.table_oid, i.server_major
+        INTO v_system_identifier, v_timeline, v_table_oid, v_server_major
+        FROM @cluster_identity@() AS i;
     END IF;
 
     INSERT INTO @state@ (
@@ -400,6 +441,197 @@ BEGIN
     SELECT * FROM @append_entries@(
         p_chain, ARRAY[p_body], '{}'::integer[], '{}'::text[], '{}'::bytea[],
         '{}'::bytea[]
+    );
+END
+$ledger$
+"""
+
+# The body of a package entry the functions write themselves, from v_actor
+# (a JSON string or null), v_attributes (canonical JSON text), v_type and
+# v_time: the layout encode_entry writes, with no commitments, the time as
+# declared_at and a random id.
+_PACKAGE_BODY = """convert_to(
+        '{"actor":' || v_actor || ',"attributes":' || v_attributes
+        || ',"commitments":{},"declared_at":"'
+        || to_char(v_time AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        || '","id":"' || gen_random_uuid()::text || '","type":"' || v_type
+        || '","type_version":1}',
+        'UTF8'
+    )"""
+
+_CLUSTER_IDENTITY = """
+CREATE OR REPLACE FUNCTION @fn@()
+RETURNS TABLE (
+    system_identifier bigint, timeline bigint, table_oid bigint, server_major integer
+)
+@definer@
+AS $ledger$
+#variable_conflict use_column
+BEGIN
+    -- pg_walfile_name refuses to run during recovery: on a standby, which
+    -- cannot append anyway, this fails.
+    RETURN QUERY
+    SELECT
+        (SELECT c.system_identifier FROM pg_control_system() AS c),
+        -- The first 8 hex digits of a WAL file name are its timeline.
+        ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::bigint,
+        to_regclass('@state_name@')::oid::bigint,
+        current_setting('server_version_num')::integer / 10000;
+END
+$ledger$
+"""
+
+_DETECT_RESTORE = """
+CREATE OR REPLACE FUNCTION @fn@(p_chain text)
+RETURNS void
+@definer@
+AS $ledger$
+#variable_conflict use_column
+DECLARE
+    v_size bigint;
+    v_incarnation integer;
+    v_detect boolean;
+    v_old_system bigint;
+    v_old_timeline bigint;
+    v_old_oid bigint;
+    v_old_major integer;
+    v_system bigint;
+    v_timeline bigint;
+    v_oid bigint;
+    v_major integer;
+    v_cause text;
+    v_type text;
+    v_actor text := 'null';
+    v_attributes text;
+    v_time timestamptz;
+BEGIN
+    -- The chain's lock, which the append that called this goes on holding.
+    SELECT s.size, s.incarnation, s.system_identifier, s.timeline, s.table_oid,
+        s.server_major
+    INTO v_size, v_incarnation, v_old_system, v_old_timeline, v_old_oid,
+        v_old_major
+    FROM @state@ AS s
+    WHERE s.chain = p_chain
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        -- The append that called this says so.
+        RETURN;
+    END IF;
+    -- The setting is read, and may change, only under the lock.
+    SELECT c.detect_restores INTO v_detect
+    FROM @config@ AS c
+    WHERE c.chain = p_chain;
+    IF NOT coalesce(v_detect, false) THEN
+        RETURN;
+    END IF;
+    SELECT i.system_identifier, i.timeline, i.table_oid, i.server_major
+    INTO v_system, v_timeline, v_oid, v_major
+    FROM @cluster_identity@() AS i;
+    IF (v_old_system, v_old_timeline, v_old_oid, v_old_major)
+        IS NOT DISTINCT FROM (v_system, v_timeline, v_oid, v_major)
+    THEN
+        RETURN;
+    END IF;
+
+    -- The first rule that matches. A chain whose only entry is its
+    -- ledger.chain_started has nothing to protect: its identity is only
+    -- updated. So is an identity not stored before.
+    IF v_size > 1 AND v_old_system IS NOT NULL THEN
+        IF v_oid <> v_old_oid THEN
+            v_cause := CASE
+                WHEN v_system <> v_old_system THEN '@new_cluster@'
+                ELSE '@recreated@'
+            END;
+        ELSIF v_system <> v_old_system AND v_major > v_old_major THEN
+            -- pg_upgrade, which copies the data files as they are. The
+            -- timeline is ignored: the new cluster starts its own.
+            v_type := '@cluster_changed@';
+        ELSIF v_system <> v_old_system THEN
+            v_cause := '@new_cluster@';
+        ELSIF v_timeline <> v_old_timeline THEN
+            v_cause := '@new_timeline@';
+        END IF;
+    END IF;
+    IF v_cause IS NOT NULL THEN
+        v_incarnation := v_incarnation + 1;
+        v_type := '@incarnation_started@';
+    END IF;
+    UPDATE @state@ AS s
+    SET incarnation = v_incarnation,
+        system_identifier = v_system,
+        timeline = v_timeline,
+        table_oid = v_oid,
+        server_major = v_major
+    WHERE s.chain = p_chain;
+    IF v_type IS NULL THEN
+        RETURN;
+    END IF;
+
+    -- Canonical JSON: keys sorted, the system identifier a string.
+    v_attributes := format(
+        '{%s"from":%s,"to":%s}',
+        CASE WHEN v_cause IS NULL THEN '' ELSE format('"cause":"%s",', v_cause) END,
+        format(
+            '{"server_major":%s,"system_identifier":"%s","table_oid":%s,"timeline":%s}',
+            v_old_major, v_old_system, v_old_oid, v_old_timeline
+        ),
+        format(
+            '{"server_major":%s,"system_identifier":"%s","table_oid":%s,"timeline":%s}',
+            v_major, v_system, v_oid, v_timeline
+        )
+    );
+    v_time := clock_timestamp();
+    -- The stored identity matches now, so the detect call of this append
+    -- has nothing to do.
+    PERFORM *
+    FROM @append_entries@(
+        p_chain, ARRAY[@package_body@], '{}'::integer[], '{}'::text[],
+        '{}'::bytea[], '{}'::bytea[]
+    );
+END
+$ledger$
+"""
+
+_RECORD_MAINTENANCE = """
+CREATE OR REPLACE FUNCTION @fn@(p_chain text, p_reason text, p_actor text)
+RETURNS TABLE (@head@)
+@definer@
+AS $ledger$
+#variable_conflict use_column
+DECLARE
+    v_incarnation integer;
+    v_type text := '@maintenance@';
+    -- to_json quotes a string as the canonical encoding does.
+    v_actor text := coalesce(to_json(p_actor)::text, 'null');
+    v_attributes text;
+    v_time timestamptz;
+BEGIN
+    IF coalesce(
+        p_reason !~ '@reason_code_pattern@'
+        OR lower(left(p_reason, @reserved_length@)) = '@reserved_prefix@',
+        true
+    ) THEN
+        RAISE EXCEPTION 'ledger: a reason code must match % and not start with %',
+            '@reason_code_pattern@', '@reserved_prefix@'
+            USING ERRCODE = '22023';
+    END IF;
+    -- A restore detected now starts its incarnation first, so the entry
+    -- names the incarnation it explains.
+    PERFORM @detect_restore@(p_chain);
+    SELECT s.incarnation INTO v_incarnation
+    FROM @state@ AS s
+    WHERE s.chain = p_chain
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ledger: there is no chain named %', p_chain
+            USING ERRCODE = 'P0002';
+    END IF;
+    v_attributes := format('{"incarnation":%s,"reason":"%s"}', v_incarnation, p_reason);
+    v_time := clock_timestamp();
+    RETURN QUERY
+    SELECT * FROM @append_entries@(
+        p_chain, ARRAY[@package_body@], '{}'::integer[], '{}'::text[],
+        '{}'::bytea[], '{}'::bytea[]
     );
 END
 $ledger$
@@ -491,6 +723,15 @@ def _render(template: str, tables: LedgerTables, fn: str) -> str:
         "node": _table(tables.node),
         "config": _table(tables.config),
         "append_entries": _name(tables, _schema.APPEND_ENTRIES_FUNCTION),
+        "cluster_identity": _name(tables, _schema.CLUSTER_IDENTITY_FUNCTION),
+        "detect_restore": _name(tables, _schema.DETECT_RESTORE_FUNCTION),
+        "package_body": _PACKAGE_BODY,
+        "incarnation_started": _entry.INCARNATION_STARTED,
+        "cluster_changed": _entry.CLUSTER_CHANGED,
+        "maintenance": _entry.MAINTENANCE,
+        "new_cluster": _entry.NEW_CLUSTER,
+        "recreated": _entry.RECREATED,
+        "new_timeline": _entry.NEW_TIMELINE,
         "body_keys": ", ".join(f"'{key}'" for key in _entry.BODY_KEYS),
         "body_key_count": str(len(_entry.BODY_KEYS)),
         "type_pattern": _schema.TYPE_PATTERN,
@@ -533,6 +774,21 @@ _FUNCTIONS = (
         _schema.CHANGE_CONFIG_ARGUMENTS,
         _erase_sql.CHANGE_CONFIG,
     ),
+    (
+        _schema.CLUSTER_IDENTITY_FUNCTION,
+        _schema.CLUSTER_IDENTITY_ARGUMENTS,
+        _CLUSTER_IDENTITY,
+    ),
+    (
+        _schema.DETECT_RESTORE_FUNCTION,
+        _schema.DETECT_RESTORE_ARGUMENTS,
+        _DETECT_RESTORE,
+    ),
+    (
+        _schema.RECORD_MAINTENANCE_FUNCTION,
+        _schema.RECORD_MAINTENANCE_ARGUMENTS,
+        _RECORD_MAINTENANCE,
+    ),
 )
 
 
@@ -563,7 +819,7 @@ def create_ledger_statements(tables: LedgerTables) -> list[str]:
 
     The schema (``IF NOT EXISTS``), the five tables and their indexes (``IF
     NOT EXISTS``), a check that ``current_user`` owns each table, and the
-    five ``SECURITY DEFINER`` functions (``CREATE OR REPLACE``), each with
+    ``SECURITY DEFINER`` functions (``CREATE OR REPLACE``), each with
     ``EXECUTE`` revoked from ``PUBLIC``:
 
     - ``audit_ledger_append(chain, bodies, payload_entries, payload_groups,
@@ -577,6 +833,11 @@ def create_ledger_statements(tables: LedgerTables) -> list[str]:
       calls;
     - ``audit_ledger_change_config(chain, config, body)``, which
       ``change_config`` calls.
+    - ``audit_ledger_cluster_identity()``, which reads the cluster identity;
+    - ``audit_ledger_detect_restore(chain)``, which every append calls
+      first (see "Restore detection");
+    - ``audit_ledger_record_maintenance(chain, reason, actor)``, which
+      ``record_maintenance`` calls.
 
     The role that runs them owns the tables and the functions, and the
     functions write as that role; grant the application what
@@ -635,16 +896,16 @@ def ledger_grant_statements(
     ``USAGE`` on the schema, ``SELECT`` on the five tables and ``EXECUTE`` on
     ``audit_ledger_append``. No ``INSERT``, ``UPDATE`` or ``DELETE``: the
     role writes only through the function, so it can append new entries but
-    not change, reorder or delete existing ones. Creating a chain or
-    changing its config needs the owner of the functions, or ``EXECUTE`` on
-    ``audit_ledger_create_chain`` or ``audit_ledger_change_config`` granted
-    separately.
+    not change, reorder or delete existing ones. Creating a chain, changing
+    its config or recording maintenance needs the owner of the functions, or
+    ``EXECUTE`` on ``audit_ledger_create_chain``,
+    ``audit_ledger_change_config`` or ``audit_ledger_record_maintenance``
+    granted separately.
 
-    The statements also revoke ``EXECUTE`` on ``audit_ledger_append_entries``,
-    ``audit_ledger_create_chain``, ``audit_ledger_change_config`` and, unless
-    ``erase`` is set, ``audit_ledger_erase`` from the role, in case default
-    privileges (``ALTER DEFAULT PRIVILEGES ... GRANT EXECUTE ON FUNCTIONS``)
-    granted it when the functions were created.
+    The statements also revoke ``EXECUTE`` on every other ledger function
+    and, unless ``erase`` is set, ``audit_ledger_erase`` from the role, in
+    case default privileges (``ALTER DEFAULT PRIVILEGES ... GRANT EXECUTE ON
+    FUNCTIONS``) granted it when the functions were created.
 
     Run them as the owner of the ledger tables, after
     ``create_ledger_tables``.
@@ -717,6 +978,12 @@ def _revoke_statements(tables: LedgerTables, grantee: str) -> list[str]:
             (_schema.APPEND_ENTRIES_FUNCTION, _schema.APPEND_ARGUMENTS),
             (_schema.CREATE_CHAIN_FUNCTION, _schema.CREATE_CHAIN_ARGUMENTS),
             (_schema.CHANGE_CONFIG_FUNCTION, _schema.CHANGE_CONFIG_ARGUMENTS),
+            (_schema.CLUSTER_IDENTITY_FUNCTION, _schema.CLUSTER_IDENTITY_ARGUMENTS),
+            (_schema.DETECT_RESTORE_FUNCTION, _schema.DETECT_RESTORE_ARGUMENTS),
+            (
+                _schema.RECORD_MAINTENANCE_FUNCTION,
+                _schema.RECORD_MAINTENANCE_ARGUMENTS,
+            ),
         )
     ]
 
