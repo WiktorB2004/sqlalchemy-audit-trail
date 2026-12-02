@@ -235,7 +235,8 @@ def insert_rows(env: Env, rows: list[Row]) -> dict[int, str]:
 
 
 def only(field: str, value: frozenset[str] | None) -> Visibility:
-    return Visibility(**{field: value})
+    rules: dict[str, Any] = {field: value}
+    return Visibility(**rules)
 
 
 # get
