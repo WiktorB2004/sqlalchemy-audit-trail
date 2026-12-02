@@ -15,6 +15,7 @@ compromised key from the verifier used for newly received checkpoints.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -138,9 +139,29 @@ class KeyHistory:
         ``{key_id: {"valid_from": n, "retired_at": n | null,
         "compromised_from": n | null}}``, canonically encoded: the form the
         command line's ``--key-history`` file holds, and ``history`` in a
-        bundle's ``keys.json``.
+        bundle's ``keys.json``. ``from_json`` reads it back.
         """
         return canonical(history_to_mapping(self)).decode("utf-8")
+
+    @classmethod
+    def from_json(cls, text: str) -> KeyHistory:
+        """Read a history back from ``to_json``, or a key history file.
+
+        The text need not be canonical: a file written by hand reads too. A
+        window may leave out a field, which then takes its default.
+
+        Args:
+            text: The JSON text, as ``to_json`` gives it.
+
+        Raises:
+            ValueError: The text is not JSON (the JSON error is the cause),
+                is not the form ``to_json`` writes, or a window is not valid.
+        """
+        try:
+            value = json.loads(text)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("a key history is JSON text") from exc
+        return history_from_mapping(value)
 
     def check(self, key_id: str, position: int) -> tuple[KeyProblem, str] | None:
         """Why ``key_id``'s signature at ``position`` does not count, and a
