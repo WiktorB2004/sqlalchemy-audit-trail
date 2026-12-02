@@ -132,6 +132,10 @@ Per-column `exclude`, `redact` and `hash` policies, `Pseudonymized` payload fiel
 
 `list_groups()` lists entries grouped by transaction, with keyset pagination. `Visibility` restrictions fail closed: `None` means no restriction, an empty set allows nothing, and a `NULL` column never passes a restriction that is set.
 
+### An evidence ledger
+
+`audit_trail.ledger` is an append-only log of entries you write explicitly, in its own tables: gapless numbers, a receipt per entry at commit, RFC 9162 inclusion and consistency proofs, signed checkpoints, erasable payload with receipts, restores recorded in the log, and bundles an auditor checks without the database. See [the ledger guide](https://wiktorb2004.github.io/sqlalchemy-audit-trail/guides/ledger/).
+
 ### Sync, async and FastAPI
 
 `Session` and `AsyncSession` on psycopg 3 or asyncpg. `audit_trail.integrations.fastapi` adds ASGI middleware for the request context (the client IP is read from `X-Forwarded-For` only behind trusted proxies), a session dependency, and `set_actor()` for after authentication.
