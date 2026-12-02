@@ -340,12 +340,16 @@ def single_table_models() -> type[DeclarativeBase]:
             visibility={"user": TypeRule(hidden_fields={"salary", "budget"})}
         )
 
+    # The registry refers to its classes weakly; keep them alive.
     Base.models = (Employee, Manager, Director)
     return Base
 
 
 def test_inherited_single_table_models_use_their_own_object_type() -> None:
-    resolve = by_actor_type({"user": UNRESTRICTED}, models=single_table_models())
+    # Held until the resolver has read the models: the resolver keeps only
+    # the registry, which refers to its classes weakly.
+    base = single_table_models()
+    resolve = by_actor_type({"user": UNRESTRICTED}, models=base)
 
     assert same(
         resolve(ctx("user")),
