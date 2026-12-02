@@ -59,7 +59,7 @@ from sqlalchemy.exc import NoReferenceError
 
 from audit_trail._compaction import ActivityData, ActivityRow, FieldChange, compact_rows
 from audit_trail.checks import _registry_of
-from audit_trail.diff import REDACTED, UNKNOWN, field_policy, options_of
+from audit_trail.diff import MASKED, REDACTED, UNKNOWN, field_policy, options_of
 from audit_trail.integrity import _schema as integrity_schema
 from audit_trail.serialization import JSONValue
 from audit_trail.tables import AuditTables, audit_connection, build_tables
@@ -205,6 +205,10 @@ class TransactionHeader:
     ``data.context`` snapshot of the group's earliest visible entry and from
     that entry's columns, and ``from_snapshot`` is ``True``.
 
+    The fields that the read's ``Visibility`` hides
+    (``hidden_header_fields``) are ``None`` and named in ``masked``; a hidden
+    ``meta.<key>`` is left out of ``meta``.
+
     Attributes:
         id: The transaction id.
         issued_at: Start of the database transaction (``created_at`` of its
@@ -223,6 +227,9 @@ class TransactionHeader:
         scope_id: ``scope_id`` of the group's earliest visible entry.
         meta: Extra host context.
         from_snapshot: Whether the header was rebuilt from an entry.
+        masked: The ``hidden_header_fields`` of the read's ``Visibility``:
+            field names, ``meta`` or ``meta.<key>``; empty when nothing is
+            hidden.
     """
 
     id: int
@@ -241,6 +248,7 @@ class TransactionHeader:
     scope_id: str | None
     meta: dict[str, JSONValue] | None
     from_snapshot: bool
+    masked: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -250,7 +258,9 @@ class Group:
     Attributes:
         transaction: The transaction header.
         activities: The visible entries of every severity, in ``id`` order,
-            compacted unless the listing asked for raw rows. Never empty.
+            compacted unless the listing asked for raw rows, with the values
+            that the read's ``Visibility`` hides masked (see ``Visibility``).
+            Never empty.
     """
 
     transaction: TransactionHeader
@@ -294,7 +304,8 @@ class ActivityDetail:
     """One entry with the header of its transaction.
 
     Attributes:
-        activity: The entry, as stored (not compacted).
+        activity: The entry, as stored (not compacted), with the values that
+            the read's ``Visibility`` hides masked (see ``Visibility``).
         transaction: The header of its transaction, rebuilt from the entry's
             snapshot when the ``audit_transaction`` row no longer exists.
     """
@@ -305,6 +316,10 @@ class ActivityDetail:
 
 class AccessCount(NamedTuple):
     """How often one actor accessed an object.
+
+    When the read's ``Visibility`` hides ``actor_id``, a summary is a single
+    count over all actors, with ``actor_id`` ``"[hidden]"`` (``MASKED``), or
+    ``None`` when no entry has an actor.
 
     Attributes:
         actor_id: The actor; ``None`` for entries without an actor.
@@ -466,7 +481,8 @@ class AuditQuery:
                 ``compact_rows``); ``False`` returns the raw rows.
 
         Returns:
-            The page.
+            The page, with the values that ``visibility`` hides masked (see
+            ``Visibility``).
 
         Raises:
             ValueError: ``limit`` is below 1, or ``since``, ``until`` or a
@@ -615,6 +631,8 @@ class AuditQuery:
         Returns:
             The entry and its header, or ``None`` when there is no such entry
             or ``visibility`` hides it; the two cases are indistinguishable.
+            The values that ``visibility`` hides are masked in both (see
+            ``Visibility``).
 
         Raises:
             ValueError: ``created_at`` is not timezone-aware.
@@ -637,7 +655,7 @@ class AuditQuery:
         if row is None:
             return None
         activity = _activity(row)
-        header = (
+        found = (
             connection.execute(
                 select(*_read(t, _HEADER_COLUMNS)).where(
                     t.c.id == activity["transaction_id"],
@@ -647,7 +665,13 @@ class AuditQuery:
             .mappings()
             .first()
         )
-        return ActivityDetail(activity=activity, transaction=_header(header, activity))
+        header = _header(found, activity)
+        if visibility is not None:
+            from audit_trail.visibility import _mask_activity, _mask_header
+
+            activity = _mask_activity(activity, visibility)
+            header = _mask_header(header, visibility)
+        return ActivityDetail(activity=activity, transaction=header)
 
     async def aget(
         self,
@@ -733,7 +757,8 @@ class AuditQuery:
                 ``False`` returns the raw rows.
 
         Returns:
-            The page.
+            The page, with the values that ``visibility`` hides masked (see
+            ``Visibility``).
 
         Raises:
             ValueError: ``limit`` is below 1, or ``since``, ``until`` or the
@@ -844,7 +869,8 @@ class AuditQuery:
                 ``False`` returns the raw rows.
 
         Returns:
-            The page.
+            The page, with the values that ``visibility`` hides masked (see
+            ``Visibility``).
 
         Raises:
             ValueError: ``limit`` is below 1, or ``since``, ``until`` or the
@@ -931,7 +957,9 @@ class AuditQuery:
             visibility: What the caller may see; ``None`` counts everything.
 
         Returns:
-            One count per actor, the most recent access first.
+            One count per actor, the most recent access first; a single
+            count when ``visibility`` hides ``actor_id`` (see
+            ``AccessCount``).
 
         Raises:
             ValueError: ``since`` or ``until`` is not timezone-aware.
@@ -953,7 +981,12 @@ class AuditQuery:
         )
         connection = audit_connection(session, self.tables)
         connection.execute(_CUSTOM_PLAN)
-        return [AccessCount(*row) for row in connection.execute(statement)]
+        counts = [AccessCount(*row) for row in connection.execute(statement)]
+        if visibility is None:
+            return counts
+        from audit_trail.visibility import _mask_counts
+
+        return _mask_counts(counts, visibility)
 
     async def aaccess_summary(
         self,
@@ -1196,6 +1229,12 @@ class AuditQuery:
             if not activities:
                 continue
             header = _header(headers.get(transaction_id), raw[0])
+            if visibility is not None:
+                # After compaction and the header, which need the real values.
+                from audit_trail.visibility import _mask_activity, _mask_header
+
+                activities = [_mask_activity(row, visibility) for row in activities]
+                header = _mask_header(header, visibility)
             groups.append(Group(transaction=header, activities=activities))
         return groups
 
@@ -1238,7 +1277,8 @@ class LabelResolver:
 
     Not resolved: composite foreign keys, foreign keys to columns other than
     the primary key, fields with an audit policy (``redact``, ``hash``) and
-    redacted or unknown values, as well as ``target_type``/``target_id``.
+    redacted, unknown or hidden (``"[hidden]"``) values, as well as
+    ``target_type``/``target_id``.
 
     Args:
         tables: The audit tables.
@@ -1443,14 +1483,15 @@ def _referenced_types(
 def _referenced_ids(change: FieldChange) -> list[str] | None:
     # The ids a change refers to, or None when its values cannot be ids.
     if not isinstance(change, list):
-        return [*change["added"], *change["removed"]]
+        members = [*change["added"], *change["removed"]]
+        return None if MASKED in members else members
     ids: list[str] = []
     for value in change:
         if value is None:
             continue
         if isinstance(value, bool) or not isinstance(value, (int, str)):
             return None
-        if value in (REDACTED, UNKNOWN):
+        if value in (REDACTED, UNKNOWN, MASKED):
             return None
         ids.append(str(value))
     return ids

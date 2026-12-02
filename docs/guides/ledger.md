@@ -686,7 +686,7 @@ python -m audit_trail.integrity verify-bundle evidence-2026-114.zip \
     --key-history key-history.json --require-signatures --require-anchor
 ```
 
-Write the input files from what you already hold. `--keys` is required: a file of verifier keys, one per line. `--key-history` takes the JSON that `KeyHistory.to_json()` writes, and `--checkpoint` a note:
+Write the input files from what you already hold. `--keys` is required: a file of verifier keys, one per line. `--key-history` takes the JSON that `KeyHistory.to_json()` writes and `KeyHistory.from_json()` reads, and `--checkpoint` a note:
 
 ```python
 from pathlib import Path
