@@ -73,6 +73,10 @@ row audit and write in the same transaction.
   proof together as JSON, off the database, and ``record_restore`` takes
   it as ``kit=``.
 
+A call denied a privilege (SQLSTATE 42501) raises
+``LedgerPermissionError``, a ``PermissionError`` whose message says who may
+do it and the grant to run; the driver's error is its ``__cause__``.
+
 The integrity names a ledger caller needs are re-exported here, so that
 ``audit_trail.ledger`` alone is enough: ``Status``, ``Anchor``,
 ``KeyHistory`` and ``KeyWindow``, ``Signer`` and ``SignatureVerifier``,
@@ -182,6 +186,9 @@ if TYPE_CHECKING:
         ledger_grant_statements,
         ledger_reader_grant_statements,
     )
+    from audit_trail.ledger._permissions import (
+        LedgerPermissionError,
+    )
     from audit_trail.ledger._proof import (
         aconsistency_proof,
         ainclusion_proof,
@@ -263,6 +270,7 @@ _LAZY = {
     "LedgerHead": "_verify",
     "LedgerJournal": "_journal",
     "LedgerNote": "_verify",
+    "LedgerPermissionError": "_permissions",
     "LedgerReport": "_verify",
     "LedgerTables": "_schema",
     "MAINTENANCE": "_entry",
@@ -386,6 +394,7 @@ __all__ = [
     "LedgerHead",
     "LedgerJournal",
     "LedgerNote",
+    "LedgerPermissionError",
     "LedgerReport",
     "LedgerTables",
     "NoteError",

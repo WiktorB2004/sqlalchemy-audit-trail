@@ -13,6 +13,7 @@ from audit_trail import _pg
 from audit_trail.integrity._canonical import canonical
 from audit_trail.ledger import _entry, _migrations, _schema
 from audit_trail.ledger._entry import ChainConfig, Entry, Head
+from audit_trail.ledger._permissions import explains_permissions
 from audit_trail.ledger._schema import LedgerTables
 
 if TYPE_CHECKING:
@@ -33,6 +34,7 @@ class LedgerBusyError(Exception):
     """
 
 
+@explains_permissions
 def create_chain(
     connection: Connection,
     tables: LedgerTables,
@@ -106,6 +108,7 @@ def create_chain(
     return _head(row)
 
 
+@explains_permissions
 def append(
     connection: Connection,
     tables: LedgerTables,
@@ -124,6 +127,7 @@ def append(
     return append_many(connection, tables, chain, [entry], lock_timeout=lock_timeout)[0]
 
 
+@explains_permissions
 def append_many(
     connection: Connection,
     tables: LedgerTables,
@@ -220,6 +224,7 @@ def append_many(
     return [_head(row) for row in rows]
 
 
+@explains_permissions
 def record_maintenance(
     connection: Connection,
     tables: LedgerTables,
@@ -284,6 +289,7 @@ def record_maintenance(
     return _head(rows[0])
 
 
+@explains_permissions
 async def arecord_maintenance(
     connection: AsyncConnection,
     tables: LedgerTables,
@@ -320,6 +326,7 @@ def _call(
         raise
 
 
+@explains_permissions
 async def acreate_chain(
     connection: AsyncConnection,
     tables: LedgerTables,
@@ -334,6 +341,7 @@ async def acreate_chain(
     )
 
 
+@explains_permissions
 async def aappend(
     connection: AsyncConnection,
     tables: LedgerTables,
@@ -350,6 +358,7 @@ async def aappend(
     )
 
 
+@explains_permissions
 async def aappend_many(
     connection: AsyncConnection,
     tables: LedgerTables,

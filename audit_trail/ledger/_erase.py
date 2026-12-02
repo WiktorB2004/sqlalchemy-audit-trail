@@ -12,6 +12,7 @@ from audit_trail import _pg
 from audit_trail.ledger import _entry, _migrations, _schema
 from audit_trail.ledger._append import LedgerBusyError, _head, _lock_timeout
 from audit_trail.ledger._entry import ChainConfig, Entry, Head
+from audit_trail.ledger._permissions import explains_permissions
 from audit_trail.ledger._schema import LedgerTables
 
 if TYPE_CHECKING:
@@ -30,6 +31,7 @@ class ErasureRefusedError(ValueError):
     """
 
 
+@explains_permissions
 def erase(
     connection: Connection,
     tables: LedgerTables,
@@ -162,6 +164,7 @@ def erase(
     )
 
 
+@explains_permissions
 def change_config(
     connection: Connection,
     tables: LedgerTables,
@@ -227,6 +230,7 @@ def change_config(
     return _call(connection, chain, statement, parameters, lock_timeout, ValueError)
 
 
+@explains_permissions
 async def aerase(
     connection: AsyncConnection,
     tables: LedgerTables,
@@ -251,6 +255,7 @@ async def aerase(
     )
 
 
+@explains_permissions
 async def achange_config(
     connection: AsyncConnection,
     tables: LedgerTables,

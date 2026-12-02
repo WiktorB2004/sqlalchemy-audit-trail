@@ -21,12 +21,14 @@ from audit_trail.integrity._codec import is_int
 from audit_trail.ledger import _migrations, _schema
 from audit_trail.ledger._entry import Head
 from audit_trail.ledger._erase import _call
+from audit_trail.ledger._permissions import explains_permissions
 from audit_trail.ledger._schema import LedgerTables
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncConnection
 
 
+@explains_permissions
 def confirm_upgrade(
     connection: Connection,
     tables: LedgerTables,
@@ -90,6 +92,7 @@ def confirm_upgrade(
     return _call(connection, chain, statement, parameters, lock_timeout, ValueError)
 
 
+@explains_permissions
 async def aconfirm_upgrade(
     connection: AsyncConnection,
     tables: LedgerTables,

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `ledger.LedgerPermissionError`, a `PermissionError`: a ledger call denied a privilege (SQLSTATE 42501), sync or async, raises it in place of the driver's error, which stays its `__cause__`. The message names what was denied, the roles that may do it and the grant helper to run, from the "Permission errors" table of the ledger guide, or points at that table for an object it does not list. `create_ledger_tables()` raises it for its ownership checks too, with their messages
+
 ## 0.6.0 - 2026-12-02
 
 ### Changed

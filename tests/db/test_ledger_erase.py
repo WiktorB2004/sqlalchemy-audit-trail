@@ -526,7 +526,7 @@ def test_the_app_role_cannot_erase_or_delete_payloads_without_the_grant(
         ]
         for call in calls:
             with (
-                pytest.raises(ProgrammingError, match="permission denied"),
+                pytest.raises(ledger.LedgerPermissionError, match="permission denied"),
                 conn.begin_nested(),
             ):
                 call()
@@ -560,16 +560,18 @@ def test_an_eraser_role_only_erases(
         calls: list[Callable[[], object]] = [
             lambda: ledger.append(conn, tables, CHAIN, note()),
             lambda: ledger.change_config(conn, tables, CHAIN, CONFIG),
-            lambda: conn.execute(
-                text(f'DELETE FROM "{tables.schema}".audit_ledger_payload')
-            ),
         ]
         for call in calls:
             with (
-                pytest.raises(ProgrammingError, match="permission denied"),
+                pytest.raises(ledger.LedgerPermissionError, match="permission denied"),
                 conn.begin_nested(),
             ):
                 call()
+        with (
+            pytest.raises(ProgrammingError, match="permission denied"),
+            conn.begin_nested(),
+        ):
+            conn.execute(text(f'DELETE FROM "{tables.schema}".audit_ledger_payload'))
         ledger.erase(conn, tables, CHAIN, target, "REQUEST")
         conn.commit()
     with engine.connect() as conn:
@@ -702,7 +704,9 @@ def test_default_privileges_do_not_hand_over_erase(
             ]
             for call in calls:
                 with (
-                    pytest.raises(ProgrammingError, match="permission denied"),
+                    pytest.raises(
+                        ledger.LedgerPermissionError, match="permission denied"
+                    ),
                     conn.begin_nested(),
                 ):
                     call()
