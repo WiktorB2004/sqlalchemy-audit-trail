@@ -14,10 +14,11 @@ the chain's lock, after restore detection:
    in the current incarnation is returned, with ``created`` false, and
    nothing is appended or erased;
 3. the restored size: the current incarnation, when an append started it
-   (``ledger.incarnation_started``) and no ``ledger.restored`` explains it
-   yet, is the one this restore explains, and the restored size is the
-   ``seq`` before its first entry; otherwise the function starts a new
-   incarnation itself and the restored size is the one given, or the
+   (``ledger.incarnation_started``) and it holds no ``ledger.restored``
+   yet, is the one this restore explains, also when a
+   ``ledger.maintenance`` entry explains it already, and the restored size
+   is the ``seq`` before its first entry; otherwise the function starts a
+   new incarnation itself and the restored size is the one given, or the
    chain's size;
 4. ``n`` is below the incarnation explained: the checkpoint is of the
    history from before the restore;

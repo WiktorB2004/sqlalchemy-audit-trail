@@ -777,7 +777,8 @@ def record_bundle_manifest(
 
     The entry's attributes are ``{"sha256": <base64>}``, the digest of the
     host files as a bundle lists them (name, SHA-256 and size of each, in
-    name order; see ``docs/spec/ledger-v1.md``). A bundle that holds the
+    the order of the zip, which ``export_bundle`` writes in name order; see
+    ``docs/spec/ledger-v1.md``). A bundle that holds the
     entry, exported later with the same ``host_files``, has its host files
     anchored in the log: ``verify_bundle`` takes them as covered when the
     entry is in scope and a trusted checkpoint covers it. Record a

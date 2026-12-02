@@ -603,7 +603,7 @@ def test_a_non_canonical_payload_value_fails(
         pytest.param('"id":"', '"id":"{', id="id-braces"),
     ],
 )
-def test_non_canonical_header_fields_written_by_the_owner(
+def test_malformed_header_fields_written_by_the_owner(
     engine: Engine,
     tables: LedgerTables,
     heads: dict[int, Head],
@@ -622,16 +622,14 @@ def test_non_canonical_header_fields_written_by_the_owner(
             body = body.replace(old, new, 1)
         set_body(conn, tables, 21, body.encode())
         rebuild(conn, tables)
+    # Not a timestamp, an integer or a UUID in the spec's forms: malformed,
+    # so the body is not checked further, its columns neither.
     report = run(engine, tables)
-    assert LedgerFailure.NON_CANONICAL in failures(report), report.failures
-    assert failures(report) <= {
-        LedgerFailure.NON_CANONICAL,
-        LedgerFailure.COLUMN_MISMATCH,
-    }
+    only(report, LedgerFailure.MALFORMED_ENTRY)
     assert {f.seq for f in report.failures} == {21}
 
 
-def test_a_commitment_with_whitespace_fails(
+def test_a_commitment_with_whitespace_is_malformed(
     engine: Engine, tables: LedgerTables, heads: dict[int, Head]
 ) -> None:
     with engine.begin() as conn:
@@ -642,7 +640,7 @@ def test_a_commitment_with_whitespace_fails(
         )
         rebuild(conn, tables)
     report = run(engine, tables)
-    only(report, LedgerFailure.NON_CANONICAL)
+    only(report, LedgerFailure.MALFORMED_ENTRY)
     assert "commitment" in report.failures[0].detail
 
 

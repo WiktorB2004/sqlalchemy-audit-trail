@@ -14,11 +14,15 @@ The incarnation
 ---------------
 
 When restore detection started the current incarnation
-(``ledger.incarnation_started``) and nothing explains it yet, that is the
-incarnation the restore explains, and the restored size is the ``seq``
-before it started: the restore is where detection saw it. Otherwise
-(detection off, or a restore it cannot see, such as a snapshot rollback)
-``ledger.restored`` starts a new incarnation itself, as its first entry,
+(``ledger.incarnation_started``) and it holds no ``ledger.restored`` yet,
+that is the incarnation the restore explains, and the restored size is the
+``seq`` before it started: the restore is where detection saw it. A
+``ledger.maintenance`` entry recorded in it first does not change that: it
+explains the incarnation too, and ``ledger.restored`` still explains it
+rather than starting another. Otherwise (detection off, a restore it cannot
+see, such as a snapshot rollback, or an incarnation that holds a
+``ledger.restored`` already) ``ledger.restored`` starts a new incarnation
+itself, as its first entry,
 and the restored size is the chain's size before it, or ``restored_size``
 when the host knows better. Entries appended after such a restore and
 before ``record_restore`` stay in the old incarnation, at numbers the lost
@@ -100,7 +104,8 @@ The same note recorded again in the incarnation it explained returns the
 entry holding it, with ``created`` false, and appends and erases nothing,
 also when two transactions record it at once. Another note, or the same
 note after another restore that detection saw, records another restore;
-when the current incarnation is explained already, that starts a new one.
+when the current incarnation holds a ``ledger.restored`` already, that
+starts a new one. A ``ledger.maintenance`` entry does not count here.
 """
 
 from __future__ import annotations

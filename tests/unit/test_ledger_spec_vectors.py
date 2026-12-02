@@ -64,6 +64,8 @@ def ordered(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def kinds(document: dict[str, Any]) -> set[str]:
     wanted = document["expected"]
+    if "malformed" in wanted:
+        return set()
     return {f["kind"] for f in (*wanted["failures"], *wanted["notes"])}
 
 
@@ -71,8 +73,12 @@ def kinds(document: dict[str, Any]) -> set[str]:
 def test_a_vector_gives_the_findings_it_expects(path: Path) -> None:
     document = load(path)
     data = (DIRECTORY / document["bundle"]).read_bytes()
-    found = expected(run(data, document["options"]))
     wanted = document["expected"]
+    if wanted == {"malformed": True}:
+        with pytest.raises(BundleError):
+            run(data, document["options"])
+        return
+    found = expected(run(data, document["options"]))
     for key in ("status", "anchor", "verified_to"):
         assert found[key] == wanted[key], key
     assert ordered(found["failures"]) == ordered(wanted["failures"])
