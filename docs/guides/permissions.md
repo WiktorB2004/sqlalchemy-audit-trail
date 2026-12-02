@@ -106,7 +106,7 @@ with owner_engine.begin() as conn:
 
 | Role | May | May not |
 |---|---|---|
-| the owner (`audit_maintenance`) | everything: `create_chain()`, `change_config()`, `record_maintenance()`, `record_restore()`, and what the others may | (owner of the tables and functions) |
+| the owner (`audit_maintenance`) | everything: `create_chain()`, `change_config()`, `record_maintenance()`, `record_restore()`, `confirm_upgrade()`, and what the others may | (owner of the tables and functions) |
 | `app_user`, with `ledger_grant_statements()` | `append()`, `append_many()`, `add()`, `record_checkpoint()`, `record_bundle_manifest()`, and every read: `verify()`, proofs, `prepare_checkpoint()`, `erasure_journal()`, `export_bundle()` | insert, update or delete rows; write a `ledger.` entry other than a checkpoint or bundle manifest; erase; create a chain or change its config |
 | `ledger_eraser`, with `ledger_eraser_grant_statements()` | `erase()` | append, record a checkpoint, delete payload rows itself, change the config |
 | `ledger_verifier`, with `ledger_reader_grant_statements()` | every read: `verify()`, proofs, `prepare_checkpoint()`, `erasure_journal()`, `export_bundle()` | append, `add()`, record a checkpoint or a bundle manifest, erase, create a chain or change its config, insert, update or delete rows |

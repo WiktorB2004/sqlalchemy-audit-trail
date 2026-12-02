@@ -83,6 +83,18 @@ into the existing tables, and a restore followed by ``pg_upgrade`` before
 the next append shows only as ``ledger.cluster_changed``. Compare the
 chain with the newest external checkpoint after one.
 
+Rule 2 assumes the new system identifier comes from ``pg_upgrade``. A
+data-only restore of an older dump into a fresh cluster of a higher major
+version, its ledger tables created by the same migrations, matches it too:
+a fresh cluster gives out OIDs in the same order, so the state table gets
+its old OID back. The entries written after the dump are then gone with
+only a ``ledger.cluster_changed`` to show for it. A verifier therefore notes
+each ``ledger.cluster_changed`` as an unconfirmed upgrade until the owner
+appends ``ledger.upgrade_confirmed`` naming it, with
+``audit_ledger_confirm_upgrade`` (``confirm_upgrade``), after checking the
+chain against a checkpoint taken just before the upgrade. Appends go on
+meanwhile.
+
 A standby cannot append or create a chain: its transactions are read-only,
 and ``pg_walfile_name`` refuses to run during recovery as well. A standby
 promoted to a primary appends again, in a new incarnation (rule 4).
@@ -740,6 +752,68 @@ END
 $ledger$
 """
 
+_CONFIRM_UPGRADE = """
+CREATE OR REPLACE FUNCTION @fn@(p_chain text, p_seq bigint, p_actor text)
+RETURNS TABLE (@head@)
+@definer@
+AS $ledger$
+#variable_conflict use_column
+DECLARE
+    v_type text := '@upgrade_confirmed@';
+    -- to_json quotes a string as the canonical encoding does.
+    v_actor text := coalesce(to_json(p_actor)::text, 'null');
+    v_attributes text;
+    v_time timestamptz;
+    v_target_type text;
+    v_target_id uuid;
+    v_target_incarnation integer;
+BEGIN
+    -- A cluster change detected now is written first, so the entry at
+    -- p_seq is read as the append will find the chain.
+    PERFORM @detect_restore@(p_chain);
+    PERFORM FROM @state@ AS s WHERE s.chain = p_chain FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ledger: there is no chain named %', p_chain
+            USING ERRCODE = 'P0002';
+    END IF;
+    SELECT e.type, e.entry_id, e.incarnation
+    INTO v_target_type, v_target_id, v_target_incarnation
+    FROM @entry@ AS e
+    WHERE e.chain = p_chain AND e.seq = p_seq;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ledger: chain % has no entry at seq %', p_chain, p_seq
+            USING ERRCODE = '55000';
+    END IF;
+    IF v_target_type <> '@cluster_changed@' THEN
+        RAISE EXCEPTION 'ledger: the entry at seq % is %, not @cluster_changed@',
+            p_seq, v_target_type
+            USING ERRCODE = '55000';
+    END IF;
+    IF EXISTS (
+        SELECT
+        FROM @entry@ AS e
+        WHERE e.chain = p_chain
+            AND e.type = '@upgrade_confirmed@'
+            AND e.attributes ->> 'entry_id' = v_target_id::text
+    ) THEN
+        RAISE EXCEPTION 'ledger: the cluster change at seq % is confirmed already',
+            p_seq
+            USING ERRCODE = '55000';
+    END IF;
+    v_attributes := format(
+        '{"entry_id":"%s","incarnation":%s,"seq":%s}',
+        v_target_id, v_target_incarnation, p_seq
+    );
+    v_time := clock_timestamp();
+    RETURN QUERY
+    SELECT * FROM @append_entries@(
+        p_chain, ARRAY[@package_body@], '{}'::integer[], '{}'::text[],
+        '{}'::bytea[], '{}'::bytea[]
+    );
+END
+$ledger$
+"""
+
 _RECORD_BUNDLE_MANIFEST = """
 CREATE OR REPLACE FUNCTION @fn@(p_chain text, p_digest bytea, p_actor text)
 RETURNS TABLE (@head@)
@@ -899,6 +973,7 @@ def _render(template: str, tables: LedgerTables, fn: str) -> str:
         "incarnation_started": _entry.INCARNATION_STARTED,
         "cluster_changed": _entry.CLUSTER_CHANGED,
         "maintenance": _entry.MAINTENANCE,
+        "upgrade_confirmed": _entry.UPGRADE_CONFIRMED,
         "new_cluster": _entry.NEW_CLUSTER,
         "recreated": _entry.RECREATED,
         "new_timeline": _entry.NEW_TIMELINE,
@@ -992,6 +1067,11 @@ _FUNCTIONS = (
         _schema.RECORD_RESTORE_ARGUMENTS,
         _restore_sql.RECORD_RESTORE,
     ),
+    (
+        _schema.CONFIRM_UPGRADE_FUNCTION,
+        _schema.CONFIRM_UPGRADE_ARGUMENTS,
+        _CONFIRM_UPGRADE,
+    ),
 )
 
 
@@ -1083,7 +1163,9 @@ def create_ledger_statements(tables: LedgerTables) -> list[str]:
       ``record_bundle_manifest`` calls.
     - ``audit_ledger_record_restore(chain, note, journal, restored_size,
       proven_size, proven_root, proof, actor)``, which ``record_restore``
-      calls.
+      calls;
+    - ``audit_ledger_confirm_upgrade(chain, seq, actor)``, which
+      ``confirm_upgrade`` calls.
 
     The role that runs them owns the tables and the functions, and the
     functions write as that role; grant the application what
@@ -1153,11 +1235,11 @@ def ledger_grant_statements(
     check the note's signatures, which ``record_checkpoint`` and ``verify``
     do. The bundle-manifest function appends only a
     ``ledger.bundle_manifest`` entry holding a digest. Creating a chain,
-    changing its config, recording maintenance or recording a restore needs
-    the owner of the functions, or ``EXECUTE`` on
-    ``audit_ledger_create_chain``, ``audit_ledger_change_config``,
-    ``audit_ledger_record_maintenance`` or ``audit_ledger_record_restore``
-    granted separately.
+    changing its config, recording maintenance, recording a restore or
+    confirming an upgrade needs the owner of the functions, or ``EXECUTE``
+    on ``audit_ledger_create_chain``, ``audit_ledger_change_config``,
+    ``audit_ledger_record_maintenance``, ``audit_ledger_record_restore`` or
+    ``audit_ledger_confirm_upgrade`` granted separately.
 
     The statements also revoke ``EXECUTE`` on every other ledger function
     and, unless ``erase`` is set, ``audit_ledger_erase`` from the role, in
@@ -1293,6 +1375,7 @@ def _revoke_statements(tables: LedgerTables, grantee: str) -> list[str]:
                 _schema.RECORD_MAINTENANCE_ARGUMENTS,
             ),
             (_schema.RECORD_RESTORE_FUNCTION, _schema.RECORD_RESTORE_ARGUMENTS),
+            (_schema.CONFIRM_UPGRADE_FUNCTION, _schema.CONFIRM_UPGRADE_ARGUMENTS),
         )
     ]
 

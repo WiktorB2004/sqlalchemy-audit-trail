@@ -107,7 +107,18 @@ CLUSTER_CHANGED = "ledger.cluster_changed"
 
 A new system identifier with a higher major version and the same state-table
 OID: no new incarnation. Its attributes are ``{"from": <identity>, "to":
-<identity>}``, as in ``ledger.incarnation_started``."""
+<identity>}``, as in ``ledger.incarnation_started``. A verifier notes it
+unconfirmed until a ``ledger.upgrade_confirmed`` entry names it."""
+
+UPGRADE_CONFIRMED = "ledger.upgrade_confirmed"
+"""The type of the entry ``confirm_upgrade`` appends.
+
+The owner's statement that a ``ledger.cluster_changed`` entry was a real
+``pg_upgrade`` of this database, checked against a checkpoint taken before
+it, and not a data-only restore of an older dump into a fresh cluster of a
+higher major version, which restore detection cannot tell from one. Its
+attributes are ``{"entry_id": <uuid>, "incarnation": <int>, "seq": <int>}``:
+those of the ``ledger.cluster_changed`` entry it confirms."""
 
 MAINTENANCE = "ledger.maintenance"
 """The type of the entry ``record_maintenance`` appends.
