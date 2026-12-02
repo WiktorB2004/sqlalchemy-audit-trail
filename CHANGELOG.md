@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Docs: the ledger format spec's table of package entry types lists `journal` among the attributes of `ledger.restored`, as its restores section already did
+
 ## 0.6.0 - 2026-12-02
 
 ### Changed
