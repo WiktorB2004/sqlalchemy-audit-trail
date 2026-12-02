@@ -327,6 +327,38 @@ def test_a_given_checkpoint_of_another_root_fails(
     assert LedgerFailure.UNKNOWN_KEY in kinds(report)
 
 
+def test_the_checkpoints_listed_carry_the_proofs_between_them(
+    engine: Engine, tables: LedgerTables, chain: None
+) -> None:
+    with engine.connect() as conn:
+        root = ledger.consistency_proof(conn, tables, CHAIN, 10, 14).old_root
+        between = ledger.consistency_proof(conn, tables, CHAIN, 14, 18)
+    given = ledger.LedgerCheckpoint(f"{ORIGIN}/{CHAIN}/i1", 10, root)
+    forged = ledger.LedgerCheckpoint(f"{ORIGIN}/{CHAIN}/i1", 12, bytes(32))
+    data = export(engine, tables, scope=EntryRange(16, 18), checkpoints=[given, forged])
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        content = archive.read("checkpoints.jsonl")
+    records = [json.loads(line) for line in content.splitlines()]
+    sizes = [ledger.LedgerCheckpoint.from_note(r["note"]).size for r in records]
+    assert sizes == [10, 12, 14, 18]
+    proofs = [r["proof"] for r in records]
+    assert proofs[:2] == [None, None]
+    assert proofs[2]["from"] == 0
+    assert proofs[3] == {"from": 2, "path": [b64(h) for h in between.path]}
+    report = check(data)
+    assert not report.failures, report.failures
+
+    records[3]["proof"]["path"][0] = b64(bytes(32))
+    tampered = b"".join(
+        json.dumps(r, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+        for r in records
+    )
+    report = check(rewrite(data, "checkpoints.jsonl", tampered))
+    assert [(f.kind, f.seq) for f in report.failures if f.seq is not None] == [
+        (LedgerFailure.CHAIN_MISMATCH, 18)
+    ]
+
+
 # --- the manifest and the host files -----------------------------------------
 
 

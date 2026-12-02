@@ -462,6 +462,65 @@ def test_the_journal_round_trip(
         assert len(ledger.erasure_journal(conn, tables, CHAIN).erasures) == 3
 
 
+def test_each_checkpoint_comes_with_the_proof_from_the_one_before(
+    engine: Engine, tables: LedgerTables, chain: None
+) -> None:
+    first = prepare(engine, tables, journal=True)
+    assert first.proof is None
+    note = first.checkpoint.signed([ED]).to_note()
+    recorded = record(engine, tables, note)
+    assert (recorded.proof, recorded.journal) == (None, first.journal)
+    assert recorded.kit == first.kit(note)
+    assert recorded.kit.proof == ()
+
+    append(engine, tables, 3)
+    second = prepare(engine, tables, journal=True)
+    proof = second.proof
+    assert proof is not None
+    assert (proof.chain, proof.old_size, proof.new_size) == (CHAIN, 14, 18)
+    assert proof.verify(first.checkpoint.root, second.checkpoint.root)
+    with pytest.raises(ValueError, match="not the prepared"):
+        second.kit(note)
+    note = second.checkpoint.signed([ED]).to_note()
+    recorded = record(engine, tables, note)
+    assert recorded.proof == proof
+    assert recorded.journal == second.journal
+    kit = recorded.kit
+    assert kit == second.kit(note)
+    assert kit.proof == (proof,)
+    assert ledger.RestoreKit.from_json(kit.to_json()) == kit
+    # Recorded again, the same note comes with the same proof.
+    again = record(engine, tables, note)
+    assert (again.created, again.proof) == (False, proof)
+
+    # From another size; the checkpoint recorded at 19 is the newest now.
+    since = prepare(engine, tables, since_size=3)
+    assert since.proof is not None
+    assert (since.proof.old_size, since.proof.new_size) == (3, 19)
+    newest = prepare(engine, tables)
+    assert newest.proof is not None
+    assert newest.proof.old_size == 18
+    signed = since.checkpoint.signed([ED])
+    assert record(engine, tables, signed, since_size=3).proof == since.proof
+    with pytest.raises(ValueError, match="not below"):
+        prepare(engine, tables, since_size=20)
+    for wrong in (0, "3", True):
+        with pytest.raises(TypeError, match="since_size"):
+            prepare(engine, tables, since_size=wrong)
+        with pytest.raises(TypeError, match="since_size"):
+            record(engine, tables, signed, since_size=wrong)
+
+
+def test_a_checkpoint_without_a_journal_has_a_kit_without_one(
+    engine: Engine, tables: LedgerTables, chain: None
+) -> None:
+    prepared = prepare(engine, tables)
+    note = prepared.checkpoint.signed([ED]).to_note()
+    kit = record(engine, tables, note).kit
+    assert (kit.journal, kit.proof) == (None, ())
+    assert ledger.RestoreKit.from_json(kit.to_json()) == kit
+
+
 def test_a_journal_that_does_not_match_is_refused(
     engine: Engine, tables: LedgerTables, chain: None
 ) -> None:
@@ -777,7 +836,13 @@ async def test_async_forms(
 ) -> None:
     async with async_engine.connect() as conn:
         prepared = await ledger.aprepare_checkpoint(
-            conn, tables, CHAIN, origin=ORIGIN, verify={"chunk_rows": 3}, journal=True
+            conn,
+            tables,
+            CHAIN,
+            origin=ORIGIN,
+            verify={"chunk_rows": 3},
+            journal=True,
+            since_size=3,
         )
         assert not conn.in_transaction()
         journal = await ledger.aerasure_journal(conn, tables, CHAIN, 14)
@@ -785,9 +850,18 @@ async def test_async_forms(
     note = prepared.checkpoint.signed([P256]).to_note()
     async with async_engine.begin() as conn:
         recorded = await ledger.arecord_checkpoint(
-            conn, tables, CHAIN, note, verifier=KEYS, key_history=HISTORY
+            conn,
+            tables,
+            CHAIN,
+            note,
+            verifier=KEYS,
+            key_history=HISTORY,
+            since_size=3,
         )
     assert recorded.created
+    assert prepared.proof is not None
+    assert (prepared.proof.old_size, prepared.proof.new_size) == (3, 14)
+    assert recorded.proof == prepared.proof
     async with async_engine.connect() as conn:
         report = await ledger.averify(
             conn, tables, CHAIN, verifier=KEYS, key_history=HISTORY
