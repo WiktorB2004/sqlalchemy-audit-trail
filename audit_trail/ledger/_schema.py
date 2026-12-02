@@ -12,6 +12,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKeyConstraint,
+    Index,
     Integer,
     MetaData,
     PrimaryKeyConstraint,
@@ -68,6 +69,12 @@ CHANGE_CONFIG_FUNCTION = "audit_ledger_change_config"
 
 CHANGE_CONFIG_ARGUMENTS = "text, jsonb, bytea"
 """The argument types of the change-config function."""
+RECORD_CHECKPOINT_FUNCTION = "audit_ledger_record_checkpoint"
+"""The definer function that appends ``ledger.checkpoint``."""
+
+RECORD_CHECKPOINT_ARGUMENTS = "text, bytea"
+"""The argument types of the record-checkpoint function."""
+
 CLUSTER_IDENTITY_ARGUMENTS = ""
 """The argument types of the identity function: none."""
 
@@ -226,7 +233,9 @@ def build_ledger_tables(
       key, ``body`` the canonical bytes as written, ``leaf_hash`` the
       Merkle leaf, and ``entry_id``, ``type``, ``type_version``,
       ``declared_at``, ``actor`` and ``attributes`` copies of the body's
-      fields for queries.
+      fields for queries. A partial index lists the ``ledger.erased``
+      receipts of a chain by the ``entry_id`` they erase;
+      ``create_ledger_tables`` adds it to an install made before it.
     - ``audit_ledger_payload``, the erasable part: per entry and group, the
       salt and the canonical bytes of the value the body commits to.
     - ``audit_ledger_node``: per chain, the hash of every closed subtree of
@@ -308,6 +317,14 @@ def build_ledger_tables(
         ),
         CheckConstraint("seq >= 1", name=f"{ENTRY_TABLE}_seq_check"),
         schema=schema,
+    )
+    # The receipts of a chain, by the entry they erase: verify lists them,
+    # and the journal of a checkpoint is built from them.
+    Index(
+        f"{ENTRY_TABLE}_erased_idx",
+        entry.c.chain,
+        entry.c.attributes["entry_id"].astext,
+        postgresql_where=text("type = 'ledger.erased'"),
     )
     payload = Table(
         PAYLOAD_TABLE,

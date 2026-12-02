@@ -115,6 +115,13 @@ Its attributes are ``{"incarnation": <int>, "reason": <reason code>}``: the
 incarnation it explains, the chain's incarnation when it was appended (so
 also the entry's own), and the host's reason code."""
 
+CHECKPOINT = "ledger.checkpoint"
+"""The type of the entry ``record_checkpoint`` appends.
+
+Its attributes are ``{"note": <signed note>}``: a signed ledger checkpoint
+(``_checkpoint``) of a head of the chain, in the incarnation the entry is
+appended in."""
+
 NEW_CLUSTER = "new_cluster"
 """The cause of an incarnation: the state table's OID and the system
 identifier changed (a dump restored into a new cluster), or the system

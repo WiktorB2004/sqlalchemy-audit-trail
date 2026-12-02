@@ -7,12 +7,11 @@ inside a transaction is read in it.
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from sqlalchemy import Connection, Select, func, select, tuple_
+from sqlalchemy import Connection, Select, select, tuple_
 
 from audit_trail import _pg
 from audit_trail.integrity._types import read_exactly
@@ -224,17 +223,19 @@ def read_of_type_after(
     after: int,
     chunk_rows: int,
     own: bool,
+    through: int | None = None,
 ) -> Iterator[StoredEntry]:
-    """The entries of ``entry_type`` with a ``seq`` above ``after``, in order."""
+    """The entries of ``entry_type`` with a ``seq`` above ``after`` (and up
+    to ``through``), in order."""
     entry = tables.entry
     while True:
+        query = _entry_select(tables, chain).where(
+            entry.c.seq > after, entry.c.type == entry_type
+        )
+        if through is not None:
+            query = query.where(entry.c.seq <= through)
         with reading(conn, own):
-            rows = conn.execute(
-                _entry_select(tables, chain)
-                .where(entry.c.seq > after, entry.c.type == entry_type)
-                .order_by(entry.c.seq)
-                .limit(chunk_rows)
-            ).all()
+            rows = conn.execute(query.order_by(entry.c.seq).limit(chunk_rows)).all()
         yield from (_stored_entry(row) for row in rows)
         if len(rows) < chunk_rows:
             return
@@ -301,28 +302,3 @@ def read_positions(
         ):
             out[int(level), int(index)] = bytes(digest)
     return out
-
-
-def read_receipt_before(
-    conn: Connection,
-    tables: LedgerTables,
-    chain: str,
-    receipt_type: str,
-    entry_id: uuid.UUID,
-    *,
-    before: int,
-    own: bool,
-) -> int | None:
-    """The lowest ``seq`` below ``before`` of a ``receipt_type`` entry whose
-    ``attributes`` name ``entry_id``, or ``None``."""
-    entry = tables.entry
-    with reading(conn, own):
-        seq = conn.execute(
-            select(func.min(entry.c.seq)).where(
-                entry.c.chain == chain,
-                entry.c.seq < before,
-                entry.c.type == receipt_type,
-                entry.c.attributes["entry_id"].astext == str(entry_id),
-            )
-        ).scalar_one_or_none()
-    return None if seq is None else int(seq)
