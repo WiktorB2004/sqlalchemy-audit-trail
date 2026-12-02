@@ -16,6 +16,7 @@ from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from audit_trail import ledger
+from audit_trail.integrity import _merkle
 from audit_trail.integrity._canonical import canonical, loads_exact
 from audit_trail.integrity._commit import commitment
 from audit_trail.integrity._merkle import merkle_root
@@ -106,6 +107,36 @@ def check_tree(
         for index in range(size >> level)
     }
     assert stored == expected
+    # The same tree through the stored-node code: replaying the leaves gives
+    # the stored frontier and nodes, and proofs served from the stored nodes
+    # check against every head.
+    replayed = _merkle.Frontier()
+    replayed_nodes: dict[tuple[int, int], bytes] = {}
+    for leaf in leaves:
+        replayed, closed = _merkle.append(replayed, leaf)
+        replayed_nodes.update(((n.level, n.index), n.hash) for n in closed)
+    assert list(replayed.hashes) == state.frontier
+    assert _merkle.root(replayed) == state.root
+    assert {k: v for k, v in replayed_nodes.items() if k[0] >= 1} == stored
+
+    def get(level: int, index: int) -> bytes:
+        return leaves[index] if level == 0 else stored[level, index]
+
+    for head in (heads or {}).values():
+        assert _merkle.verify_inclusion(
+            head.leaf_hash,
+            head.seq - 1,
+            size,
+            _merkle.inclusion_proof(head.seq - 1, size, get),
+            state.root,
+        )
+        assert _merkle.verify_consistency(
+            head.size,
+            size,
+            head.root,
+            state.root,
+            _merkle.consistency_proof(head.size, size, get),
+        )
     return leaves
 
 
