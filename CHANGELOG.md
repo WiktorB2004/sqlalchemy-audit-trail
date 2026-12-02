@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Docs: the ledger format spec's table of package entry types lists `journal` among the attributes of `ledger.restored`, as its restores section already did
+
 ### Added
 
 - `KeyHistory.from_json(text)` reads a key history back from `to_json()`, or from the key history file the command line's `--key-history` takes. Text written by hand reads too, and a window may leave out a field. Text that is not JSON raises `ValueError`, with the JSON error as its cause

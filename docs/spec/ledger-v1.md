@@ -74,7 +74,7 @@ Each package entry has no commitments and `type_version` 1. The entries the data
 | `ledger.upgrade_confirmed` | `entry_id`, `incarnation` and `seq` of the `ledger.cluster_changed` entry it confirms | `confirm_upgrade` |
 | `ledger.checkpoint` | `note`: a signed [checkpoint](#checkpoints) of a head of the chain | `record_checkpoint` |
 | `ledger.bundle_manifest` | `sha256`: canonical base64 of the 32-byte [host-files digest](#the-host-files-digest) of a bundle | `record_bundle_manifest` |
-| `ledger.restored` | `checkpoint`, `incarnation`, `restored_size`, `lost`, `proven`, `proof` and `reapplied`: see [restores](#restores) | `record_restore` |
+| `ledger.restored` | `checkpoint`, `incarnation`, `restored_size`, `journal`, `lost`, `proven`, `proof` and `reapplied`: see [restores](#restores) | `record_restore` |
 
 A cluster identity is `{"server_major": integer, "system_identifier": decimal text, "table_oid": integer, "timeline": integer}`. Restore detection compares the identity stored before with the one observed and applies the first rule that matches: the table OID changed, cause `new_cluster` when the system identifier changed too, else `recreated`; the system identifier changed and the major version is higher, `ledger.cluster_changed`; the system identifier changed, `new_cluster`; the timeline changed, `new_timeline`. A reason code matches `^[A-Za-z][A-Za-z0-9_.-]{0,63}$`.
 
