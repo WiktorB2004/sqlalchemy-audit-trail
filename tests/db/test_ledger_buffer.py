@@ -21,7 +21,7 @@ from sqlalchemy.orm import (
 )
 
 from audit_trail import Audited, AuditTrail, ledger
-from audit_trail.ledger import Entry, Head, LedgerTables, PendingHead
+from audit_trail.ledger import Entry, Head, LedgerTables, PendingHead, _schema
 from audit_trail.ledger._append import append_many
 from tests.db.listener_support import create_trail
 from tests.db.test_ledger_append import check_tree
@@ -467,3 +467,19 @@ async def test_async_ledger_busy(
         await holder.rollback()
     assert pending.discarded
     assert seqs(engine, tables) == [1]
+
+
+def test_more_than_max_batch_entries_go_in_several_calls(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_schema, "MAX_BATCH", 3)
+    with env.factory() as session:
+        pending = [ledger.add(session, env.tables, CHAIN, note(n)) for n in range(7)]
+        with Statements(env.engine) as statements:
+            session.commit()
+    # One call per three entries, in order, in the one transaction.
+    assert len([s for s in statements if "audit_ledger_append(" in s]) == 3
+    heads = [p.head for p in pending]
+    assert [h.seq if h else None for h in heads] == list(range(2, 9))
+    with env.engine.connect() as conn:
+        check_tree(conn, env.tables, CHAIN, {h.seq: h for h in heads if h})

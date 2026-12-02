@@ -13,7 +13,10 @@ entries:
    is taken, and a constraint error among them comes before the append;
 2. appends each chain's entries with one ``append_many`` call, the chains
    sorted by ledger schema and name, so two sessions writing the same
-   chains lock them in the same order and cannot deadlock.
+   chains lock them in the same order and cannot deadlock. A chain with
+   more than ``MAX_BATCH`` entries gets one call per ``MAX_BATCH`` of
+   them, in order, under the lock the first call takes; each call reads
+   its own append time.
 
 An empty buffer runs no SQL and takes no lock. The ledger writes through
 Core and adds no ORM objects, so the commit's own flush has nothing left to
@@ -130,9 +133,10 @@ def add(
 
     The recommended way to write the ledger from a session. The entries of
     a transaction are appended at its commit, after a final flush, with one
-    ``append_many`` call per chain, so the chain's lock is held only from
-    the append to the commit (see ``audit_trail.ledger._buffer``). The
-    entry is checked now, and refused entries raise here.
+    ``append_many`` call per chain (per ``MAX_BATCH`` entries of it), so
+    the chain's lock is held only from the append to the commit (see
+    ``audit_trail.ledger._buffer``). The entry is checked now, and refused
+    entries raise here.
 
     The head comes back in the returned ``PendingHead``, after the commit:
     a head handed out before it could name an entry a rollback undoes. An
@@ -246,13 +250,15 @@ def _before_commit(session: Session) -> None:
         items = chains[key]
         first = items[0]
         connection = session.connection(bind_arguments={"clause": first.tables.state})
-        heads = append_many(
-            connection,
-            first.tables,
-            first.chain,
-            [item.entry for item in items],
-            lock_timeout=_lock_timeout_of(items),
-        )
+        heads: list[Head] = []
+        for start in range(0, len(items), _schema.MAX_BATCH):
+            heads += append_many(
+                connection,
+                first.tables,
+                first.chain,
+                [item.entry for item in items[start : start + _schema.MAX_BATCH]],
+                lock_timeout=_lock_timeout_of(items),
+            )
         for item, head in zip(items, heads, strict=True):
             item.pending._provisional = head
             item.appended = True

@@ -22,9 +22,12 @@ Ownership
 Run the DDL as the role that will own the ledger, in a schema that role
 owns and in which no other role has ``CREATE``. ``CREATE TABLE IF NOT
 EXISTS`` keeps a table of that name that is already there, so a table
-another role created first would be adopted; ``create_ledger_statements``
-therefore ends the table statements with a check that refuses tables owned
-by anyone but ``current_user``.
+another role created first would be adopted, and a role that may create in
+the schema could add objects there that the functions would find.
+``create_ledger_statements`` therefore ends the table statements with a
+check that refuses a table owned by anyone but ``current_user``, a schema
+owned by anyone else, and a schema in which another role, or ``PUBLIC``,
+has ``CREATE``.
 
 What the append function checks
 --------------------------------
@@ -256,6 +259,11 @@ BEGIN
             RAISE EXCEPTION 'ledger: body % is not an entry body', v_i
                 USING ERRCODE = '22023';
         END IF;
+        IF char_length(v_body ->> 'actor') > @max_actor_length@ THEN
+            RAISE EXCEPTION 'ledger: the actor of body % is longer than % characters',
+                v_i, @max_actor_length@
+                USING ERRCODE = '22023';
+        END IF;
         v_commitments := v_commitments + (
             SELECT count(*) FROM jsonb_object_keys(v_body -> 'commitments')
         )::integer;
@@ -375,6 +383,10 @@ RETURNS TABLE (@head@)
 @definer@
 AS $ledger$
 BEGIN
+    IF coalesce(cardinality(p_bodies), 0) > @max_batch@ THEN
+        RAISE EXCEPTION 'ledger: at most @max_batch@ entries in one append call'
+            USING ERRCODE = '54000';
+    END IF;
     IF EXISTS (
         SELECT
         FROM unnest(p_bodies) AS b (body)
@@ -735,7 +747,45 @@ _CHECK_CONFIG = """
     ) THEN
         RAISE EXCEPTION 'ledger: not a chain config' USING ERRCODE = '22023';
     END IF;
+    -- A precondition function that exists already is held to the search
+    -- path rule now; the erase function checks it again at every call.
+    IF p_config ->> 'precondition' IS NOT NULL THEN
+        DECLARE
+            v_named text[] := regexp_match(
+                p_config ->> 'precondition', '^(?:([^.]+)[.])?([^.]+)$'
+            );
+            v_proc regprocedure := to_regprocedure(format(
+                '%I.%I(text, uuid, text)',
+                coalesce(v_named[1], '@schema_literal@'),
+                v_named[2]
+            ));
+        BEGIN
+            IF v_proc IS NOT NULL AND NOT @precondition_path_ok@ THEN
+                RAISE EXCEPTION '@precondition_path_message@', v_proc
+                    USING ERRCODE = '22023';
+            END IF;
+        END;
+    END IF;
 """
+
+# A precondition function's own search path, from its proconfig, must end in
+# pg_temp: pg_temp not listed is searched first for tables, so a temporary
+# table could stand in for the one it reads. PostgreSQL stores the setting
+# as "search_path=" and the names quoted as identifiers, joined by ", ";
+# an unquoted pg_temp at the end is the last name, never part of a quoted
+# one, which ends in a double quote. Reads v_proc.
+_PRECONDITION_PATH_OK = """EXISTS (
+                SELECT
+                FROM pg_catalog.pg_proc AS f,
+                    unnest(f.proconfig) AS c (setting)
+                WHERE f.oid = v_proc
+                    AND c.setting ~ '^search_path=(.*, )?pg_temp$'
+            )"""
+
+_PRECONDITION_PATH_MESSAGE = (
+    "ledger: the precondition function % must set its own search_path ending "
+    "in pg_temp, such as SET search_path = pg_catalog, pg_temp"
+)
 
 
 def _name(tables: LedgerTables, name: str) -> str:
@@ -795,6 +845,10 @@ def _render(template: str, tables: LedgerTables, fn: str) -> str:
         "chain_started": _entry.CHAIN_STARTED,
         "first_incarnation": str(_schema.FIRST_INCARNATION),
         "schema_literal": tables.schema.replace("'", "''"),
+        "precondition_path_ok": _PRECONDITION_PATH_OK,
+        "precondition_path_message": _PRECONDITION_PATH_MESSAGE,
+        "max_batch": str(_schema.MAX_BATCH),
+        "max_actor_length": str(_schema.MAX_ACTOR_LENGTH),
         "erased": _entry.ERASED,
         "config_changed": _entry.CONFIG_CHANGED,
         "checkpoint": _entry.CHECKPOINT,
@@ -803,6 +857,7 @@ def _render(template: str, tables: LedgerTables, fn: str) -> str:
         "journal_context": _journal.JOURNAL_CONTEXT,
         "proof_pattern": PROOF_PATTERN,
         "uuid_pattern": _UUID,
+        **_checkpoint_sql.note_markers(),
     }
     # One pass, so an "@" in a substituted name is never read as a marker.
     return _MARKER.sub(lambda match: values[match.group(1)], template).strip()
@@ -864,7 +919,11 @@ def _owner_check(tables: LedgerTables) -> str:
     names = ", ".join(
         "'" + _table(table).replace("'", "''") + "'" for table in _tables(tables)
     )
+    schema = tables.schema.replace("'", "''")
     return f"""DO $ledger$
+DECLARE
+    v_owner text;
+    v_creators text;
 BEGIN
     IF EXISTS (
         SELECT
@@ -878,6 +937,37 @@ BEGIN
             current_user
             USING ERRCODE = '42501';
     END IF;
+    -- Whoever owns the schema, or may create in it, can put objects there
+    -- that the ledger owner's functions would find.
+    SELECT pg_catalog.pg_get_userbyid(n.nspowner),
+        (
+            SELECT string_agg(
+                CASE WHEN a.grantee = 0 THEN 'PUBLIC'
+                ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(a.grantee))
+                END,
+                ', ' ORDER BY a.grantee
+            )
+            FROM pg_catalog.aclexplode(
+                coalesce(n.nspacl, pg_catalog.acldefault('n', n.nspowner))
+            ) AS a
+            WHERE a.privilege_type = 'CREATE' AND a.grantee <> n.nspowner
+        )
+    INTO v_owner, v_creators
+    FROM pg_catalog.pg_namespace AS n
+    WHERE n.nspname = '{schema}';
+    IF v_owner <> current_user THEN
+        RAISE EXCEPTION 'ledger: schema % is owned by %, not by %, which installs '
+            'the ledger', '{schema}', v_owner, current_user
+            USING ERRCODE = '42501',
+            HINT = 'Install the ledger as the owner of its schema.';
+    END IF;
+    IF v_creators IS NOT NULL THEN
+        RAISE EXCEPTION 'ledger: other roles have CREATE on schema %: %',
+            '{schema}', v_creators
+            USING ERRCODE = '42501',
+            HINT = 'Revoke it: REVOKE CREATE ON SCHEMA ... FROM ...; only the '
+                'ledger owner may create objects in its schema.';
+    END IF;
 END
 $ledger$"""
 
@@ -886,7 +976,8 @@ def create_ledger_statements(tables: LedgerTables) -> list[str]:
     """DDL creating the ledger tables and functions.
 
     The schema (``IF NOT EXISTS``), the five tables and their indexes (``IF
-    NOT EXISTS``), a check that ``current_user`` owns each table, and the
+    NOT EXISTS``), a check that ``current_user`` owns each table and the
+    schema and that no other role may create in the schema, and the
     ``SECURITY DEFINER`` functions (``CREATE OR REPLACE``), each with
     ``EXECUTE`` revoked from ``PUBLIC``:
 
@@ -918,7 +1009,11 @@ def create_ledger_statements(tables: LedgerTables) -> list[str]:
     functions write as that role; grant the application what
     ``ledger_grant_statements`` lists. Run them in a schema that role owns,
     where no other role has ``CREATE``: a table another role created there
-    first would be kept by ``IF NOT EXISTS``, so the check refuses it.
+    first would be kept by ``IF NOT EXISTS``, and a role that may create
+    there could add objects the functions would find. The check refuses a
+    table another role owns, a schema another role owns, and a schema in
+    which another role, or ``PUBLIC``, has ``CREATE``. Superusers, and roles
+    that are members of the owner, are not checked.
 
     Args:
         tables: The ledger tables, from ``build_ledger_tables``.
@@ -987,7 +1082,11 @@ def ledger_grant_statements(
     The statements also revoke ``EXECUTE`` on every other ledger function
     and, unless ``erase`` is set, ``audit_ledger_erase`` from the role, in
     case default privileges (``ALTER DEFAULT PRIVILEGES ... GRANT EXECUTE ON
-    FUNCTIONS``) granted it when the functions were created.
+    FUNCTIONS``) granted it when the functions were created, and every
+    privilege on the five tables before granting ``SELECT``, in case default
+    privileges on tables granted ``INSERT``, ``UPDATE``, ``DELETE``,
+    ``TRUNCATE`` or ``TRIGGER`` (a trigger on a ledger table would run inside
+    the functions, as their owner). The ledger has no sequences.
 
     Run them as the owner of the ledger tables, after
     ``create_ledger_tables``.
@@ -1010,6 +1109,7 @@ def ledger_grant_statements(
     if not erase:
         statements.append(_erase_privilege(tables, grantee, grant=False))
     statements += [
+        f"REVOKE ALL ON {names} FROM {grantee}",
         f"GRANT USAGE ON SCHEMA {_PREPARER.quote_schema(tables.schema)} TO {grantee}",
         f"GRANT SELECT ON {names} TO {grantee}",
         f"GRANT EXECUTE ON FUNCTION {append}({_schema.APPEND_ARGUMENTS}) TO {grantee}",
@@ -1030,7 +1130,8 @@ def ledger_eraser_grant_statements(tables: LedgerTables, role: str) -> list[str]
     append, record a checkpoint, delete payload rows itself, or change the
     config. Like
     ``ledger_grant_statements``, the statements first revoke ``EXECUTE`` on
-    the other functions it must not call.
+    the other functions it must not call, and every privilege on the five
+    tables, which default privileges may have granted.
 
     The eraser role is optional: ``ledger_grant_statements(...,
     erase=True)`` lets the application role erase instead.
@@ -1043,6 +1144,7 @@ def ledger_eraser_grant_statements(tables: LedgerTables, role: str) -> list[str]
         The statements, without trailing semicolons.
     """
     grantee = _PREPARER.quote(role)
+    names = ", ".join(_table(table) for table in _tables(tables))
     append = _name(tables, _schema.APPEND_FUNCTION)
     return [
         *_revoke_statements(tables, grantee),
@@ -1050,6 +1152,7 @@ def ledger_eraser_grant_statements(tables: LedgerTables, role: str) -> list[str]
         f"FROM {grantee}",
         f"REVOKE EXECUTE ON FUNCTION {_record_checkpoint(tables)} FROM {grantee}",
         f"REVOKE EXECUTE ON FUNCTION {_record_bundle_manifest(tables)} FROM {grantee}",
+        f"REVOKE ALL ON {names} FROM {grantee}",
         f"GRANT USAGE ON SCHEMA {_PREPARER.quote_schema(tables.schema)} TO {grantee}",
         f"GRANT SELECT ON {_table(tables.entry)} TO {grantee}",
         _erase_privilege(tables, grantee, grant=True),

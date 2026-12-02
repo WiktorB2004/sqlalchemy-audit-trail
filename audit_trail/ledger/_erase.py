@@ -52,8 +52,9 @@ def erase(
        receipt is never erased;
     3. that the entry has a payload, not yet erased: erasing an entry twice
        is refused, not repeated;
-    4. that the chain's precondition function, if it has one, returns
-       ``true`` for ``(chain, entry_id, reason)``.
+    4. that the chain's precondition function, if it has one, sets a
+       ``search_path`` ending in ``pg_temp`` and returns ``true`` for
+       ``(chain, entry_id, reason)``.
 
     It then deletes the entry's payload rows (values and salts) and appends
     the receipt, whose ``attributes`` are the entry's ``entry_id``,
@@ -67,9 +68,19 @@ def erase(
     ``boolean`` and be owned by the ledger owner, so that no other role can
     change what runs with the owner's rights. It may read what the owner
     may: the entry and the other ledger tables, and host tables the owner
-    is granted. Unless it is ``SECURITY DEFINER`` with a ``search_path`` of
-    its own, it runs with the search path ``pg_catalog, pg_temp``, so it
-    must qualify the names it uses.
+    is granted. It must set its own ``search_path``, ending in ``pg_temp``,
+    or the eraser's temporary tables are searched first and could stand in
+    for the tables it reads; qualify the names it uses, or list their
+    schemas before ``pg_temp``::
+
+        CREATE FUNCTION audit.may_erase(chain text, entry_id uuid, reason text)
+        RETURNS boolean LANGUAGE sql STABLE
+        SET search_path = pg_catalog, pg_temp
+        AS $$
+            SELECT NOT EXISTS (
+                SELECT FROM audit.legal_hold AS h WHERE h.entry_id = $2
+            )
+        $$;
 
     Runs in the connection's current transaction; the caller commits. The
     calling role needs ``EXECUTE`` on ``audit_ledger_erase`` and ``SELECT``
@@ -179,6 +190,9 @@ def change_config(
         ValueError: The chain name is refused, the connection is in
             ``AUTOCOMMIT``, there is no such chain, or the config changes
             ``detect_restores``.
+        DBAPIError: The config names a precondition function that exists
+            and does not set a ``search_path`` ending in ``pg_temp`` (see
+            ``erase``).
     """
     _schema.check_chain(chain)
     if not isinstance(config, ChainConfig):

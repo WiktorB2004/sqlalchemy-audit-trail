@@ -9,6 +9,7 @@ forges the other package entries.
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import threading
 import uuid
@@ -611,6 +612,92 @@ def test_the_function_checks_the_note(
 ) -> None:
     with engine.begin() as conn, pytest.raises(DBAPIError, match=match):
         call(conn, tables, note)
+
+
+def true_head(engine: Engine, tables: LedgerTables) -> tuple[str, str]:
+    """The size and base64 root lines of the chain's head, size 14."""
+    root = signed_head(engine=engine, tables=tables).root
+    return "14", base64.b64encode(root).decode()
+
+
+JOURNAL = f"sqlalchemy-audit-trail/ledger-journal/v1 {'A' * 43}="
+SIGNATURE = f"\u2014 audit.example.org/officer {'A' * 7}="
+
+
+# Notes of the true head that the reader refuses: recorded, each would fail
+# verify, and so stop prepare_checkpoint, for good.
+@pytest.mark.parametrize(
+    ("origin", "rest"),
+    [
+        pytest.param("ev il", "", id="host-space"),
+        pytest.param("evil+host", "", id="host-plus"),
+        pytest.param("evil\x01host", "", id="host-control"),
+        pytest.param("audit\u2215example", "", id="host-non-ascii"),
+        pytest.param("audit.example.org/", "", id="host-ends-in-slash"),
+        pytest.param("a" * 201, "", id="host-too-long"),
+        pytest.param(f"{ORIGIN}\r", "", id="crlf"),
+        pytest.param(
+            ORIGIN, "sqlalchemy-audit-trail/ledger-journal/v1 x\n", id="journal"
+        ),
+        pytest.param(ORIGIN, JOURNAL.upper() + "\n", id="journal-case"),
+        pytest.param(ORIGIN, f"{JOURNAL}\nsqlalchemy-audit-trail/x\n", id="reserved"),
+        pytest.param(ORIGIN, "x\nSQLAlchemy-Audit-Trail/x\n", id="reserved-case"),
+        pytest.param(ORIGIN, "\u017fqlalchemy-audit-trail/x\n", id="reserved-folded"),
+        pytest.param(ORIGIN, " \n", id="whitespace"),
+        pytest.param(ORIGIN, "\u3000\u00a0\n", id="unicode-whitespace"),
+        pytest.param(ORIGIN, "a\u0085b\n", id="c1-control"),
+        pytest.param(ORIGIN, "a\u202eb\n", id="bidi-override"),
+        pytest.param(ORIGIN, "a\ue000b\n", id="private-use"),
+        pytest.param(ORIGIN, "a\u0378b\n", id="unassigned"),
+        pytest.param(ORIGIN, "a\u3164b\n", id="invisible-letter"),
+        pytest.param(ORIGIN, "a" * 1025 + "\n", id="too-long"),
+        pytest.param(ORIGIN, "\n", id="blank-line-without-signature"),
+        pytest.param(ORIGIN, "\nnot a signature\n", id="signature-dash"),
+        pytest.param(ORIGIN, f"\n{SIGNATURE[:-4]}x\n", id="signature-base64"),
+        pytest.param(ORIGIN, f"\n\u2014 key {'A' * 6}==\n", id="signature-4-bytes"),
+        pytest.param(ORIGIN, f"\n\u2014 k+y {'A' * 7}=\n", id="signature-name"),
+        pytest.param(ORIGIN, "\n" + f"{SIGNATURE}\n" * 101, id="signatures-101"),
+    ],
+)
+def test_the_function_refuses_what_the_reader_refuses(
+    engine: Engine,
+    tables: LedgerTables,
+    chain: None,
+    roles: tuple[str, str],
+    origin: str,
+    rest: str,
+) -> None:
+    app, _eraser = roles
+    size, root = true_head(engine, tables)
+    note = f"{origin}/{CHAIN}/i1\n{size}\n{root}\n{rest}"
+    with pytest.raises(NoteError, match="MALFORMED"):
+        LedgerCheckpoint.from_note(note)
+    with engine.begin() as conn:
+        conn.execute(text(f'SET LOCAL ROLE "{app}"'))
+        with pytest.raises(DBAPIError, match="not a checkpoint of chain"):
+            call(conn, tables, note)
+    assert checkpoints(engine, tables) == []
+    assert clean(run(engine, tables))
+
+
+@pytest.mark.parametrize(
+    "rest",
+    [
+        pytest.param("", id="bare"),
+        pytest.param(f"{JOURNAL}\n", id="journal"),
+        pytest.param("Z\u00fcrich: gepr\u00fcft \u2713\n", id="extension"),
+        pytest.param(f"x\n\n{SIGNATURE}\n", id="signed"),
+        pytest.param("\n" + f"{SIGNATURE}\n" * 100, id="signatures-100"),
+    ],
+)
+def test_the_function_takes_what_the_reader_takes(
+    engine: Engine, tables: LedgerTables, chain: None, rest: str
+) -> None:
+    size, root = true_head(engine, tables)
+    note = f"{ORIGIN}/{CHAIN}/i1\n{size}\n{root}\n{rest}"
+    LedgerCheckpoint.from_note(note)
+    with engine.begin() as conn:
+        assert call(conn, tables, note).created
 
 
 def test_the_function_checks_the_root_without_the_python_side(
