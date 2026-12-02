@@ -34,10 +34,12 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-    from sqlalchemy.orm import Session, sessionmaker
+    from sqlalchemy.orm import Session, registry, sessionmaker
 
     from audit_trail.integrity._options import Integrity
     from audit_trail.privacy import ScrubbedRecord, ScrubResult
+    from audit_trail.query import LabelResolver
+    from audit_trail.visibility import Visibility, VisibilityResolver
     from audit_trail.writer import Entry, TransactionValues
 
 OnError = Literal["log", "raise"]
@@ -164,6 +166,14 @@ class AuditTrail:
             every write stores commitments; once the chain is started, every
             process that writes audit entries needs it. See the integrity
             guide.
+        visibility: Gives the default ``Visibility`` of every read of
+            ``query`` from the caller's ``AuditContext`` (the one
+            ``resolve_context`` finds for the read's session, with
+            ``context_provider``), for example
+            ``visibility.by_actor_type(...)``. A read's ``visibility``
+            argument then narrows it, and ``UNRESTRICTED`` skips it. See
+            ``AuditQuery``. ``None`` sets no default: a read without a
+            ``visibility`` argument shows everything.
 
     Attributes:
         severities: The severity enum in use.
@@ -173,6 +183,8 @@ class AuditTrail:
         maintenance: Partition management on ``engine``, for example
             ``audit.maintenance.ensure_partitions()``.
         query: Read queries, for example ``audit.query.list_groups(session)``.
+        visibility: The default visibility resolver, or ``None``. Read-only:
+            it is ``query.visibility``.
         durable_engine: The engine durable writes use.
 
     Raises:
@@ -181,7 +193,7 @@ class AuditTrail:
             ``pseudonymize_key`` is too short, or ``default_query_window`` is
             not positive.
         TypeError: ``pseudonymize_key`` or ``default_query_window`` has the
-            wrong type.
+            wrong type, or ``visibility`` is not callable.
     """
 
     context = staticmethod(_context)
@@ -210,6 +222,7 @@ class AuditTrail:
         allow_scrub: bool = False,
         default_query_window: timedelta | None = None,
         integrity: Integrity | None = None,
+        visibility: VisibilityResolver | None = None,
     ) -> None:
         self.engine = engine
         self.schema = schema
@@ -250,7 +263,44 @@ class AuditTrail:
         from audit_trail.query import AuditQuery
 
         self.query = AuditQuery(
-            self.tables, self.severities, default_window=default_query_window
+            self.tables,
+            self.severities,
+            default_window=default_query_window,
+            visibility=visibility,
+            context_provider=context_provider,
+        )
+
+    @property
+    def visibility(self) -> VisibilityResolver | None:
+        # Read-only, so it cannot differ from the resolver `query` applies.
+        return self.query.visibility
+
+    def label_resolver(self, base: registry | type[Any]) -> LabelResolver:
+        """Return a ``LabelResolver`` that applies this trail's default visibility.
+
+        It gets the trail's ``tables``, ``visibility`` resolver and
+        ``context_provider``. A ``LabelResolver`` built by hand gets no
+        default unless it is given one, so it labels objects of entries a
+        caller may not see.
+
+        Args:
+            base: The registry of the models, or a declarative base class
+                using it, as for ``LabelResolver``.
+
+        Returns:
+            The resolver.
+
+        Raises:
+            TypeError: ``base`` is neither a registry nor a declarative base
+                class.
+        """
+        from audit_trail.query import LabelResolver
+
+        return LabelResolver(
+            self.tables,
+            base,
+            visibility=self.visibility,
+            context_provider=self.context_provider,
         )
 
     def install(
@@ -288,6 +338,35 @@ class AuditTrail:
         from audit_trail.listener import install
 
         install(self, session_factory)
+
+    def visibility_for(self, ctx: AuditContext | None = None) -> Visibility | None:
+        """Return the default visibility the resolver gives for a context.
+
+        For debugging and tests: what a read without a ``visibility``
+        argument would apply. The resolver is called once.
+
+        Args:
+            ctx: The context; ``None`` takes the current one:
+                ``context_provider()``, else the active ``context()``
+                block, else an anonymous context. A context bound to a
+                session with ``bind`` is not seen here.
+
+        Returns:
+            The resolver's ``Visibility``, or ``None`` when no
+            ``visibility`` resolver is set.
+
+        Raises:
+            TypeError: The resolver returned something other than a
+                ``Visibility``.
+        """
+        from audit_trail.privacy import scrub_context
+        from audit_trail.visibility import _effective
+
+        return _effective(
+            self.visibility,
+            lambda: scrub_context(self.context_provider) if ctx is None else ctx,
+            None,
+        )
 
     def pseudonymize(self, value: object, *, purpose: str) -> str:
         """Replace a value with a keyed pseudonym, e.g. ``audit.<purpose>.v1:<hex>``.

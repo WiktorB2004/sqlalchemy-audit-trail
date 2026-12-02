@@ -201,3 +201,25 @@ def test_predicate_type_rules_apply_to_their_type_only() -> None:
 
     assert "object_type IS DISTINCT FROM 'Invoice'" in condition
     assert "verb IN ('invoice.created', 'invoice.sent')" in condition
+
+
+# repr
+
+
+def test_repr_shows_only_the_fields_that_are_set() -> None:
+    assert repr(Visibility()) == "Visibility()"
+    assert repr(TypeRule()) == "TypeRule()"
+    assert repr(Visibility.NOTHING) == "Visibility(object_types=set())"
+    assert repr(
+        Visibility(
+            verbs=["b", "a"],
+            exclude_verbs={"c"},
+            types={"Note": TypeRule(verbs=()), "Invoice": INVOICE},
+            mark_hidden=True,
+        )
+    ) == (
+        "Visibility(verbs={'a', 'b'}, exclude_verbs={'c'}, types={"
+        "'Invoice': TypeRule(verbs={'invoice.created', 'invoice.sent'}, "
+        "hidden_fields={'iban'}), 'Note': TypeRule(verbs=set())}, "
+        "mark_hidden=True)"
+    )
