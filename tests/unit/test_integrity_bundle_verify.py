@@ -58,7 +58,9 @@ ROOT = Path(__file__).parents[2]
 
 def check(data: bytes, **options: Any) -> VerificationReport:
     options.setdefault("verifier", KEYS)
-    return verify_bundle(io.BytesIO(data), **options)
+    report = verify_bundle(io.BytesIO(data), **options)
+    assert isinstance(report, VerificationReport)
+    return report
 
 
 def kinds(findings: list[Any]) -> set[Any]:

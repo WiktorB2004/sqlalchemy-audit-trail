@@ -143,7 +143,9 @@ def both(
     db = verify(env.engine, env.trail.tables, **options)
     path = tmp_path / "bundle.zip"
     export_bundle(env.engine, env.trail.tables, path, scope or BlockRange(1, head(env)))
-    return db, verify_bundle(path, **options)
+    report = verify_bundle(path, **options)
+    assert isinstance(report, VerificationReport)
+    return db, report
 
 
 def bundle_only(report: VerificationReport) -> list[Finding]:

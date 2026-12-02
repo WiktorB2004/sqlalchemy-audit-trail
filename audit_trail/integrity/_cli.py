@@ -2,6 +2,8 @@
 
 It imports no SQLAlchemy, so a bundle can be checked on a machine with only
 this package and ``cryptography`` (the ``[integrity]`` extra) installed.
+It checks audit bundles (``export_bundle``) and ledger bundles
+(``audit_trail.ledger.export_bundle``) alike, by the bundle's stream type.
 
 Exit codes:
 
@@ -24,7 +26,8 @@ lines and lines starting with ``#`` are skipped. The key history file is a
 JSON object ``{key_id: {"valid_from": n, "retired_at": n | null,
 "compromised_from": n | null}}``, the form of ``history`` in a bundle's
 ``keys.json``. A checkpoint file holds one checkpoint note, as
-``Checkpoint.to_note()`` gives it.
+``Checkpoint.to_note()`` gives it, or ``LedgerCheckpoint.to_note()`` for a
+ledger bundle.
 
 ``--retention SEV=DAYS`` (repeatable) and ``--transaction-retention DAYS``
 give the retention ``drop_expired`` runs with, so that a partition retired
@@ -41,10 +44,11 @@ import dataclasses
 import json
 import math
 import sys
+import uuid
 from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
 
 from audit_trail.integrity._bundle_verify import BundleError, verify_bundle
 from audit_trail.integrity._checkpoint import Checkpoint
@@ -52,6 +56,9 @@ from audit_trail.integrity._history import KeyHistory, history_from_mapping
 from audit_trail.integrity._note import NoteError
 from audit_trail.integrity._sign import SignatureVerifier
 from audit_trail.integrity._verify import Anchor, Finding, Status, VerificationReport
+
+if TYPE_CHECKING:
+    from audit_trail.ledger._verify import LedgerFinding, LedgerReport
 
 VALID = 0
 """Exit code of a bundle that verified."""
@@ -261,11 +268,19 @@ def _history(name: str) -> KeyHistory:
         raise _InputError(f"{path}: {exc}") from None
 
 
-def _checkpoint(path: Path) -> Checkpoint:
+def _checkpoint(path: Path) -> str:
+    """The note of a checkpoint file: of an audit chain, or of a ledger chain."""
+    from audit_trail.ledger._checkpoint import LedgerCheckpoint
+
+    note = _read(path)
     try:
-        return Checkpoint.from_note(_read(path))
+        Checkpoint.from_note(note)
     except NoteError as exc:
-        raise _InputError(f"{path} is not a checkpoint: {exc}") from None
+        try:
+            LedgerCheckpoint.from_note(note)
+        except NoteError:
+            raise _InputError(f"{path} is not a checkpoint: {exc}") from None
+    return note
 
 
 def _read(path: Path) -> str:
@@ -275,9 +290,12 @@ def _read(path: Path) -> str:
         raise _InputError(f"cannot read {path}: {exc}") from None
 
 
-def _print_text(name: str, report: VerificationReport, out: TextIO) -> None:
+def _print_text(
+    name: str, report: VerificationReport | LedgerReport, out: TextIO
+) -> None:
+    unit = "block" if isinstance(report, VerificationReport) else "entry"
     print(
-        f"{name}: {report.status} ({report.anchor}), verified to block "
+        f"{name}: {report.status} ({report.anchor}), verified to {unit} "
         f"{report.verified_to}",
         file=out,
     )
@@ -286,7 +304,7 @@ def _print_text(name: str, report: VerificationReport, out: TextIO) -> None:
             print(f"{label} {_line(finding)}", file=out)
 
 
-def _line(finding: Finding) -> str:
+def _line(finding: Finding | LedgerFinding) -> str:
     where = " ".join(
         f"{name}={value}"
         for name, value in dataclasses.asdict(finding).items()
@@ -295,17 +313,22 @@ def _line(finding: Finding) -> str:
     return f"{finding.kind}{' ' + where if where else ''}: {finding.detail}"
 
 
-def _print_json(report: VerificationReport, out: TextIO) -> None:
-    def findings(items: list[Finding]) -> list[dict[str, Any]]:
+def _print_json(report: VerificationReport | LedgerReport, out: TextIO) -> None:
+    def findings(items: Sequence[Finding | LedgerFinding]) -> list[dict[str, Any]]:
         return [
-            {k: v for k, v in dataclasses.asdict(f).items() if v is not None}
+            {
+                k: str(v) if isinstance(v, uuid.UUID) else v
+                for k, v in dataclasses.asdict(f).items()
+                if v is not None
+            }
             for f in items
         ]
 
+    anchor = report.anchor or Anchor.UNANCHORED
     json.dump(
         {
             "status": report.status.value,
-            "anchor": report.anchor.value,
+            "anchor": anchor.value,
             "verified_to": report.verified_to,
             "failures": findings(report.failures),
             "notes": findings(report.notes),

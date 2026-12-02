@@ -61,7 +61,7 @@ from typing import Any
 from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._codec import b64, context, rfc3339
 from audit_trail.integrity._commit import commitment, new_salt
-from audit_trail.ledger import _schema
+from audit_trail.ledger import _names as _schema
 
 LEAF_CONTEXT = context("ledger-entry")
 """The first line of a leaf input, ``sqlalchemy-audit-trail/ledger-entry/v1``."""
@@ -121,6 +121,13 @@ CHECKPOINT = "ledger.checkpoint"
 Its attributes are ``{"note": <signed note>}``: a signed ledger checkpoint
 (``_checkpoint``) of a head of the chain, in the incarnation the entry is
 appended in."""
+
+BUNDLE_MANIFEST = "ledger.bundle_manifest"
+"""The type of the entry ``record_bundle_manifest`` appends.
+
+Its attributes are ``{"sha256": <base64>}``: the digest of the host files
+of a bundle (``host_files_digest``), so that a bundle holding the entry
+anchors its host files in the log."""
 
 NEW_CLUSTER = "new_cluster"
 """The cause of an incarnation: the state table's OID and the system

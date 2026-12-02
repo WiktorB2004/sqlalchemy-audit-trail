@@ -102,16 +102,23 @@ from audit_trail.integrity._canonical import (
     canonical,
     loads_exact,
 )
-from audit_trail.integrity._codec import b64, is_int, parse_rfc3339, rfc3339
+from audit_trail.integrity._codec import (
+    b64,
+    decode_canonical,
+    is_int,
+    parse_rfc3339,
+    rfc3339,
+)
 from audit_trail.integrity._commit import COMMIT_CONTEXT, SALT_LENGTH
 from audit_trail.integrity._history import KeyHistory, KeyProblem
 from audit_trail.integrity._note import NoteError
 from audit_trail.integrity._sign import SignatureVerifier
-from audit_trail.integrity._verify import Status
-from audit_trail.ledger import _schema
+from audit_trail.integrity._verify import Anchor, Status
+from audit_trail.ledger import _names as _schema
 from audit_trail.ledger._checkpoint import LedgerCheckpoint, split_origin
 from audit_trail.ledger._entry import (
     BODY_KEYS,
+    BUNDLE_MANIFEST,
     CHAIN_STARTED,
     CHECKPOINT,
     CLUSTER_CHANGED,
@@ -131,7 +138,7 @@ CAUSES: frozenset[str] = frozenset({NEW_CLUSTER, RECREATED, NEW_TIMELINE})
 """The causes a ``ledger.incarnation_started`` may give."""
 
 WRITTEN_IN_SQL: frozenset[str] = frozenset(
-    {INCARNATION_STARTED, CLUSTER_CHANGED, MAINTENANCE}
+    {INCARNATION_STARTED, CLUSTER_CHANGED, MAINTENANCE, BUNDLE_MANIFEST}
 )
 """The package types the functions write themselves: their ``declared_at``
 is the time the function read just before the append read its own, so
@@ -175,6 +182,8 @@ class LedgerFailure(StrEnum):
     BAD_SIGNATURE = "BAD_SIGNATURE"
     KEY_NOT_VALID = "KEY_NOT_VALID"
     KEY_COMPROMISED = "KEY_COMPROMISED"
+    MANIFEST_MISMATCH = "MANIFEST_MISMATCH"
+    UNKNOWN_KEY = "UNKNOWN_KEY"
 
 
 class LedgerNote(StrEnum):
@@ -186,6 +195,9 @@ class LedgerNote(StrEnum):
     CLUSTER_CHANGED = "CLUSTER_CHANGED"
     UNKNOWN_TYPE = "UNKNOWN_TYPE"
     UNCHECKED_SIGNATURES = "UNCHECKED_SIGNATURES"
+    OUT_OF_SCOPE = "OUT_OF_SCOPE"
+    UNANCHORED = "UNANCHORED"
+    UNANCHORED_TAIL = "UNANCHORED_TAIL"
 
 
 @dataclass(frozen=True)
@@ -200,6 +212,7 @@ class LedgerFinding:
         group: The payload group.
         level: For a node, its level.
         index: For a node, its index.
+        count: How many entries it concerns, where it says.
     """
 
     kind: LedgerFailure | LedgerNote
@@ -209,6 +222,7 @@ class LedgerFinding:
     group: str | None = None
     level: int | None = None
     index: int | None = None
+    count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +258,8 @@ class LedgerReport:
             only the entries after it (``verify(since=...)``); ``None`` for a
             full run.
         entries: How many entries this run read.
+        anchor: For a bundle, ``ANCHORED`` when a trusted checkpoint
+            matched a head of its entries; ``None`` for a database run.
     """
 
     status: Status
@@ -253,6 +269,12 @@ class LedgerReport:
     notes: list[LedgerFinding]
     since: int | None = None
     entries: int = 0
+    anchor: Anchor | None = None
+
+    @property
+    def verified_to(self) -> int:
+        """The ``seq`` of the last entry verified: the head's size."""
+        return self.head.size
 
     def kinds(self) -> set[LedgerFailure | LedgerNote]:
         """The kinds of every failure and note."""
@@ -699,6 +721,7 @@ class ChainVerifier:
             self.tree_broken = True
             return
         self.frontier, closed = _merkle.append(self.frontier, leaf)
+        self.closed(closed)
         if self.tree_broken:
             return
         for node in closed[1:]:
@@ -715,6 +738,10 @@ class ChainVerifier:
                 level=node.level,
                 index=node.index,
             )
+
+    def closed(self, nodes: list[_merkle.Node]) -> None:
+        """Called with the nodes each leaf closes, the leaf first, before
+        they are compared with the stored ones; a bundle run keeps them."""
 
     def _columns(self, entry: StoredEntry, body: Body) -> None:
         value = body.value
@@ -1083,6 +1110,21 @@ class ChainVerifier:
             )
         self._signatures(entry, checkpoint)
 
+    def check_bundle_manifest(self, entry: StoredEntry, body: Body) -> None:
+        attributes = body.value["attributes"]
+        digest = attributes.get("sha256")
+        if (
+            set(attributes) != {"sha256"}
+            or not isinstance(digest, str)
+            or len(decode_canonical(digest) or b"") != _merkle.HASH_SIZE
+        ):
+            self.fail(
+                LedgerFailure.MALFORMED_ENTRY,
+                f"a {BUNDLE_MANIFEST} entry whose attributes are not a SHA-256 "
+                "digest in base64",
+                entry,
+            )
+
     def _signatures(self, entry: StoredEntry, checkpoint: LedgerCheckpoint) -> None:
         if self.verifier is None:
             self.note(
@@ -1218,6 +1260,7 @@ ENTRY_CHECKS: dict[str, EntryCheck] = {
     CLUSTER_CHANGED: ChainVerifier.check_cluster_changed,
     MAINTENANCE: ChainVerifier.check_maintenance,
     CHECKPOINT: ChainVerifier.check_checkpoint,
+    BUNDLE_MANIFEST: ChainVerifier.check_bundle_manifest,
 }
 """The checks of the package's own entry types, by type. A ``ledger.`` type
 missing here is an ``UNKNOWN_TYPE`` note."""

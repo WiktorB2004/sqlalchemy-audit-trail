@@ -637,6 +637,35 @@ END
 $ledger$
 """
 
+_RECORD_BUNDLE_MANIFEST = """
+CREATE OR REPLACE FUNCTION @fn@(p_chain text, p_digest bytea, p_actor text)
+RETURNS TABLE (@head@)
+@definer@
+AS $ledger$
+#variable_conflict use_column
+DECLARE
+    v_type text := '@bundle_manifest@';
+    -- to_json quotes a string as the canonical encoding does.
+    v_actor text := coalesce(to_json(p_actor)::text, 'null');
+    v_attributes text;
+    v_time timestamptz;
+BEGIN
+    IF coalesce(length(p_digest) <> 32, true) THEN
+        RAISE EXCEPTION 'ledger: a bundle manifest digest is 32 bytes'
+            USING ERRCODE = '22023';
+    END IF;
+    -- 32 bytes are 44 characters of base64: no line break.
+    v_attributes := format('{"sha256":"%s"}', encode(p_digest, 'base64'));
+    v_time := clock_timestamp();
+    RETURN QUERY
+    SELECT * FROM @append_entries@(
+        p_chain, ARRAY[@package_body@], '{}'::integer[], '{}'::text[],
+        '{}'::bytea[], '{}'::bytea[]
+    );
+END
+$ledger$
+"""
+
 
 # The checks of a config "p_config", as ChainConfig makes them; the create
 # and change-config functions both include them.
@@ -751,6 +780,7 @@ def _render(template: str, tables: LedgerTables, fn: str) -> str:
         "erased": _entry.ERASED,
         "config_changed": _entry.CONFIG_CHANGED,
         "checkpoint": _entry.CHECKPOINT,
+        "bundle_manifest": _entry.BUNDLE_MANIFEST,
     }
     # One pass, so an "@" in a substituted name is never read as a marker.
     return _MARKER.sub(lambda match: values[match.group(1)], template).strip()
@@ -794,6 +824,11 @@ _FUNCTIONS = (
         _schema.RECORD_CHECKPOINT_FUNCTION,
         _schema.RECORD_CHECKPOINT_ARGUMENTS,
         _checkpoint_sql.RECORD_CHECKPOINT,
+    ),
+    (
+        _schema.RECORD_BUNDLE_MANIFEST_FUNCTION,
+        _schema.RECORD_BUNDLE_MANIFEST_ARGUMENTS,
+        _RECORD_BUNDLE_MANIFEST,
     ),
 )
 
@@ -845,7 +880,9 @@ def create_ledger_statements(tables: LedgerTables) -> list[str]:
     - ``audit_ledger_record_maintenance(chain, reason, actor)``, which
       ``record_maintenance`` calls;
     - ``audit_ledger_record_checkpoint(chain, body)``, which
-      ``record_checkpoint`` calls.
+      ``record_checkpoint`` calls;
+    - ``audit_ledger_record_bundle_manifest(chain, digest, actor)``, which
+      ``record_bundle_manifest`` calls.
 
     The role that runs them owns the tables and the functions, and the
     functions write as that role; grant the application what
@@ -902,13 +939,15 @@ def ledger_grant_statements(
     """The grants an application role needs to append to the ledger and read it.
 
     ``USAGE`` on the schema, ``SELECT`` on the five tables and ``EXECUTE`` on
-    ``audit_ledger_append`` and ``audit_ledger_record_checkpoint``. No
+    ``audit_ledger_append``, ``audit_ledger_record_checkpoint`` and
+    ``audit_ledger_record_bundle_manifest``. No
     ``INSERT``, ``UPDATE`` or ``DELETE``: the role writes only through the
     functions, so it can append new entries but not change, reorder or
     delete existing ones. The record-checkpoint function appends only a
     ``ledger.checkpoint`` entry naming a head of the stored tree; it cannot
     check the note's signatures, which ``record_checkpoint`` and ``verify``
-    do. Creating a chain, changing
+    do. The bundle-manifest function appends only a
+    ``ledger.bundle_manifest`` entry holding a digest. Creating a chain, changing
     its config or recording maintenance needs the owner of the functions, or
     ``EXECUTE`` on ``audit_ledger_create_chain``,
     ``audit_ledger_change_config`` or ``audit_ledger_record_maintenance``
@@ -944,6 +983,7 @@ def ledger_grant_statements(
         f"GRANT SELECT ON {names} TO {grantee}",
         f"GRANT EXECUTE ON FUNCTION {append}({_schema.APPEND_ARGUMENTS}) TO {grantee}",
         f"GRANT EXECUTE ON FUNCTION {_record_checkpoint(tables)} TO {grantee}",
+        f"GRANT EXECUTE ON FUNCTION {_record_bundle_manifest(tables)} TO {grantee}",
     ]
     if erase:
         statements.append(_erase_privilege(tables, grantee, grant=True))
@@ -978,6 +1018,7 @@ def ledger_eraser_grant_statements(tables: LedgerTables, role: str) -> list[str]
         f"REVOKE EXECUTE ON FUNCTION {append}({_schema.APPEND_ARGUMENTS}) "
         f"FROM {grantee}",
         f"REVOKE EXECUTE ON FUNCTION {_record_checkpoint(tables)} FROM {grantee}",
+        f"REVOKE EXECUTE ON FUNCTION {_record_bundle_manifest(tables)} FROM {grantee}",
         f"GRANT USAGE ON SCHEMA {_PREPARER.quote_schema(tables.schema)} TO {grantee}",
         f"GRANT SELECT ON {_table(tables.entry)} TO {grantee}",
         _erase_privilege(tables, grantee, grant=True),
@@ -1006,6 +1047,11 @@ def _revoke_statements(tables: LedgerTables, grantee: str) -> list[str]:
 def _record_checkpoint(tables: LedgerTables) -> str:
     name = _name(tables, _schema.RECORD_CHECKPOINT_FUNCTION)
     return f"{name}({_schema.RECORD_CHECKPOINT_ARGUMENTS})"
+
+
+def _record_bundle_manifest(tables: LedgerTables) -> str:
+    name = _name(tables, _schema.RECORD_BUNDLE_MANIFEST_FUNCTION)
+    return f"{name}({_schema.RECORD_BUNDLE_MANIFEST_ARGUMENTS})"
 
 
 def _erase_privilege(tables: LedgerTables, grantee: str, *, grant: bool) -> str:

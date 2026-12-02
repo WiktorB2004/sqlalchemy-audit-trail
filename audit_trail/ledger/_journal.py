@@ -45,7 +45,7 @@ from typing import TYPE_CHECKING, Any
 
 from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._codec import NAMESPACE, is_int
-from audit_trail.ledger import _schema
+from audit_trail.ledger import _names as _schema
 
 if TYPE_CHECKING:
     from audit_trail.ledger._verify import StoredEntry

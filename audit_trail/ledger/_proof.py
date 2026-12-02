@@ -21,6 +21,8 @@ from sqlalchemy import Connection
 from audit_trail.integrity import _merkle
 from audit_trail.ledger._read import Position, read_positions, read_state, reading
 from audit_trail.ledger._schema import LedgerTables
+from audit_trail.ledger._tree import frontier_positions as frontier_positions
+from audit_trail.ledger._tree import tree_root
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncConnection
@@ -111,18 +113,7 @@ class ConsistencyProof:
         )
 
 
-def frontier_positions(size: int) -> list[Position]:
-    """The positions of the frontier of a tree of ``size``, largest first."""
-    positions: list[Position] = []
-    start = 0
-    for level in reversed(range(size.bit_length())):
-        if size >> level & 1:
-            positions.append((level, start >> level))
-            start += 1 << level
-    return positions
-
-
-def _needed(build: Callable[[_merkle.NodeGetter], object]) -> set[Position]:
+def needed(build: Callable[[_merkle.NodeGetter], object]) -> set[Position]:
     """The positions ``build`` asks its getter for."""
     asked: set[Position] = set()
 
@@ -151,12 +142,6 @@ class _Stored:
             ) from None
 
 
-def tree_root(get: _merkle.NodeGetter, size: int) -> bytes:
-    """The root of the tree of ``size``, from the stored frontier nodes."""
-    hashes = tuple(get(level, index) for level, index in frontier_positions(size))
-    return _merkle.root(_merkle.Frontier(size, hashes))
-
-
 def _check_int(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an int")
@@ -182,7 +167,7 @@ def serve_inclusion(
         path = _merkle.inclusion_proof(index, size, get)
         return path, tree_root(get, size), get(0, index)
 
-    get = _Stored(chain, read_positions(conn, tables, chain, _needed(build)))
+    get = _Stored(chain, read_positions(conn, tables, chain, needed(build)))
     path, root, leaf = build(get)
     return InclusionProof(chain, seq, size, leaf, root, tuple(path))
 
@@ -196,7 +181,7 @@ def serve_consistency(
         path = _merkle.consistency_proof(old_size, new_size, get)
         return path, tree_root(get, old_size), tree_root(get, new_size)
 
-    get = _Stored(chain, read_positions(conn, tables, chain, _needed(build)))
+    get = _Stored(chain, read_positions(conn, tables, chain, needed(build)))
     path, old_root, new_root = build(get)
     return ConsistencyProof(chain, old_size, new_size, old_root, new_root, tuple(path))
 
