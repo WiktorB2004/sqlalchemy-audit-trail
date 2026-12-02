@@ -8,10 +8,12 @@ erasure receipt). ``_verify_db`` feeds it from the tables.
 What it checks, per entry:
 
 - The body (``MALFORMED_ENTRY``, ``NON_CANONICAL``): it parses as an object
-  with exactly the members ``encode_entry`` writes, each of its type, and
-  re-encodes to the stored bytes; ``declared_at`` is in the exact
-  ``YYYY-MM-DDTHH:MM:SS.ffffffZ`` form, ``id`` a lowercase hyphenated UUID,
-  each commitment canonical base64 of 32 bytes. The append function checks
+  with exactly the members ``encode_entry`` writes, each of its type
+  (``declared_at`` a timestamp in the exact ``YYYY-MM-DDTHH:MM:SS.ffffffZ``
+  form, ``id`` a hyphenated UUID, ``type_version`` an integer, each
+  commitment base64 of 32 bytes), and re-encodes to the stored bytes, with
+  ``id`` in lowercase and each commitment in canonical base64
+  (``NON_CANONICAL``). The append function checks
   only the layout, so the application role can store a body that is not
   canonical inside ``attributes`` or ``actor``; that is a failure here.
 - The queryable columns against the body (``COLUMN_MISMATCH``).
@@ -75,12 +77,23 @@ What it checks, per entry:
   prefix is the checkpoint whole when the checkpoint is at or below the
   restored size, else at most the restored size, its root the tree's at
   that size (a consistency proof from the stored nodes) and its proof
-  leading from there to the checkpoint's root; and the re-applied receipts
-  it counts follow it (``RESTORE_MISMATCH``). Its signatures are checked as
-  a checkpoint's. A re-applied receipt (one with ``reapplies``) is checked
-  as a receipt, but under the config of the history it re-applies, not the
-  current one, and must follow such an entry and stay in its proven
-  prefix (``RECEIPT_MISMATCH``).
+  leading from there to the checkpoint's root; the journal its checkpoint
+  commits to as far as the chain shows it (``committed_journal``): at or
+  below the restored size, the journal line states the commitment of the
+  chain's receipts up to the checkpoint's size and the entry carries no
+  journal; above it, a journal the entry carries is the one the line
+  commits to and lists the chain's receipts up to the proven size; and the
+  re-applied receipts it counts follow it (``RESTORE_MISMATCH``). Its
+  signatures are checked as a checkpoint's, but given both ``verifier``
+  and ``key_history``, or ``require_signatures``, a checkpoint with no
+  signature of a known key fails (``RESTORE_MISMATCH``): what it re-applies
+  is trusted through it. Given a ``verifier`` alone, a checkpoint with no
+  signature at all fails too: ``record_restore`` never records one. A
+  re-applied receipt (one with ``reapplies``) is checked as a receipt,
+  but under the config of the history it re-applies, not the current one,
+  and must follow such an entry, stay in its proven prefix, and be an
+  erasure of its committed journal: the one whose receipt id it names,
+  with the same target and reason code (``RECEIPT_MISMATCH``).
   A ``ledger.`` type this version does not know is an ``UNKNOWN_TYPE``
   note.
 
@@ -94,6 +107,12 @@ And for the chain:
 - Given an earlier report (``since``): its head must be a head of the
   stored tree (``TRUNCATED``, ``CHAIN_MISMATCH``), checked by the stored
   frontier of its size and a consistency proof from the stored nodes.
+- Given trusted checkpoints (``checkpoints``): each is checked as an
+  earlier head is, of its origin's chain and incarnation, after its
+  signatures (``BAD_SIGNATURE``, ``UNKNOWN_KEY``, ``KEY_NOT_VALID``,
+  ``KEY_COMPROMISED``). The report is ``ANCHORED`` when one matched, and
+  the entries after the largest that matched are an ``UNANCHORED_TAIL``
+  note.
 
 Every failure is collected, never only the first. Findings name entries by
 ``seq`` and ``entry_id`` and payload by group, never by a value or a salt.
@@ -103,6 +122,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import dataclasses
 import hashlib
 import hmac
 import re
@@ -110,7 +130,6 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Protocol
 
@@ -134,6 +153,7 @@ from audit_trail.integrity._sign import SignatureVerifier
 from audit_trail.integrity._verify import Anchor, Status
 from audit_trail.ledger import _names as _schema
 from audit_trail.ledger._checkpoint import LedgerCheckpoint, split_origin
+from audit_trail.ledger._display import readable_repr
 from audit_trail.ledger._entry import (
     BODY_KEYS,
     BUNDLE_MANIFEST,
@@ -267,6 +287,9 @@ class LedgerHead:
     size: int
     root: bytes
 
+    def __repr__(self) -> str:
+        return readable_repr(self)
+
 
 @dataclass(frozen=True)
 class LedgerReport:
@@ -284,8 +307,9 @@ class LedgerReport:
             only the entries after it (``verify(since=...)``); ``None`` for a
             full run.
         entries: How many entries this run read.
-        anchor: For a bundle, ``ANCHORED`` when a trusted checkpoint
-            matched a head of its entries; ``None`` for a database run.
+        anchor: ``ANCHORED`` when a trusted checkpoint given (or, in a
+            bundle, found) matched a head of the entries, else
+            ``UNANCHORED``.
     """
 
     status: Status
@@ -417,7 +441,7 @@ class Body:
     value: dict[str, Any]
     commitments: dict[str, bytes]
     entry_id: uuid.UUID
-    declared_at: datetime | None
+    declared_at: datetime
 
 
 Problem = tuple[LedgerFailure, str]
@@ -442,26 +466,24 @@ def read_body(raw: bytes) -> tuple[Body | None, list[Problem]]:
             )
         ]
     problems: list[Problem] = []
-    version = value["type_version"]
-    if (
-        isinstance(version, Decimal)
-        and version.is_finite()
-        and 1 <= version <= 999_999_999
-        and version == version.to_integral_value()
-    ):
-        # 1e0 or 1.0: the right number, not written canonically, which the
-        # re-encoding below reports.
-        value["type_version"] = int(version)
+    # A type_version of 1.0 or 1e0 is not an integer: malformed, as any
+    # other member of the wrong type.
     malformed = _malformed(value)
     if malformed is not None:
         return None, [(LedgerFailure.MALFORMED_ENTRY, malformed)]
-    try:
-        entry_id = uuid.UUID(value["id"])
-    except ValueError:
-        return None, [(LedgerFailure.MALFORMED_ENTRY, "the body's id is not a UUID")]
+    entry_id = uuid.UUID(value["id"])
+    declared_at = read_timestamp(value["declared_at"])
+    if declared_at is None:
+        return None, [
+            (
+                LedgerFailure.MALFORMED_ENTRY,
+                "the body's declared_at is not a timestamp of the form "
+                "YYYY-MM-DDTHH:MM:SS.ffffffZ",
+            )
+        ]
     commitments: dict[str, bytes] = {}
     for group, text in value["commitments"].items():
-        digest = _lenient_b64(text)
+        digest = _strict_b64(text)
         if digest is None or len(digest) != _merkle.HASH_SIZE:
             return None, [
                 (
@@ -496,15 +518,43 @@ def read_body(raw: bytes) -> tuple[Body | None, list[Problem]]:
                 "the body's id is not a lowercase hyphenated UUID",
             )
         )
-    declared_at = parse_rfc3339(value["declared_at"])
-    if declared_at is None or rfc3339(declared_at) != value["declared_at"]:
-        problems.append(
-            (
-                LedgerFailure.NON_CANONICAL,
-                "the body's declared_at is not in the form YYYY-MM-DDTHH:MM:SS.ffffffZ",
-            )
-        )
     return Body(value, commitments, entry_id, declared_at), problems
+
+
+_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z", re.ASCII)
+_HYPHENATED_UUID = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+    re.ASCII,
+)
+
+
+def read_timestamp(value: object) -> datetime | None:
+    """A timestamp in exactly the form ``YYYY-MM-DDTHH:MM:SS.ffffffZ``, of a
+    real date and time, or ``None``: no other form is read."""
+    if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
+        return None
+    parsed = parse_rfc3339(value)
+    if parsed is None or rfc3339(parsed) != value:
+        return None
+    return parsed
+
+
+def body_entry_id(raw: bytes) -> uuid.UUID:
+    """The entry id a finding names for a body: its ``id`` when the body is
+    a JSON object whose ``id`` is a hyphenated UUID, in any case, else the
+    zero UUID. Read so even when the body is otherwise malformed."""
+    try:
+        value = loads_exact(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return ZERO_UUID
+    found = value.get("id") if isinstance(value, dict) else None
+    if isinstance(found, str) and _HYPHENATED_UUID.fullmatch(found):
+        return uuid.UUID(found)
+    return ZERO_UUID
+
+
+ZERO_UUID = uuid.UUID(int=0)
+"""The entry id of a finding about an entry whose body has no readable id."""
 
 
 def _malformed(value: Mapping[str, Any]) -> str | None:
@@ -521,8 +571,8 @@ def _malformed(value: Mapping[str, Any]) -> str | None:
         return "the body's commitments are not an object of groups to base64 text"
     if not isinstance(value["declared_at"], str):
         return "the body's declared_at is not a string"
-    if not isinstance(value["id"], str):
-        return "the body's id is not a string"
+    if not isinstance(value["id"], str) or not _HYPHENATED_UUID.fullmatch(value["id"]):
+        return "the body's id is not a hyphenated UUID"
     if not isinstance(value["type"], str) or not _TYPE.fullmatch(value["type"]):
         return "the body's type is not an entry type"
     version = value["type_version"]
@@ -531,9 +581,11 @@ def _malformed(value: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _lenient_b64(text: str) -> bytes | None:
+def _strict_b64(text: str) -> bytes | None:
+    """Base64 with ``=`` padding and no character outside the alphabet; the
+    bits after the last full byte may be set (not canonical, but read)."""
     try:
-        return base64.b64decode(text)
+        return base64.b64decode(text, validate=True)
     except (binascii.Error, ValueError):
         return None
 
@@ -585,7 +637,15 @@ class ChainVerifier:
             unchecked, each an ``UNCHECKED_SIGNATURES`` note.
         key_history: The window of each key, by chain ``seq``; a checkpoint
             signature is judged at the checkpoint's size.
+        require_signatures: A ``ledger.restored`` checkpoint without a
+            signature of a key ``verifier`` knows fails, as it does when
+            both ``verifier`` and ``key_history`` are given; one without any
+            signature fails whenever ``verifier`` is given.
     """
+
+    check_columns = True
+    """Whether the queryable columns are compared with the body
+    (``COLUMN_MISMATCH``); a bundle carries no columns."""
 
     def __init__(
         self,
@@ -597,6 +657,7 @@ class ChainVerifier:
         *,
         verifier: SignatureVerifier | None = None,
         key_history: KeyHistory | None = None,
+        require_signatures: bool = False,
     ) -> None:
         start = start or Start()
         self.chain = chain
@@ -605,6 +666,7 @@ class ChainVerifier:
         self.since = since
         self.failures: list[LedgerFinding] = []
         self.notes: list[LedgerFinding] = []
+        self._seen: set[LedgerFinding] = set()
         self.entries = 0
         self.frontier = start.frontier
         self.previous = start.previous
@@ -623,6 +685,7 @@ class ChainVerifier:
         self.explained: set[int] = set()
         self.verifier = verifier
         self.key_history = key_history
+        self.require_signatures = require_signatures
         self.incarnation_start = start.incarnation_start
         self.identity = start.identity
         # The receipts read so far, by the entry they erase (its first
@@ -633,12 +696,18 @@ class ChainVerifier:
         self.journal: list[JournalErasure] = []
         self.loaded = since is None
         # The re-applied receipts a ledger.restored entry announced and not
-        # yet seen, the proven prefix they must stay in, and that entry.
+        # yet seen, the proven prefix they must stay in, that entry, and the
+        # erasures of the journal its checkpoint commits to, by receipt id.
         self.reapply_left = 0
         self.reapply_proven = 0
         self.reapply_from: StoredEntry | None = None
+        self.reapply_items: dict[uuid.UUID, JournalErasure] = {}
 
-    # Findings.
+    # Findings. A report holds each finding about an entry once: two of the
+    # same kind with the same fields are one, whatever their detail, so that
+    # a verifier need not match how often another checks the same entry.
+    # Findings without an entry id (a host file, a checkpoint given) are
+    # each their own.
 
     def fail(
         self,
@@ -647,7 +716,7 @@ class ChainVerifier:
         entry: StoredEntry | None = None,
         **fields: Any,
     ) -> None:
-        self.failures.append(_finding(kind, detail, entry, fields))
+        self._add(self.failures, _finding(kind, detail, entry, fields))
 
     def note(
         self,
@@ -656,7 +725,16 @@ class ChainVerifier:
         entry: StoredEntry | None = None,
         **fields: Any,
     ) -> None:
-        self.notes.append(_finding(kind, detail, entry, fields))
+        self._add(self.notes, _finding(kind, detail, entry, fields))
+
+    def _add(self, found: list[LedgerFinding], finding: LedgerFinding) -> None:
+        if finding.entry_id is None:
+            found.append(finding)
+            return
+        key = dataclasses.replace(finding, detail="")
+        if key not in self._seen:
+            self._seen.add(key)
+            found.append(finding)
 
     # Entries.
 
@@ -685,7 +763,8 @@ class ChainVerifier:
         self._sequence(entry)
         self._leaf(entry)
         if body is not None:
-            self._columns(entry, body)
+            if self.check_columns:
+                self._columns(entry, body)
             self._payload(entry, body)
             check = ENTRY_CHECKS.get(entry.type)
             if check is not None:
@@ -785,11 +864,7 @@ class ChainVerifier:
                 ("type", entry.type == value["type"]),
                 ("type_version", entry.type_version == value["type_version"]),
                 ("actor", entry.actor == value["actor"]),
-                (
-                    "declared_at",
-                    body.declared_at is not None
-                    and entry.declared_at == body.declared_at,
-                ),
+                ("declared_at", entry.declared_at == body.declared_at),
                 ("attributes", _same_json(entry.attributes, value["attributes"])),
             )
             if not same
@@ -847,9 +922,7 @@ class ChainVerifier:
             problems.append("has a type_version other than 1")
         if entry.type in WITHOUT_ACTOR and body.value["actor"] is not None:
             problems.append("has an actor")
-        if entry.type in WRITTEN_IN_SQL and (
-            body.declared_at is not None and body.declared_at > entry.appended_at
-        ):
+        if entry.type in WRITTEN_IN_SQL and body.declared_at > entry.appended_at:
             problems.append("was declared after its append time")
         if problems:
             self.fail(
@@ -957,6 +1030,18 @@ class ChainVerifier:
                     problems.append(
                         "re-applies an erasure outside the proven prefix "
                         f"(size {self.reapply_proven})"
+                    )
+                original = _uuid(attributes[REAPPLIES])
+                item = None if original is None else self.reapply_items.get(original)
+                if item is None or (
+                    item.entry_id,
+                    item.incarnation,
+                    item.seq,
+                    item.reason_code,
+                ) != (target_id, target_incarnation, target_seq, reason):
+                    problems.append(
+                        "re-applies an erasure that is not in the journal its "
+                        f"{RESTORED} entry's checkpoint commits to"
                     )
         elif self.config is None or reason not in self.config.reason_codes:
             problems.append("gives a reason code the chain's config does not allow")
@@ -1187,18 +1272,21 @@ class ChainVerifier:
             self.fail(
                 LedgerFailure.MALFORMED_ENTRY,
                 f"a {RESTORED} entry whose attributes are not a checkpoint, an "
-                "incarnation, a lost range, a proven prefix and its proof, a "
-                "count of re-applied receipts and a restored size",
+                "incarnation, a journal, a lost range, a proven prefix and its "
+                "proof, a count of re-applied receipts and a restored size",
                 entry,
             )
             return
         restored = attributes["restored_size"]
         size = checkpoint.size
         proven_size, proven_root = proven
+        committed, problems = self.committed_journal(checkpoint, attributes)
         self.reapply_left = attributes["reapplied"]
         self.reapply_proven = proven_size
         self.reapply_from = entry
-        problems: list[str] = []
+        self.reapply_items = (
+            {} if committed is None else {e.receipt_id: e for e in committed.erasures}
+        )
         _host, chain, named = split_origin(checkpoint.origin)
         if chain != self.chain:
             problems.append(f"its checkpoint names chain {chain!r}")
@@ -1257,8 +1345,68 @@ class ChainVerifier:
                 "the restore " + "; ".join(problems),
                 entry,
             )
-        self._signatures(entry, checkpoint)
+        self._signatures(entry, checkpoint, restore=True)
         self.explained.add(entry.incarnation)
+
+    def committed_journal(
+        self, checkpoint: LedgerCheckpoint, attributes: Mapping[str, Any]
+    ) -> tuple[LedgerJournal | None, list[str]]:
+        """The journal a ``ledger.restored`` entry's checkpoint commits to,
+        as far as the chain shows it, and the problems found with it.
+
+        At or below the restored size, the chain still holds every receipt
+        up to the checkpoint's size: the journal is theirs, the journal line
+        must state its commitment, and the entry carries none. Above it, the
+        receipts of the lost range are gone: the entry carries the journal
+        ``record_restore`` was given, which must have the commitment of the
+        line and list the chain's receipts up to the proven size. ``None``
+        when there is no such journal: then nothing may be re-applied.
+        """
+        size, restored = checkpoint.size, attributes["restored_size"]
+        proven = _proven_of(attributes["proven"])
+        proven_size = 0 if proven is None else proven[0]
+        problems: list[str] = []
+        if size <= restored:
+            if attributes["journal"] is not None:
+                problems.append(
+                    "carries a journal, though its checkpoint is at or below the "
+                    "restored size, where the chain's receipts are the journal"
+                )
+            if checkpoint.journal is None:
+                return None, problems
+            self.load_before()
+            journal = LedgerJournal(
+                self.chain, size, tuple(i for i in self.journal if i.receipt <= size)
+            )
+            if not hmac.compare_digest(journal.commitment, checkpoint.journal):
+                problems.append(
+                    "has a checkpoint that commits to another journal than the "
+                    f"chain's receipts up to size {size}"
+                )
+                return None, problems
+            return journal, problems
+        carried = _carried_journal(attributes["journal"])
+        if carried is None:
+            return None, problems
+        if (
+            checkpoint.journal is None
+            or carried.chain != self.chain
+            or carried.size != size
+            or not hmac.compare_digest(carried.commitment, checkpoint.journal)
+        ):
+            problems.append("carries a journal its checkpoint does not commit to")
+            return None, problems
+        if proven_size:
+            self.load_before()
+            held = sorted(i for i in self.journal if i.receipt <= proven_size)
+            listed = [e for e in carried.erasures if e.receipt <= proven_size]
+            if held != listed:
+                problems.append(
+                    "carries a journal whose erasures up to the proven size "
+                    f"{proven_size} are not the chain's receipts"
+                )
+                return None, problems
+        return carried, problems
 
     def _short_of_receipts(self) -> None:
         """The ``ledger.restored`` entry announced more re-applied receipts
@@ -1271,7 +1419,36 @@ class ChainVerifier:
         )
         self.reapply_left = 0
 
-    def _signatures(self, entry: StoredEntry, checkpoint: LedgerCheckpoint) -> None:
+    def _signatures(
+        self, entry: StoredEntry, checkpoint: LedgerCheckpoint, *, restore: bool = False
+    ) -> None:
+        # A restore's erasures are trusted through its checkpoint: given the
+        # keys to trust, a checkpoint none of them signed fails. One without
+        # any signature fails as soon as there are keys to trust:
+        # record_restore never records one.
+        strict = restore and (
+            self.require_signatures
+            or (self.verifier is not None and self.key_history is not None)
+        )
+        if (
+            restore
+            and not checkpoint.signatures
+            and (strict or self.verifier is not None)
+        ):
+            self.fail(
+                LedgerFailure.RESTORE_MISMATCH,
+                "the restore's checkpoint is not signed",
+                entry,
+            )
+            return
+        if strict and self.verifier is None:
+            self.fail(
+                LedgerFailure.RESTORE_MISMATCH,
+                "the restore's checkpoint is not signed by a trusted key: "
+                "signatures are required and no verifier was given",
+                entry,
+            )
+            return
         if self.verifier is None:
             self.note(
                 LedgerNote.UNCHECKED_SIGNATURES,
@@ -1283,7 +1460,14 @@ class ChainVerifier:
         try:
             key_ids = checkpoint.verify(self.verifier)
         except NoteError as exc:
-            if exc.reason == "UNKNOWN_KEY":
+            if exc.reason == "UNKNOWN_KEY" and strict:
+                self.fail(
+                    LedgerFailure.RESTORE_MISMATCH,
+                    "the restore's checkpoint has no signature by a key the "
+                    "verifier knows",
+                    entry,
+                )
+            elif exc.reason == "UNKNOWN_KEY":
                 self.note(
                     LedgerNote.UNCHECKED_SIGNATURES,
                     "the checkpoint has no signature by a key the verifier knows",
@@ -1443,6 +1627,57 @@ def reapplies(entry: StoredEntry | None) -> bool:
     )
 
 
+def signature_problem(
+    checkpoint: LedgerCheckpoint,
+    verifier: SignatureVerifier,
+    key_history: KeyHistory | None,
+) -> tuple[LedgerFailure, str] | None:
+    """Why the signatures of a signed checkpoint do not let it be trusted:
+    one does not verify (``BAD_SIGNATURE``), no key ``verifier`` knows
+    signed it (``UNKNOWN_KEY``), or a key that did is outside its window
+    (``KEY_NOT_VALID``, ``KEY_COMPROMISED``); ``None`` when they do."""
+    try:
+        keys = checkpoint.verify(verifier)
+    except NoteError as exc:
+        if exc.reason == "UNKNOWN_KEY":
+            return LedgerFailure.UNKNOWN_KEY, f"the checkpoint: {exc}"
+        return LedgerFailure.BAD_SIGNATURE, f"the checkpoint: {exc}"
+    if key_history is None:
+        return None
+    for key_id in keys:
+        found = key_history.check(key_id, checkpoint.size)
+        if found is not None:
+            problem, detail = found
+            kind = (
+                LedgerFailure.KEY_COMPROMISED
+                if problem is KeyProblem.COMPROMISED
+                else LedgerFailure.KEY_NOT_VALID
+            )
+            return kind, f"the checkpoint's signature: {detail}"
+    return None
+
+
+def read_checkpoints(checkpoints: Iterable[object]) -> list[LedgerCheckpoint]:
+    """Trusted checkpoints given as ``LedgerCheckpoint`` objects or note
+    texts.
+
+    Raises:
+        ValueError: One is neither, or a text is not a ledger checkpoint (a
+            ``NoteError``).
+    """
+    if isinstance(checkpoints, str | LedgerCheckpoint):
+        raise ValueError("checkpoints is a list of ledger checkpoints")
+    given: list[LedgerCheckpoint] = []
+    for checkpoint in checkpoints:
+        if isinstance(checkpoint, str):
+            given.append(LedgerCheckpoint.from_note(checkpoint))
+        elif isinstance(checkpoint, LedgerCheckpoint):
+            given.append(checkpoint)
+        else:
+            raise ValueError("checkpoints are ledger checkpoints")
+    return given
+
+
 def make_report(
     chain: str,
     state: StoredState,
@@ -1542,6 +1777,7 @@ RESTORED_KEYS = frozenset(
     {
         "checkpoint",
         "incarnation",
+        "journal",
         "lost",
         "proof",
         "proven",
@@ -1568,10 +1804,24 @@ def _restored_checkpoint(attributes: Mapping[str, Any]) -> LedgerCheckpoint | No
         or (isinstance(lost, list) and len(lost) == 2 and all(map(is_int, lost)))
     ):
         return None
+    journal = attributes["journal"]
+    if journal is not None and _carried_journal(journal) is None:
+        return None
     note = attributes["checkpoint"]
     try:
         return LedgerCheckpoint.from_note(note) if isinstance(note, str) else None
     except NoteError:
+        return None
+
+
+def _carried_journal(value: object) -> LedgerJournal | None:
+    """The journal a ``ledger.restored`` entry carries; ``None`` for none,
+    or for a value that is not the canonical text of a journal."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return LedgerJournal.from_json(value)
+    except ValueError:
         return None
 
 

@@ -1,0 +1,40 @@
+{
+  "description": "RESTORE_MISMATCH, RECEIPT_MISMATCH, ERASED: ledger.restored at seq 5 names a checkpoint of size 4, at its restored size, whose journal line commits to an erasure of entry 2 by a receipt the chain does not hold; the receipt at seq 6 re-applies that erasure, which is not in the journal of the chain's receipts up to 4",
+  "bundle": "restore-forged-journal.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i2\n6\n733SgxhBOTsm5J9vdttExrD5J5YiINW/uTcvw/kxGKo=\n\n— audit.example/sealer Lyk2KqwlaCLahynbjmXkZEbl2EjVUK8wzWYHdB0lzipr9lrLoIzaJaN1CttCq8Lc2TOniWxWL65E7SAyYZYebC08lwY=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 6,
+    "failures": [
+      {
+        "kind": "RESTORE_MISMATCH",
+        "seq": 5,
+        "entry_id": "00000000-0000-0000-0000-000000002005"
+      },
+      {
+        "kind": "RECEIPT_MISMATCH",
+        "seq": 6,
+        "entry_id": "00000000-0000-0000-0000-000000002006"
+      }
+    ],
+    "notes": [
+      {
+        "kind": "ERASED",
+        "seq": 2,
+        "entry_id": "00000000-0000-0000-0000-000000001002"
+      }
+    ]
+  }
+}

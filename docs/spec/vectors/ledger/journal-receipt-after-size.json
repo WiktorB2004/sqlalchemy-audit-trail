@@ -1,0 +1,29 @@
+{
+  "description": "ERASED: the checkpoint of size 3 recorded at seq 5 commits to the empty journal: the receipt at seq 4 erases entry 2, below the size, but is itself above it",
+  "bundle": "journal-receipt-after-size.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i1\n5\nC2Tleg4r2vHPfSpQYHMx6UG4vumpw7uFKeJQkEMx0Zw=\n\n— audit.example/sealer Lyk2Kr0dxd7GX/Tqujo2eEMZO+CgCWFWXEgaRISDstQLvtBflI4IMk1AZbnizW5pSwMtgipuBcJm5z1ajn7084kyagY=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "VALID_WITH_NOTES",
+    "anchor": "ANCHORED",
+    "verified_to": 5,
+    "failures": [],
+    "notes": [
+      {
+        "kind": "ERASED",
+        "seq": 2,
+        "entry_id": "00000000-0000-0000-0000-000000001002"
+      }
+    ]
+  }
+}

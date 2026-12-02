@@ -29,10 +29,11 @@ the ledger's own entries, specified in ``docs/spec/ledger-v1.md``:
 ``checkpoints.jsonl``
     The checkpoints given, and those recorded outside the scope that a
     verifier can use: the newest at or before the entry before the scope,
-    and those after it of a size in scope. Each whose root is the chain's
-    at its size carries the consistency proof, from the stored nodes, from
-    the next smaller such size listed: the proofs a ``RestoreKit`` needs,
-    which a verifier checks.
+    the newest trusted one there when that one is not (``export_bundle``
+    says which are trusted), and those after it of a size in scope. Each
+    whose root is the chain's at its size carries the consistency proof,
+    from the stored nodes, from the next smaller such size listed: the
+    proofs a ``RestoreKit`` needs, which a verifier checks.
 ``keys.json``, ``host/<name>``, ``manifest.note``
     As in an audit bundle.
 
@@ -62,7 +63,7 @@ from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._codec import b64, is_int, rfc3339
 from audit_trail.integrity._history import KeyHistory, history_to_mapping
 from audit_trail.integrity._note import NoteError
-from audit_trail.integrity._sign import Signer
+from audit_trail.integrity._sign import SignatureVerifier, Signer
 from audit_trail.ledger import _migrations, _schema
 from audit_trail.ledger._append import _call, _head, _lock_timeout
 from audit_trail.ledger._bundle_format import (
@@ -77,6 +78,7 @@ from audit_trail.ledger._bundle_format import (
     host_files_digest,
 )
 from audit_trail.ledger._checkpoint import LedgerCheckpoint
+from audit_trail.ledger._display import readable_repr
 from audit_trail.ledger._entry import (
     CHAIN_STARTED,
     CHECKPOINT,
@@ -94,6 +96,7 @@ from audit_trail.ledger._read import (
     read_entry,
     read_latest_of_types,
     read_of_type_after,
+    read_of_type_before,
     read_positions,
     read_state,
     reading,
@@ -163,6 +166,9 @@ class LedgerBundleResult:
     manifest: str
     manifest_sha256: str
 
+    def __repr__(self) -> str:
+        return readable_repr(self)
+
 
 @dataclass(frozen=True)
 class _Job:
@@ -171,6 +177,7 @@ class _Job:
     scope: EntryRange | None
     checkpoints: tuple[LedgerCheckpoint, ...]
     key_history: KeyHistory | None
+    verifier: SignatureVerifier | None
     host_files: tuple[tuple[str, bytes | str | os.PathLike[str]], ...]
     signer: Signer | None
     chunk_rows: int
@@ -181,12 +188,13 @@ def export_bundle(
     tables: LedgerTables,
     chain: str,
     destination: str | os.PathLike[str] | BinaryIO,
-    *,
     scope: EntryRange | None = None,
+    *,
     checkpoints: Iterable[LedgerCheckpoint | str] = (),
     key_history: KeyHistory | None = None,
+    verifier: SignatureVerifier | None = None,
     host_files: HostFiles | None = None,
-    manifest_signer: Signer | None = None,
+    signer: Signer | None = None,
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
 ) -> LedgerBundleResult:
     """Write a range of a chain's entries to a bundle, to check offline.
@@ -205,7 +213,7 @@ def export_bundle(
     lock, and does not verify: run ``verify`` for that.
 
     Host files are covered by the manifest only as far as it is anchored:
-    by ``manifest_signer``'s signature, by its hash kept elsewhere
+    by ``signer``'s signature, by its hash kept elsewhere
     (``LedgerBundleResult.manifest_sha256``), or by a
     ``ledger.bundle_manifest`` entry in scope (``record_bundle_manifest``)
     that a trusted checkpoint covers.
@@ -224,13 +232,23 @@ def export_bundle(
             state row names, by default.
         checkpoints: Checkpoints to include, as ``LedgerCheckpoint`` objects
             or note texts. Checkpoints recorded in the chain outside the
-            scope that can anchor it are included as well.
+            scope that can anchor it are included as well: those after it
+            of a size in scope, and before it the newest, and the newest
+            trusted one when the newest is not, so that checkpoints the
+            application role records cannot push the signed one out.
+            Trusted means: its signatures verify under ``verifier``, each
+            key in its window of ``key_history`` when given; without
+            ``verifier``, a signature line names a key ``key_history``
+            gives a window at the checkpoint's size; without either, it has
+            a signature line. Only ``verifier`` checks the signatures.
         key_history: Included as it is; the bundle names keys only by id.
+        verifier: Checks the signatures of the checkpoints recorded before
+            the scope, to find the newest trusted one; not included.
         host_files: Files to add under ``host/``, by name, as bytes or a
             path to read. A name is one or more ``/``-separated parts of
             letters, digits, ``.``, ``_`` and ``-``, none of them ``.`` or
             ``..``.
-        manifest_signer: Signs the manifest; ``None`` leaves it unsigned.
+        signer: Signs the manifest; ``None`` leaves it unsigned.
         chunk_rows: Entries read per transaction, at least 1.
 
     Returns:
@@ -250,8 +268,9 @@ def export_bundle(
         scope,
         checkpoints,
         key_history,
+        verifier,
         host_files,
-        manifest_signer,
+        signer,
         chunk_rows,
     )
     if isinstance(engine_or_conn, Connection):
@@ -265,12 +284,13 @@ async def aexport_bundle(
     tables: LedgerTables,
     chain: str,
     destination: str | os.PathLike[str] | BinaryIO,
-    *,
     scope: EntryRange | None = None,
+    *,
     checkpoints: Iterable[LedgerCheckpoint | str] = (),
     key_history: KeyHistory | None = None,
+    verifier: SignatureVerifier | None = None,
     host_files: HostFiles | None = None,
-    manifest_signer: Signer | None = None,
+    signer: Signer | None = None,
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
 ) -> LedgerBundleResult:
     """Async ``export_bundle``, for an ``AsyncEngine`` or ``AsyncConnection``;
@@ -293,8 +313,9 @@ async def aexport_bundle(
         scope,
         checkpoints,
         key_history,
+        verifier,
         host_files,
-        manifest_signer,
+        signer,
         chunk_rows,
     )
     if isinstance(engine_or_conn, AsyncConnection):
@@ -313,6 +334,7 @@ def _job(
     scope: EntryRange | None,
     checkpoints: Iterable[LedgerCheckpoint | str],
     key_history: KeyHistory | None,
+    verifier: SignatureVerifier | None,
     host_files: HostFiles | None,
     signer: Signer | None,
     chunk_rows: int,
@@ -333,7 +355,9 @@ def _job(
     if not all(isinstance(c, LedgerCheckpoint) for c in read):
         raise ValueError("a checkpoint is a LedgerCheckpoint or its note")
     files = _host_files(host_files)
-    return _Job(tables, chain, scope, read, key_history, files, signer, chunk_rows)
+    return _Job(
+        tables, chain, scope, read, key_history, verifier, files, signer, chunk_rows
+    )
 
 
 def _host_files(
@@ -511,11 +535,7 @@ def _listed_checkpoints(
     ]
     recorded: list[StoredEntry] = []
     if start:
-        newest = read_latest_of_types(
-            conn, job.tables, job.chain, (CHECKPOINT,), through=start, own=own
-        )
-        if newest is not None:
-            recorded.append(newest)
+        recorded.extend(_before_scope(conn, job, start, own))
     recorded.extend(
         read_of_type_after(
             conn,
@@ -533,6 +553,52 @@ def _listed_checkpoints(
         if checkpoint is not None and (entry.seq <= start or checkpoint.size <= last):
             listed.append(("chain", entry.seq, checkpoint))
     return listed
+
+
+def _before_scope(
+    conn: Connection, job: _Job, start: int, own: bool
+) -> list[StoredEntry]:
+    """The ``ledger.checkpoint`` entries up to the start to list: the
+    newest, and the newest trusted one when the newest is not; in ``seq``
+    order."""
+    found: list[StoredEntry] = []
+    for entry in read_of_type_before(
+        conn,
+        job.tables,
+        job.chain,
+        CHECKPOINT,
+        through=start,
+        chunk_rows=job.chunk_rows,
+        own=own,
+    ):
+        if not found:
+            found.append(entry)
+        attributes = entry.attributes if isinstance(entry.attributes, dict) else {}
+        checkpoint = _checkpoint(attributes.get("note"))
+        if checkpoint is not None and _trusted(checkpoint, job):
+            if entry is not found[0]:
+                found.insert(0, entry)
+            break
+    return found
+
+
+def _trusted(checkpoint: LedgerCheckpoint, job: _Job) -> bool:
+    """Whether a checkpoint is one a verifier with the job's keys can use."""
+    history = job.key_history
+    if job.verifier is not None:
+        try:
+            keys = checkpoint.verify(job.verifier)
+        except NoteError:
+            return False
+        return history is None or all(
+            history.check(key, checkpoint.size) is None for key in keys
+        )
+    if history is not None:
+        return any(
+            history.check(s.key_id, checkpoint.size) is None
+            for s in checkpoint.signatures
+        )
+    return bool(checkpoint.signatures)
 
 
 def _checkpoint_proofs(
@@ -715,7 +781,8 @@ def record_bundle_manifest(
 
     The entry's attributes are ``{"sha256": <base64>}``, the digest of the
     host files as a bundle lists them (name, SHA-256 and size of each, in
-    name order; see ``docs/spec/ledger-v1.md``). A bundle that holds the
+    the order of the zip, which ``export_bundle`` writes in name order; see
+    ``docs/spec/ledger-v1.md``). A bundle that holds the
     entry, exported later with the same ``host_files``, has its host files
     anchored in the log: ``verify_bundle`` takes them as covered when the
     entry is in scope and a trusted checkpoint covers it. Record a

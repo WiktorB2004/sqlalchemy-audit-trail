@@ -62,6 +62,7 @@ from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._codec import b64, context, rfc3339
 from audit_trail.integrity._commit import commitment, new_salt
 from audit_trail.ledger import _names as _schema
+from audit_trail.ledger._display import readable_repr
 
 LEAF_CONTEXT = context("ledger-entry")
 """The first line of a leaf input, ``sqlalchemy-audit-trail/ledger-entry/v1``."""
@@ -134,6 +135,7 @@ RESTORED = "ledger.restored"
 Its attributes::
 
     {"checkpoint": <signed note>, "incarnation": <int>,
+     "journal": <journal text> | null,
      "lost": [<first>, <last>] | null,
      "proof": [{"path": [<b64>, ...], "root": <b64>, "size": <int>}, ...],
      "proven": {"root": <b64>, "size": <int>} | null,
@@ -141,6 +143,9 @@ Its attributes::
 
 ``checkpoint`` is the signed ledger checkpoint of the history the restore
 lost part of; ``incarnation`` the incarnation the entry explains, its own;
+``journal`` the canonical text of the checkpoint's erasure journal when the
+checkpoint is above the restored size and one was given, ``null``
+otherwise (at or below it, the chain's receipts are the journal);
 ``restored_size`` the chain's size the restore brought it back to; ``lost``
 the ``seq`` range above it that the checkpoint knew, ``null`` when the
 checkpoint is not above it; ``proven`` the size and root of the
@@ -226,6 +231,9 @@ class Head:
     leaf_hash: bytes
     size: int
     root: bytes
+
+    def __repr__(self) -> str:
+        return readable_repr(self)
 
 
 @dataclass(frozen=True)

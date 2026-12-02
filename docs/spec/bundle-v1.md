@@ -165,7 +165,7 @@ A verifier checks a note's signatures with the keys it trusts:
 
 ### Keys and block signatures
 
-A key id is `<key name>+<key hash>`, the key hash as 8 lowercase hex digits. The key hash is `SHA-256(key name || 0x0A || 0x01 || public key)[:4]` for an Ed25519 key, and `SHA-256(DER SubjectPublicKeyInfo)[:4]` for an ECDSA P-256 key, as the C2SP signature types `0x01` and `0x02` assign them. A verifier key is written `<key id>+<base64(type byte || public key)>`.
+A key id is `<key name>+<key hash>`, the key hash as 8 lowercase hex digits. The key hash is `SHA-256(key name || 0x0A || 0x01 || public key)[:4]` for an Ed25519 key, and `SHA-256(DER SubjectPublicKeyInfo)[:4]` for an ECDSA P-256 key, as the C2SP signature types `0x01` and `0x02` assign them. A verifier key is written `<key id>+<base64(type byte || public key)>`. The public key of an Ed25519 key is its 32 bytes ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032)). The public key of an ECDSA P-256 key is its DER SubjectPublicKeyInfo ([RFC 5480](https://www.rfc-editor.org/rfc/rfc5480)): algorithm `id-ecPublicKey` with the named curve `secp256r1` (P-256), and the point uncompressed (`0x04 || X || Y`, 65 bytes), 91 bytes in all; it is what Go's `x509.MarshalPKIXPublicKey` writes. A verifier MUST refuse another encoding of the same key, such as a compressed point, explicit curve parameters or BER, so that every verifier derives the same key hash from the same text.
 
 A block signature is over
 
@@ -173,7 +173,7 @@ A block signature is over
 "sqlalchemy-audit-trail/block-signature/v1" || 0x00 || block_hash
 ```
 
-with the stored `block_hash`. An Ed25519 signature is the 64-byte signature of RFC 8032. An ECDSA P-256 signature is the DER signature over the SHA-256 digest of the message. A note signature uses the same algorithms over the note text.
+with the stored `block_hash`. An Ed25519 signature is the 64-byte signature of RFC 8032. An ECDSA P-256 signature is the DER `ECDSA-Sig-Value` (`SEQUENCE { r INTEGER, s INTEGER }`) over the SHA-256 digest of the message; another encoding of the same `(r, s)` does not verify. A note signature uses the same algorithms over the note text.
 
 ### Checkpoints
 

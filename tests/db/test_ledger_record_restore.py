@@ -41,7 +41,11 @@ from audit_trail.ledger import (
     LedgerReport,
     LedgerTables,
     RestoreRefusedError,
+    _migrations,
+    _schema,
 )
+from audit_trail.ledger._read import read_positions
+from audit_trail.ledger._tree import frontier_positions, tree_root
 from tests.db.test_ledger_checkpoints import (
     CONFIG,
     ED,
@@ -223,6 +227,8 @@ def test_a_detected_restore_is_explained_and_its_erasures_applied_again(
     assert attributes["reapplied"] == 2
     assert attributes["proven"]["size"] == 14
     assert [step["size"] for step in attributes["proof"]] == [18]
+    # Above the restored size, the entry carries the journal.
+    assert attributes["journal"] == history.journal.to_json()
     by_target = {e.seq: e for e in history.journal.erasures}
     for receipt in receipts:
         assert receipt.type == ledger.ERASED
@@ -313,7 +319,10 @@ def test_older_steps_go_before_a_kits_own(
     restore(engine, tables, history)
     first, second = history.steps
     kit = kit_of(history, second)
-    with engine.begin() as conn, pytest.raises(RestoreRefusedError, match="16"):
+    with (
+        engine.begin() as conn,
+        pytest.raises(RestoreRefusedError, match=r"16.*older kits through proof="),
+    ):
         ledger.record_restore(
             conn, tables, CHAIN, kit=kit, verifier=KEYS, key_history=HISTORY
         )
@@ -329,6 +338,24 @@ def test_older_steps_go_before_a_kits_own(
         )
     assert recorded.proven_size == 12
     assert targets(recorded.reapplied) == [4, 8]
+
+
+def test_a_proof_above_the_chain_points_to_older_kits(
+    engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    """An undetected restore to 14, nothing appended: the kit's proof starts
+    at 16, above the chain."""
+    restore(engine, tables, history, detected=False)
+    kit = kit_of(history, history.steps[1])
+    with (
+        engine.begin() as conn,
+        pytest.raises(
+            RestoreRefusedError, match=r"above the chain.s.*older kits through proof="
+        ),
+    ):
+        ledger.record_restore(
+            conn, tables, CHAIN, kit=kit, verifier=KEYS, key_history=HISTORY
+        )
 
 
 def test_a_kit_takes_the_place_of_the_note_and_the_journal(
@@ -385,6 +412,22 @@ def test_an_undetected_restore_without_its_size_records_the_chains(
     assert clean(run(engine, tables))
 
 
+def test_an_undetected_restore_appended_up_to_the_checkpoint_asks_for_its_size(
+    engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    """A snapshot rollback to 14, then appends up to the checkpoint's size
+    18: without restored_size the chain's size is taken, and the checkpoint
+    is not of its tree there; the refusal says to pass restored_size."""
+    restore(engine, tables, history, detected=False)
+    with engine.begin() as conn:
+        ledger.append_many(conn, tables, CHAIN, [Entry("note.added") for _ in range(4)])
+    assert size(engine, tables) == 18
+    with pytest.raises(RestoreRefusedError, match="pass restored_size"):
+        record_restore(engine, tables, history)
+    recorded = record_restore(engine, tables, history, restored_size=14)
+    assert (recorded.proven_size, targets(recorded.reapplied)) == (14, [4, 8])
+
+
 def test_a_checkpoint_the_restore_kept_is_proven_whole(
     engine: Engine, tables: LedgerTables
 ) -> None:
@@ -416,6 +459,8 @@ def test_a_checkpoint_the_restore_kept_is_proven_whole(
             key_history=HISTORY,
         )
     assert (recorded.restored_size, recorded.lost, recorded.proven_size) == (7, None, 6)
+    with engine.connect() as conn:
+        assert entry_at(conn, tables, recorded.seq).attributes["journal"] is None
     # Detected by this call itself, the first append since the restore.
     assert not recorded.started
     assert recorded.reapplied == ()
@@ -533,6 +578,139 @@ def test_a_proof_that_does_not_lead_to_the_checkpoint_is_refused(
     above = replace(proof, old_size=16)
     with pytest.raises(RestoreRefusedError, match="does not lead"):
         record_restore(engine, tables, history, proof=above)
+
+
+def forged_note(engine: Engine, tables: LedgerTables, at: int) -> tuple[str, str]:
+    """A checkpoint of size 12, the chain's real root there, with a journal
+    line committing to a made-up erasure of the entry at ``at``; unsigned."""
+    with engine.connect() as conn:
+        target = entry_at(conn, tables, at)
+        positions = frontier_positions(12)
+        stored = read_positions(conn, tables, CHAIN, positions)
+    root = tree_root(lambda level, index: stored[level, index], 12)
+    journal = LedgerJournal(
+        CHAIN,
+        12,
+        (JournalErasure(11, uuid.uuid4(), target.entry_id, 1, at, "WHATEVER"),),
+    )
+    checkpoint = LedgerCheckpoint(f"{ORIGIN}/{CHAIN}/i1", 12, root, journal.commitment)
+    return checkpoint.to_note(), journal.to_json()
+
+
+def test_a_journal_at_or_below_the_restored_size_must_be_the_chains(
+    engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    """A role that may call the function directly cannot erase with a note
+    at or below the restored size whose journal the chain does not hold;
+    nor can a trusted key's signature on such a note."""
+    restore(engine, tables, history)
+    note, journal = forged_note(engine, tables, 5)
+    function = _migrations.function_name(tables, _schema.RECORD_RESTORE_FUNCTION)
+    with engine.begin() as conn, pytest.raises(DBAPIError, match="another journal"):
+        conn.execute(
+            text(
+                f"SELECT * FROM {function}(CAST(:chain AS text), "
+                "CAST(:note AS text), CAST(:journal AS text), NULL, NULL, NULL, "
+                "NULL, NULL)"
+            ),
+            {"chain": CHAIN, "note": note, "journal": journal},
+        )
+    signed = LedgerCheckpoint.from_note(note).signed([ED]).to_note()
+    with pytest.raises(RestoreRefusedError, match="another journal"):
+        record_restore(engine, tables, history, note=signed, journal=journal, proof=())
+    assert 5 in payload_seqs(engine, tables)
+
+
+def test_verify_fails_a_restore_under_an_untrusted_checkpoint(
+    engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    """Given the keys to trust, a ledger.restored entry whose checkpoint is
+    not signed fails, with or without a key history (record_restore never
+    records one); without a verifier it is only noted."""
+    restore(engine, tables, history)
+    recorded = record_restore(engine, tables, history, proof=())
+    with engine.connect() as conn:
+        attributes = dict(entry_at(conn, tables, recorded.seq).attributes)
+    with engine.begin() as conn:
+        forged = forge(
+            conn,
+            tables,
+            Entry(
+                ledger.RESTORED,
+                attributes={
+                    **attributes,
+                    "checkpoint": history.checkpoint.to_note(),
+                    "incarnation": 3,
+                },
+            ),
+            incarnation=3,
+        )
+    report = run(engine, tables)
+    assert [(f.kind, f.seq) for f in report.failures] == [
+        (LedgerFailure.RESTORE_MISMATCH, forged)
+    ]
+    assert "not signed" in report.failures[0].detail
+    with engine.connect() as conn:
+        keys_only = ledger.verify(conn, tables, CHAIN, verifier=KEYS)
+        noted = ledger.verify(conn, tables, CHAIN)
+    assert [(f.kind, f.seq) for f in keys_only.failures] == [
+        (LedgerFailure.RESTORE_MISMATCH, forged)
+    ]
+    assert not noted.failures
+    # Without a verifier, no checkpoint's signatures are checked: the
+    # recorded restore's are noted too.
+    assert [(n.kind, n.seq) for n in noted.notes if n.kind != LedgerNote.ERASED] == [
+        (LedgerNote.UNCHECKED_SIGNATURES, recorded.seq),
+        (LedgerNote.UNCHECKED_SIGNATURES, forged),
+    ]
+
+
+def test_verify_fails_a_re_applied_receipt_outside_the_journal(
+    engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    """A receipt that a restore announced, in its proven prefix, but whose
+    erasure the journal its checkpoint commits to does not hold."""
+    restore(engine, tables, history)
+    recorded = record_restore(engine, tables, history)
+    with engine.connect() as conn:
+        attributes = dict(entry_at(conn, tables, recorded.seq).attributes)
+        target = entry_at(conn, tables, 5)
+    with engine.begin() as conn:
+        forge(
+            conn,
+            tables,
+            Entry(
+                ledger.RESTORED,
+                attributes={
+                    **attributes,
+                    "checkpoint": history.checkpoint.signed([P256]).to_note(),
+                    "incarnation": 3,
+                    "reapplied": 1,
+                },
+            ),
+            incarnation=3,
+        )
+        payload = tables.payload
+        conn.execute(delete(payload).where(payload.c.seq == 5))
+        receipt = forge(
+            conn,
+            tables,
+            Entry(
+                ledger.ERASED,
+                attributes={
+                    "entry_id": str(target.entry_id),
+                    "incarnation": 1,
+                    "reapplies": str(history.journal.erasures[2].receipt_id),
+                    "reason_code": "RETENTION",
+                    "seq": 5,
+                },
+            ),
+        )
+    report = run(engine, tables)
+    assert [(f.kind, f.seq) for f in report.failures] == [
+        (LedgerFailure.RECEIPT_MISMATCH, receipt)
+    ]
+    assert "not in the journal" in report.failures[0].detail
 
 
 def test_a_restored_size_against_detection_is_refused(

@@ -162,16 +162,16 @@ def add(
         chain: The chain's name.
         entry: The entry. Its type may not start with ``ledger.``.
         lock_timeout: The ``lock_timeout`` of the chain's append, such as
-            ``"2s"``; ``None`` keeps the transaction's. Every entry for one
-            chain in a transaction must give the same value.
+            ``"2s"``; ``None`` keeps the transaction's. A chain's entries of
+            one transaction are appended in one call, under one lock: when
+            they give different values, the last one given (not ``None``)
+            of the entries still pending at the commit applies.
 
     Returns:
         The entry's pending head.
 
     Raises:
-        ValueError: The chain name or the entry is refused, or
-            ``lock_timeout`` differs from the one given before for the chain
-            in this transaction.
+        ValueError: The chain name or the entry is refused.
         InvalidRequestError: No transaction has begun and the session's
             ``autobegin`` is off.
         TypeError: An entry field has the wrong type.
@@ -186,15 +186,6 @@ def add(
     # that a rollback or a close before any SQL also discards the entry.
     # Beginning connects to nothing.
     sync_session._autobegin_t()
-    key = _key(tables, chain)
-    for item in buffer.items:
-        if not item.appended and _key(item.tables, item.chain) == key:
-            if item.lock_timeout != lock_timeout:
-                raise ValueError(
-                    f"lock_timeout {lock_timeout!r} differs from "
-                    f"{item.lock_timeout!r}, given before for chain {chain!r}"
-                )
-            break
     pending = PendingHead(chain, entry)
     buffer.items.append(
         _Item(
@@ -266,7 +257,7 @@ def _before_commit(session: Session) -> None:
                 first.tables,
                 first.chain,
                 [item.entry for item in items[start : start + _schema.MAX_BATCH]],
-                lock_timeout=first.lock_timeout,
+                lock_timeout=_lock_timeout_of(items),
             )
         for item, head in zip(items, heads, strict=True):
             item.pending._provisional = head
@@ -274,6 +265,12 @@ def _before_commit(session: Session) -> None:
             # The rows now live in the current savepoint, whatever savepoint
             # the entry was added in.
             item.owner = owner
+
+
+def _lock_timeout_of(items: list[_Item]) -> str | None:
+    """The ``lock_timeout`` of one chain's append: the last one given."""
+    given = [item.lock_timeout for item in items if item.lock_timeout is not None]
+    return given[-1] if given else None
 
 
 def _after_commit(session: Session) -> None:

@@ -14,10 +14,11 @@ the chain's lock, after restore detection:
    in the current incarnation is returned, with ``created`` false, and
    nothing is appended or erased;
 3. the restored size: the current incarnation, when an append started it
-   (``ledger.incarnation_started``) and no ``ledger.restored`` explains it
-   yet, is the one this restore explains, and the restored size is the
-   ``seq`` before its first entry; otherwise the function starts a new
-   incarnation itself and the restored size is the one given, or the
+   (``ledger.incarnation_started``) and it holds no ``ledger.restored``
+   yet, is the one this restore explains, also when a
+   ``ledger.maintenance`` entry explains it already, and the restored size
+   is the ``seq`` before its first entry; otherwise the function starts a
+   new incarnation itself and the restored size is the one given, or the
    chain's size;
 4. ``n`` is below the incarnation explained: the checkpoint is of the
    history from before the restore;
@@ -26,12 +27,17 @@ the chain's lock, after restore detection:
    whole; one above it is proven up to the size given, at most the
    restored size, whose root must be the stored tree's, and the proof
    steps must end at the note's size and root;
-6. every erasure of the journal whose target is in the proven prefix names
+6. a checkpoint at or below the restored size with a journal line must
+   commit to the journal of the chain's receipts up to its size, built here
+   in its canonical form; so a journal given with it erases nothing the
+   chain does not show erased already;
+7. every erasure of the journal whose target is in the proven prefix names
    the entry stored at its ``seq`` (id and incarnation), not of a package
    type; those whose target still has payload and no receipt are erased
    again.
 
-Then it appends ``ledger.restored`` and one ``ledger.erased`` receipt per
+Then it appends ``ledger.restored``, carrying the journal when the
+checkpoint is above the restored size, and one ``ledger.erased`` receipt per
 erasure applied again, marked with the ``reapplies`` attribute, in one call
 of ``audit_ledger_append_entries``, so they are consecutive.
 """
@@ -76,6 +82,8 @@ DECLARE
     v_proven_root bytea;
     v_proof text := '[]';
     v_lost text := 'null';
+    v_carried text := 'null';
+    v_held text;
     v_last bigint;
     v_step record;
     v_frontier bytea[] := '{}'::bytea[];
@@ -227,10 +235,15 @@ BEGIN
         v_proven_root := v_claimed;
     ELSE
         v_lost := format('[%s,%s]', v_restored + 1, v_size);
+        -- The receipts of the lost range are gone: the entry carries the
+        -- journal, for verify to check the re-applied receipts against.
+        v_carried := coalesce(to_json(p_journal)::text, 'null');
         v_proven := coalesce(p_proven_size, 0);
         IF v_proven < 0 OR v_proven > v_restored THEN
             RAISE EXCEPTION 'ledger: a proven size of % is not in [0, %], the '
-                'restored size', v_proven, v_restored
+                'restored size; if the restore went below where the proof '
+                'starts, pass the proof steps of older kits through proof=',
+                v_proven, v_restored
                 USING ERRCODE = '55000';
         END IF;
         IF v_proven > 0 THEN
@@ -296,9 +309,60 @@ BEGIN
         FOR v_j IN REVERSE cardinality(v_frontier) - 1 .. 1 LOOP
             v_root := sha256(decode('01', 'hex') || v_frontier[v_j] || v_root);
         END LOOP;
-        IF v_root <> v_proven_root THEN
+        IF v_root <> v_proven_root AND v_size <= v_restored AND v_starts THEN
+            RAISE EXCEPTION 'ledger: the root of chain % at size % is not the '
+                'checkpoint''s. The restore may not have been detected: if '
+                'entries were appended after it, pass restored_size, the size '
+                'the restore brought the chain back to', p_chain, v_proven
+                USING ERRCODE = '55000';
+        ELSIF v_root <> v_proven_root THEN
             RAISE EXCEPTION 'ledger: the root of chain % at size % is not the '
                 'proven one', p_chain, v_proven
+                USING ERRCODE = '55000';
+        END IF;
+    END IF;
+
+    -- At or below the restored size the chain holds every receipt up to the
+    -- checkpoint's size: the journal line must commit to the journal of
+    -- them, written as the canonical JSON of a ledger journal.
+    IF v_size <= v_restored AND v_commitment IS NOT NULL THEN
+        SELECT format(
+            '{"chain":%s,"erasures":[%s],"size":%s,"v":1}',
+            to_json(p_chain)::text,
+            coalesce(string_agg(format(
+                '{"entry_id":"%s","incarnation":%s,"reason_code":%s,'
+                '"receipt":%s,"receipt_id":"%s","seq":%s}',
+                e.attributes ->> 'entry_id',
+                e.attributes ->> 'incarnation',
+                to_json(e.attributes ->> 'reason_code')::text,
+                e.seq,
+                e.entry_id,
+                e.attributes ->> 'seq'
+            ), ',' ORDER BY e.seq), ''),
+            v_size
+        )
+        INTO v_held
+        FROM @entry@ AS e
+        WHERE e.chain = p_chain
+            AND e.type = '@erased@'
+            AND e.seq <= v_size
+            AND (e.attributes - 'reapplies')
+                ?& ARRAY['entry_id', 'incarnation', 'reason_code', 'seq']
+            AND (SELECT count(*) FROM jsonb_object_keys(e.attributes)) = CASE
+                WHEN e.attributes ? 'reapplies' THEN 5 ELSE 4
+            END
+            AND e.attributes ->> 'entry_id' ~ '^@uuid_pattern@$'
+            AND e.attributes ->> 'incarnation' ~ '^-?(0|[1-9][0-9]*)$'
+            AND e.attributes ->> 'seq' ~ '^-?(0|[1-9][0-9]*)$'
+            AND jsonb_typeof(e.attributes -> 'incarnation') = 'number'
+            AND jsonb_typeof(e.attributes -> 'seq') = 'number'
+            AND jsonb_typeof(e.attributes -> 'reason_code') = 'string';
+        IF sha256(
+            convert_to('@journal_context@', 'UTF8') || decode('00', 'hex')
+            || convert_to(v_held, 'UTF8')
+        ) <> v_commitment THEN
+            RAISE EXCEPTION 'ledger: the checkpoint commits to another journal '
+                'than the chain''s receipts up to its size %', v_size
                 USING ERRCODE = '55000';
         END IF;
     END IF;
@@ -368,10 +432,11 @@ BEGIN
     -- Canonical JSON: keys sorted, no whitespace.
     v_type := '@restored@';
     v_attributes := format(
-        '{"checkpoint":%s,"incarnation":%s,"lost":%s,"proof":%s,"proven":%s,'
-        '"reapplied":%s,"restored_size":%s}',
+        '{"checkpoint":%s,"incarnation":%s,"journal":%s,"lost":%s,"proof":%s,'
+        '"proven":%s,"reapplied":%s,"restored_size":%s}',
         to_json(p_note)::text,
         v_explained,
+        v_carried,
         v_lost,
         v_proof,
         CASE

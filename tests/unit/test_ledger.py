@@ -333,3 +333,64 @@ def test_erase_and_change_config_check_their_arguments_first() -> None:
 
 def test_canonical_errors_are_value_errors() -> None:
     assert issubclass(CanonicalEncodingError, ValueError)
+
+
+def test_the_integrity_names_a_ledger_caller_needs_are_re_exported() -> None:
+    from audit_trail import integrity
+    from audit_trail.integrity import _bundle_verify, _canonical, _note
+
+    for name in ("Status", "Anchor", "KeyHistory", "KeyWindow"):
+        assert getattr(ledger, name) is getattr(integrity, name)
+        assert name in ledger.__all__
+    assert ledger.NoteError is _note.NoteError
+    assert ledger.BundleError is _bundle_verify.BundleError
+    assert ledger.CanonicalEncodingError is _canonical.CanonicalEncodingError
+
+
+def test_a_key_history_of_keys_never_rotated() -> None:
+    from audit_trail.integrity.ed25519 import Ed25519Signer
+
+    first = Ed25519Signer.from_seed("officer", b"\x01" * 32)
+    second = Ed25519Signer.from_seed("archive", b"\x02" * 32)
+    history = ledger.KeyHistory.from_vkeys([first.vkey, second.vkey])
+    assert history == ledger.KeyHistory(
+        {first.key_id: ledger.KeyWindow(), second.key_id: ledger.KeyWindow()}
+    )
+    assert history.check(first.key_id, 1) is None
+    assert history.check(second.key_id, 10**9) is None
+    assert history.check("other+00000000", 1) is not None
+    with pytest.raises(ValueError, match="key"):
+        ledger.KeyHistory.from_vkeys([first.key_id])
+
+
+def test_results_with_hashes_have_a_readable_repr() -> None:
+    from audit_trail.ledger._journal import JournalErasure
+    from audit_trail.ledger._restore import RecordedRestore
+
+    root = hashlib.sha256(b"root").digest()
+    checkpoint = ledger.LedgerCheckpoint("audit.example.org/ledger/c/i1", 3, root)
+    head = ledger.Head(2, 5, hashlib.sha256(b"leaf").digest(), 5, root)
+    erasure = JournalErasure(4, ENTRY_ID, ENTRY_ID, 1, 2, "DATA_SUBJECT_REQUEST")
+    restored = RecordedRestore(
+        seq=5,
+        incarnation=2,
+        leaf_hash=head.leaf_hash,
+        checkpoint=checkpoint,
+        created=True,
+        started=False,
+        restored_size=4,
+        lost=None,
+        proven_size=3,
+        reapplied=(erasure,),
+        unproven=(),
+        head=head,
+    )
+    text = repr(restored)
+    assert "b'" not in text
+    assert "\\x" not in text
+    assert f"leaf_hash={head.leaf_hash.hex()}" in text
+    assert f"root={root.hex()}" in text
+    assert "origin='audit.example.org/ledger/c/i1'" in text
+    assert "reason_code='DATA_SUBJECT_REQUEST'" in text
+    signed = ledger.LedgerCheckpoint.from_note(checkpoint.to_note())
+    assert repr(signed) == repr(checkpoint)

@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from audit_trail.integrity import _merkle
+from audit_trail.integrity._bundle_verify import BundleError
 from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._codec import b64, rfc3339
 from audit_trail.integrity._commit import commitment
@@ -57,7 +58,7 @@ from audit_trail.ledger._entry import (
     ChainConfig,
     entry_leaf_hash,
 )
-from audit_trail.ledger._journal import LedgerJournal, journal_erasure
+from audit_trail.ledger._journal import JournalErasure, LedgerJournal, journal_erasure
 from audit_trail.ledger._tree import Position, frontier_positions, span, tree_root
 from audit_trail.ledger._verify import (
     LedgerFailure,
@@ -76,6 +77,7 @@ CHAIN = "box-1"
 ORIGIN = "audit.example/ledger"
 CONFIG = ChainConfig(reason_codes=("RETENTION",))
 TRUSTED = [SEALER.vkey, ARCHIVE.vkey]
+KEY_IDS = [SEALER.key_id, ARCHIVE.key_id]
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 HOST = {"host/report.txt": b"the quarterly report\n"}
 MANIFEST_HEADER = "sqlalchemy-audit-trail/bundle-manifest/v1"
@@ -108,7 +110,8 @@ def salt(seq: int, group: str) -> bytes:
 
 
 def host_digest(host: Mapping[str, bytes]) -> bytes:
-    """The host-files digest, written out from the specification."""
+    """The host-files digest, written out from the specification: the files
+    in the order of the zip, which is the mapping's."""
     form = canonical(
         {
             "chain": CHAIN,
@@ -235,7 +238,7 @@ class Chain:
         self.add(ERASED, attributes, **options)
 
 
-def base(*, erase: bool = False) -> Chain:
+def base(*, erase: bool = False, host: Mapping[str, bytes] = HOST) -> Chain:
     """The chain most vectors start from: a config, two notes with payload,
     the host files recorded, a signed checkpoint of size 4 and a note."""
     built = Chain()
@@ -244,7 +247,7 @@ def base(*, erase: bool = False) -> Chain:
     built.add("note.added", {"n": 2}, {"name": "Bob", "email": "bob@example.org"})
     if erase:
         built.erase(2)
-    built.add(BUNDLE_MANIFEST, {"sha256": b64(host_digest(HOST))})
+    built.add(BUNDLE_MANIFEST, {"sha256": b64(host_digest(host))})
     size = len(built.entries)
     built.add(CHECKPOINT, {"note": built.checkpoint(size, journal=erase).to_note()})
     built.add("note.added", {"n": 3})
@@ -476,6 +479,8 @@ class Vector:
     options: Options
     shows: frozenset[LedgerFailure | LedgerNote]
     anchor: Anchor = Anchor.ANCHORED
+    malformed: bool = False
+    """A bundle a verifier must refuse as malformed, without a report."""
 
 
 def run(data: bytes, options: Mapping[str, Any]) -> LedgerReport:
@@ -532,6 +537,8 @@ def vectors() -> list[Vector]:
         shows: Iterable[LedgerFailure | LedgerNote] = (),
         options: Options | None = None,
         anchor: Anchor = Anchor.ANCHORED,
+        *,
+        malformed: bool = False,
     ) -> None:
         found.append(
             Vector(
@@ -541,6 +548,7 @@ def vectors() -> list[Vector]:
                 options or Options(),
                 frozenset(shows),
                 anchor,
+                malformed,
             )
         )
 
@@ -1040,18 +1048,267 @@ def vectors() -> list[Vector]:
         [F.RESTORE_MISMATCH, N.ERASED],
         Options(checkpoints=[note_of(mismatched.checkpoint(7))]),
     )
+    forged = forged_restore()
+    add(
+        "restore-forged-journal",
+        "RESTORE_MISMATCH, RECEIPT_MISMATCH, ERASED: ledger.restored at seq 5 "
+        "names a checkpoint of size 4, at its restored size, whose journal "
+        "line commits to an erasure of entry 2 by a receipt the chain does "
+        "not hold; the receipt at seq 6 re-applies that erasure, which is "
+        "not in the journal of the chain's receipts up to 4",
+        bundle(entries_of(forged, hosts={})),
+        [F.RESTORE_MISMATCH, F.RECEIPT_MISMATCH, N.ERASED],
+        Options(checkpoints=[note_of(forged.checkpoint(6))]),
+    )
+    unsigned_restore = restore_chains(signers=())
+    add(
+        "restore-unsigned",
+        "RESTORE_MISMATCH, ERASED: the restored chain under an unsigned "
+        "checkpoint of size 6, verified with trusted keys and no key history: "
+        "its re-applied erasure is trusted through no key, and record_restore "
+        "never records an unsigned checkpoint",
+        bundle(entries_of(unsigned_restore, hosts={})),
+        [F.RESTORE_MISMATCH, N.ERASED],
+        Options(checkpoints=[note_of(unsigned_restore.checkpoint(7))]),
+    )
+    add(
+        "restore-unsigned-history",
+        "RESTORE_MISMATCH, ERASED: the same bundle verified with a key history",
+        bundle(entries_of(unsigned_restore, hosts={})),
+        [F.RESTORE_MISMATCH, N.ERASED],
+        Options(
+            checkpoints=[note_of(unsigned_restore.checkpoint(7))],
+            key_history={key: {"valid_from": 1} for key in KEY_IDS},
+        ),
+    )
+    add(
+        "restore-unsigned-required",
+        "RESTORE_MISMATCH, ERASED: the same bundle verified with signatures "
+        "required and no key history",
+        bundle(entries_of(unsigned_restore, hosts={})),
+        [F.RESTORE_MISMATCH, N.ERASED],
+        Options(
+            checkpoints=[note_of(unsigned_restore.checkpoint(7))],
+            require_signatures=True,
+        ),
+    )
+    other_restore = restore_chains(signers=(OTHER,))
+    add(
+        "restore-unknown-key",
+        "UNCHECKED_SIGNATURES, ERASED: the restored chain under a checkpoint "
+        "signed only by a key the verifier does not know, verified without a "
+        "key history or signatures required: the restore's checkpoint is noted",
+        bundle(entries_of(other_restore, hosts={})),
+        [N.UNCHECKED_SIGNATURES, N.ERASED],
+        Options(checkpoints=[note_of(other_restore.checkpoint(7))]),
+    )
+    elsewhere = restore_chains(reapply=3)
+    add(
+        "restore-reapplied-elsewhere",
+        "RECEIPT_MISMATCH, ERASED: the receipt at seq 6 names the journal's "
+        "erasure by its receipt id but erases entry 3, which the journal "
+        "ledger.restored carries does not list",
+        bundle(entries_of(elsewhere, hosts={})),
+        [F.RECEIPT_MISMATCH, N.ERASED],
+        Options(checkpoints=[note_of(elsewhere.checkpoint(7))]),
+    )
+    displaced = displaced_checkpoint()
+    add(
+        "displaced-checkpoint",
+        "ANCHORED, UNANCHORED_TAIL: entry 7 alone; checkpoints.jsonl holds the "
+        "newest checkpoint recorded before the scope, unsigned, and the newest "
+        "trusted one, of size 4, which anchors the bundle",
+        bundle(
+            entries_of(
+                displaced,
+                first=7,
+                hosts={},
+                listed=[
+                    (
+                        "chain",
+                        seq,
+                        LedgerCheckpoint.from_note(
+                            displaced.entries[seq - 1].attributes["note"]
+                        ),
+                    )
+                    for seq in (5, 6)
+                ],
+            )
+        ),
+        [N.UNANCHORED_TAIL],
+    )
+    # Rules an independent verifier must apply as this one does.
+    upper, options = built_with(good.replace(b"-000000001006", b"-00000000ABCD"))
+    add(
+        "id-uppercase",
+        "NON_CANONICAL: entry 6's body id is a UUID in uppercase; the finding "
+        "names it in lowercase",
+        bundle(entries_of(upper)),
+        [F.NON_CANONICAL],
+        options,
+    )
+    twice, options = built_with(
+        good.replace(b"-000000001006", b"-00000000ABCD").replace(b'"n":3', b'"n": 3')
+    )
+    add(
+        "non-canonical-twice",
+        "NON_CANONICAL: entry 6's body has a space and an id in uppercase, two "
+        "reasons for one finding: a report holds each finding once",
+        bundle(entries_of(twice)),
+        [F.NON_CANONICAL],
+        options,
+    )
+    fraction, options = built_with(
+        good.replace(b'"type_version":1', b'"type_version":1.0')
+    )
+    add(
+        "type-version-fraction",
+        "MALFORMED_ENTRY: entry 6's type_version is 1.0, a number that is not "
+        "an integer; the finding names the body's id, which can be read",
+        bundle(entries_of(fraction)),
+        [F.MALFORMED_ENTRY],
+        options,
+    )
+    offset, options = built_with(good.replace(b'.000000Z"', b'.000000+00:00"'))
+    add(
+        "declared-at-offset",
+        "MALFORMED_ENTRY: entry 6's declared_at ends in +00:00, not Z: not a "
+        "timestamp, whatever time it names",
+        bundle(entries_of(offset)),
+        [F.MALFORMED_ENTRY],
+        options,
+    )
+    no_fraction, options = built_with(good.replace(b':00.000000Z"', b':00Z"'))
+    add(
+        "declared-at-no-fraction",
+        "MALFORMED_ENTRY: entry 6's declared_at has no fraction digits: not a "
+        "timestamp, whatever time it names",
+        bundle(entries_of(no_fraction)),
+        [F.MALFORMED_ENTRY],
+        options,
+    )
+    unencodable, options = built_with(good.replace(b'"n":3', b'"n":"\\u0000"'))
+    add(
+        "no-encoding",
+        "NON_CANONICAL: entry 6's attributes hold U+0000, which has no "
+        "canonical encoding; a bundle carries no columns, so nothing else",
+        bundle(entries_of(unencodable)),
+        [F.NON_CANONICAL],
+        options,
+    )
+    add(
+        "seq-gap-middle",
+        "SEQ_GAP, TRUNCATED: entry 3 is missing; the run stops at the gap, "
+        "verified to 2, so the checkpoint given of size 6 is above it",
+        bundle(drop_lines(bare, "entries.jsonl", {3})),
+        [F.SEQ_GAP, F.TRUNCATED],
+        at_last,
+        Anchor.UNANCHORED,
+    )
+    add(
+        "entry-after-scope",
+        "Malformed: the scope ends at 5 and entries.jsonl holds entry 6",
+        bundle(
+            {
+                **entries_of(chain, last=5, hosts={}),
+                "entries.jsonl": bare["entries.jsonl"],
+            }
+        ),
+        malformed=True,
+    )
+    erased_whole = entries_of(erased, hosts={})
+    spaced_context = erased_whole["context.jsonl"].replace(
+        b'{"appended_at":', b'{"appended_at": '
+    )
+    add(
+        "context-whitespace",
+        "Malformed: the context.jsonl line of entry 2, in scope, differs from "
+        "its entries.jsonl line by a space only",
+        bundle({**erased_whole, "context.jsonl": spaced_context}),
+        malformed=True,
+    )
+
+    def spaced_time(item: dict[str, Any]) -> None:
+        item["appended_at"] = " " + item["appended_at"]
+
+    add(
+        "appended-at-space",
+        "Malformed: entry 6's appended_at starts with a space",
+        bundle(edit_line(whole, "entries.jsonl", 6, spaced_time)),
+        malformed=True,
+    )
+
+    def short_time(item: dict[str, Any]) -> None:
+        item["appended_at"] = item["appended_at"].replace(".000000Z", ".000Z")
+
+    add(
+        "appended-at-short-fraction",
+        "Malformed: entry 6's appended_at has three fraction digits, not six",
+        bundle(edit_line(whole, "entries.jsonl", 6, short_time)),
+        malformed=True,
+    )
+    at_erased = Options(checkpoints=[note_of(erased.checkpoint(7))])
+    add(
+        "receipt-target-missing",
+        "RECEIPT_MISMATCH, PAYLOAD_MISSING: context.jsonl lacks entry 2, which "
+        "the receipt at seq 4 erases, though entries.jsonl holds it",
+        bundle(drop_lines(erased_whole, "context.jsonl", {2})),
+        [F.RECEIPT_MISMATCH, F.PAYLOAD_MISSING],
+        at_erased,
+    )
+    add(
+        "erased-before-scope",
+        "ERASED: entries 3 to 7; the receipt at seq 4 erases entry 2, before "
+        "the scope, which is noted all the same",
+        bundle(entries_of(erased, first=3, hosts={})),
+        [N.ERASED],
+        at_erased,
+    )
+    late_receipt = Chain()
+    late_receipt.add(CHAIN_STARTED, CONFIG.as_dict())
+    late_receipt.add("note.added", {"n": 1}, {"name": "Ann"})
+    late_receipt.add("note.added", {"n": 2})
+    late_receipt.erase(2)
+    late_receipt.add(
+        CHECKPOINT, {"note": late_receipt.checkpoint(3, journal=True).to_note()}
+    )
+    add(
+        "journal-receipt-after-size",
+        "ERASED: the checkpoint of size 3 recorded at seq 5 commits to the "
+        "empty journal: the receipt at seq 4 erases entry 2, below the size, "
+        "but is itself above it",
+        bundle(entries_of(late_receipt, hosts={})),
+        [N.ERASED],
+        Options(checkpoints=[note_of(late_receipt.checkpoint(5))]),
+    )
+    two_hosts = {"host/b.txt": b"second\n", "host/a.txt": b"first\n"}
+    in_zip_order = base(host=two_hosts)
+    add(
+        "host-files-zip-order",
+        "VALID: two host files, host/b.txt before host/a.txt in the zip, "
+        "anchored by a ledger.bundle_manifest entry of their digest in that "
+        "order",
+        bundle(entries_of(in_zip_order, hosts=two_hosts)),
+        options=Options(checkpoints=[note_of(in_zip_order.checkpoint(6))]),
+    )
     return found
 
 
-def restore_chains(*, lost_range: list[int] | None = None) -> Chain:
+def restore_chains(
+    *,
+    lost_range: list[int] | None = None,
+    signers: Iterable[Signer] = (SEALER,),
+    reapply: int = 2,
+) -> Chain:
     """A chain after a restore, with ``ledger.restored``.
 
     Before the restore: a config, two notes with payload, a note, the
-    receipt erasing entry 2 at seq 5 and a note at seq 6, under a signed
-    checkpoint of size 6 that commits to the journal. The restore brings the
-    chain back to size 4; ``ledger.restored`` starts incarnation 2 with the
-    consistency proof from size 3 to 6 the host kept, and the receipt after
-    it erases entry 2 again.
+    receipt erasing entry 2 at seq 5 and a note at seq 6, under a checkpoint
+    of size 6, signed by ``signers``, that commits to the journal. The
+    restore brings the chain back to size 4; ``ledger.restored`` starts
+    incarnation 2, carrying the journal, with the consistency proof from
+    size 3 to 6 the host kept, and the receipt after it re-applies the
+    erasure of entry 2, naming entry ``reapply``.
     """
 
     def opening(built: Chain) -> Chain:
@@ -1064,7 +1321,10 @@ def restore_chains(*, lost_range: list[int] | None = None) -> Chain:
     lost = opening(Chain())
     lost.erase(2)
     lost.add("note.added", {"n": 4})
-    signed = lost.checkpoint(6, journal=True)
+    signed = lost.checkpoint(6, signers, journal=True)
+    receipt = journal_erasure(lost.entries[4])
+    assert receipt is not None
+    journal = LedgerJournal(CHAIN, 6, (receipt,))
     proof = _merkle.consistency_proof(3, 6, lost.get)
     after = opening(Chain())
     after.incarnation = 2
@@ -1073,6 +1333,7 @@ def restore_chains(*, lost_range: list[int] | None = None) -> Chain:
         {
             "checkpoint": signed.to_note(),
             "incarnation": 2,
+            "journal": journal.to_json(),
             "lost": [5, 6] if lost_range is None else lost_range,
             "proof": [
                 {"path": [b64(h) for h in proof], "root": b64(signed.root), "size": 6}
@@ -1084,9 +1345,68 @@ def restore_chains(*, lost_range: list[int] | None = None) -> Chain:
         actor="ops",
         entry_id=uuid.UUID(int=0x2005),
     )
-    after.erase(2, reapplies=lost.entries[4].entry_id, entry_id=uuid.UUID(int=0x2006))
+    after.erase(
+        reapply, reapplies=lost.entries[4].entry_id, entry_id=uuid.UUID(int=0x2006)
+    )
     after.add("note.added", {"n": 5}, entry_id=uuid.UUID(int=0x2007))
     return after
+
+
+def forged_restore() -> Chain:
+    """A restore at or below the restored size, under a checkpoint whose
+    journal line commits to a journal made up for it.
+
+    A config, two notes with payload and a note; ``ledger.restored`` at 5
+    starts incarnation 2 with a restored size of 4 and a checkpoint of size
+    4, signed by a trusted key, whose journal lists an erasure of entry 2 by
+    a receipt the chain never held; the receipt at 6 re-applies it.
+    """
+    built = Chain()
+    built.add(CHAIN_STARTED, CONFIG.as_dict())
+    built.add("note.added", {"n": 1}, {"name": "Ann"})
+    built.add("note.added", {"n": 2}, {"name": "Bob"})
+    built.add("note.added", {"n": 3})
+    made_up = uuid.UUID(int=0xDEAD)
+    journal = LedgerJournal(
+        CHAIN,
+        4,
+        (JournalErasure(3, made_up, built.entries[1].entry_id, 1, 2, "RETENTION"),),
+    )
+    checkpoint = dataclasses.replace(
+        built.checkpoint(4, signers=()), journal=journal.commitment
+    ).signed([SEALER])
+    built.incarnation = 2
+    built.add(
+        RESTORED,
+        {
+            "checkpoint": checkpoint.to_note(),
+            "incarnation": 2,
+            "journal": None,
+            "lost": None,
+            "proof": [],
+            "proven": {"root": b64(checkpoint.root), "size": 4},
+            "reapplied": 1,
+            "restored_size": 4,
+        },
+        actor="ops",
+        entry_id=uuid.UUID(int=0x2005),
+    )
+    built.erase(2, reapplies=made_up, entry_id=uuid.UUID(int=0x2006))
+    return built
+
+
+def displaced_checkpoint() -> Chain:
+    """A signed checkpoint of size 4 recorded at 5, then an unsigned one of
+    size 5, recorded at 6 as the application role can, and a note."""
+    built = Chain()
+    built.add(CHAIN_STARTED, CONFIG.as_dict())
+    built.add("note.added", {"n": 1})
+    built.add("note.added", {"n": 2})
+    built.add("note.added", {"n": 3})
+    built.add(CHECKPOINT, {"note": built.checkpoint(4).to_note()})
+    built.add(CHECKPOINT, {"note": built.checkpoint(5, signers=()).to_note()})
+    built.add("note.added", {"n": 4})
+    return built
 
 
 def build() -> dict[str, bytes]:
@@ -1094,18 +1414,28 @@ def build() -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for vector in vectors():
         options = dataclasses.asdict(vector.options)
-        report = run(vector.data, options)
-        shown = report.kinds()
-        if shown != vector.shows or report.anchor is not vector.anchor:
-            raise AssertionError(
-                f"vector {vector.name} shows {sorted(shown)} {report.anchor}, "
-                f"built to show {sorted(vector.shows)} {vector.anchor}"
-            )
+        outcome: dict[str, Any]
+        if vector.malformed:
+            try:
+                run(vector.data, options)
+            except BundleError:
+                outcome = {"malformed": True}
+            else:
+                raise AssertionError(f"vector {vector.name} is read as a bundle")
+        else:
+            report = run(vector.data, options)
+            shown = report.kinds()
+            if shown != vector.shows or report.anchor is not vector.anchor:
+                raise AssertionError(
+                    f"vector {vector.name} shows {sorted(shown)} {report.anchor}, "
+                    f"built to show {sorted(vector.shows)} {vector.anchor}"
+                )
+            outcome = expected(report)
         document = {
             "description": vector.description,
             "bundle": f"{vector.name}.zip",
             "options": options,
-            "expected": expected(report),
+            "expected": outcome,
         }
         files[f"{vector.name}.zip"] = vector.data
         files[f"{vector.name}.json"] = (

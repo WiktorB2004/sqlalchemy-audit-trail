@@ -23,8 +23,9 @@ row audit and write in the same transaction.
 - ``append`` and ``append_many`` append entries on a connection,
   ``acreate_chain``, ``aappend`` and ``aappend_many`` on an
   ``AsyncConnection``.
-- ``verify`` checks a chain from its stored rows and returns a
-  ``LedgerReport``; ``inclusion_proof`` and ``consistency_proof`` serve
+- ``verify`` checks a chain from its stored rows, and against the trusted
+  checkpoints given as ``checkpoints=``, and returns a ``LedgerReport``;
+  ``inclusion_proof`` and ``consistency_proof`` serve
   proofs from the stored nodes, which a client checks against roots it
   trusts with ``InclusionProof.verify`` and ``ConsistencyProof.verify``.
   Async forms ``averify``,
@@ -67,6 +68,13 @@ row audit and write in the same transaction.
   proof together as JSON, off the database, and ``record_restore`` takes
   it as ``kit=``.
 
+The integrity names a ledger caller needs are re-exported here, so that
+``audit_trail.ledger`` alone is enough: ``Status``, ``Anchor``,
+``KeyHistory`` and ``KeyWindow``, ``Signer`` and ``SignatureVerifier``,
+and the errors ``NoteError``, ``BundleError`` and
+``CanonicalEncodingError``. The reference signers stay in
+``audit_trail.integrity.ed25519`` and ``audit_trail.integrity.ecdsa``.
+
 The entry body, the leaf input and the tree are described in
 ``audit_trail.ledger._entry``. Types and reason codes starting with
 ``ledger.`` are the package's.
@@ -78,6 +86,12 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from audit_trail.integrity._bundle_verify import BundleError
+    from audit_trail.integrity._canonical import CanonicalEncodingError
+    from audit_trail.integrity._history import KeyHistory, KeyWindow
+    from audit_trail.integrity._note import NoteError
+    from audit_trail.integrity._sign import SignatureVerifier, Signer
+    from audit_trail.integrity._verify import Anchor, Status
     from audit_trail.ledger._anchor import (
         CheckpointRefusedError,
         PreparedCheckpoint,
@@ -200,8 +214,18 @@ if TYPE_CHECKING:
     )
 
 # The names load on first use, so that the offline bundle verifier reads a
-# ledger bundle without SQLAlchemy installed.
+# ledger bundle without SQLAlchemy installed. A module starting with
+# "audit_trail." is absolute: integrity's names re-exported.
 _LAZY = {
+    "Anchor": "audit_trail.integrity._verify",
+    "BundleError": "audit_trail.integrity._bundle_verify",
+    "CanonicalEncodingError": "audit_trail.integrity._canonical",
+    "KeyHistory": "audit_trail.integrity._history",
+    "KeyWindow": "audit_trail.integrity._history",
+    "NoteError": "audit_trail.integrity._note",
+    "SignatureVerifier": "audit_trail.integrity._sign",
+    "Signer": "audit_trail.integrity._sign",
+    "Status": "audit_trail.integrity._verify",
     "BUNDLE_MANIFEST": "_entry",
     "CHAIN_PATTERN": "_schema",
     "CHAIN_STARTED": "_entry",
@@ -295,7 +319,8 @@ def __getattr__(name: str) -> Any:
     module = _LAZY.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = getattr(importlib.import_module(f"{__name__}.{module}"), name)
+    path = module if module.startswith("audit_trail.") else f"{__name__}.{module}"
+    value = getattr(importlib.import_module(path), name)
     globals()[name] = value
     return value
 
@@ -323,6 +348,9 @@ __all__ = [
     "RECREATED",
     "RESTORED",
     "TYPE_PATTERN",
+    "Anchor",
+    "BundleError",
+    "CanonicalEncodingError",
     "ChainConfig",
     "CheckpointRefusedError",
     "ConsistencyProof",
@@ -332,6 +360,8 @@ __all__ = [
     "Head",
     "InclusionProof",
     "JournalErasure",
+    "KeyHistory",
+    "KeyWindow",
     "LedgerBundleResult",
     "LedgerBusyError",
     "LedgerCheckpoint",
@@ -342,12 +372,16 @@ __all__ = [
     "LedgerNote",
     "LedgerReport",
     "LedgerTables",
+    "NoteError",
     "PendingHead",
     "PreparedCheckpoint",
     "RecordedCheckpoint",
     "RecordedRestore",
     "RestoreKit",
     "RestoreRefusedError",
+    "SignatureVerifier",
+    "Signer",
+    "Status",
     "aappend",
     "aappend_many",
     "achange_config",

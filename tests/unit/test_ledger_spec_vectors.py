@@ -64,6 +64,8 @@ def ordered(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def kinds(document: dict[str, Any]) -> set[str]:
     wanted = document["expected"]
+    if "malformed" in wanted:
+        return set()
     return {f["kind"] for f in (*wanted["failures"], *wanted["notes"])}
 
 
@@ -71,8 +73,12 @@ def kinds(document: dict[str, Any]) -> set[str]:
 def test_a_vector_gives_the_findings_it_expects(path: Path) -> None:
     document = load(path)
     data = (DIRECTORY / document["bundle"]).read_bytes()
-    found = expected(run(data, document["options"]))
     wanted = document["expected"]
+    if wanted == {"malformed": True}:
+        with pytest.raises(BundleError):
+            run(data, document["options"])
+        return
+    found = expected(run(data, document["options"]))
     for key in ("status", "anchor", "verified_to"):
         assert found[key] == wanted[key], key
     assert ordered(found["failures"]) == ordered(wanted["failures"])
@@ -232,6 +238,24 @@ def test_the_cli_checks_a_ledger_bundle(
     assert "entry_id" in printed["failures"][0]
     assert cli_main([*args, "--system-severity", "30"]) == 2
     assert "audit bundles" in capsys.readouterr().err
+
+
+def test_the_cli_requires_the_restores_checkpoint_signed(
+    keyfile: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--require-signatures`` covers the checkpoint inside
+    ``ledger.restored``: signed by no trusted key, it fails, where without
+    it it is noted; unsigned, it fails with trusted keys alone."""
+    bundle = str(DIRECTORY / "restore-unknown-key.zip")
+    args = ["verify-bundle", bundle, "--keys", str(keyfile), "--json"]
+    assert cli_main(args) == 0
+    noted = json.loads(capsys.readouterr().out)
+    assert "UNCHECKED_SIGNATURES" in [n["kind"] for n in noted["notes"]]
+    assert cli_main([*args, "--require-signatures"]) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert [f["kind"] for f in failed["failures"]] == ["RESTORE_MISMATCH"]
+    unsigned = str(DIRECTORY / "restore-unsigned.zip")
+    assert cli_main(["verify-bundle", unsigned, "--keys", str(keyfile)]) == 1
 
 
 def test_the_cli_checks_a_ledger_bundle_without_sqlalchemy(keyfile: Path) -> None:

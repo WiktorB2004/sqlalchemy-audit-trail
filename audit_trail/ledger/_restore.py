@@ -14,11 +14,15 @@ The incarnation
 ---------------
 
 When restore detection started the current incarnation
-(``ledger.incarnation_started``) and nothing explains it yet, that is the
-incarnation the restore explains, and the restored size is the ``seq``
-before it started: the restore is where detection saw it. Otherwise
-(detection off, or a restore it cannot see, such as a snapshot rollback)
-``ledger.restored`` starts a new incarnation itself, as its first entry,
+(``ledger.incarnation_started``) and it holds no ``ledger.restored`` yet,
+that is the incarnation the restore explains, and the restored size is the
+``seq`` before it started: the restore is where detection saw it. A
+``ledger.maintenance`` entry recorded in it first does not change that: it
+explains the incarnation too, and ``ledger.restored`` still explains it
+rather than starting another. Otherwise (detection off, a restore it cannot
+see, such as a snapshot rollback, or an incarnation that holds a
+``ledger.restored`` already) ``ledger.restored`` starts a new incarnation
+itself, as its first entry,
 and the restored size is the chain's size before it, or ``restored_size``
 when the host knows better. Entries appended after such a restore and
 before ``record_restore`` stay in the old incarnation, at numbers the lost
@@ -72,7 +76,12 @@ Erasing again
 Only a checkpoint whose signatures are trusted (as ``record_checkpoint``
 checks them: a known key, valid at the checkpoint's size) and a journal
 whose commitment its journal line states are used; a checkpoint without a
-journal line erases nothing again. Of the journal's erasures, those whose
+journal line erases nothing again. At or below the restored size, the
+chain still holds the receipts up to the checkpoint's size, so the journal
+line must commit to their journal, which the function builds and checks:
+nothing is erased again there that the chain does not show erased already.
+Above it, ``ledger.restored`` carries the journal, so that ``verify`` can
+check each re-applied receipt against it. Of the journal's erasures, those whose
 target ``seq`` is in the proven-shared prefix must name the entry stored
 there (id and incarnation), or the call is refused; each whose target still
 has payload and no receipt names it is erased: its payload rows are deleted
@@ -95,7 +104,8 @@ The same note recorded again in the incarnation it explained returns the
 entry holding it, with ``created`` false, and appends and erases nothing,
 also when two transactions record it at once. Another note, or the same
 note after another restore that detection saw, records another restore;
-when the current incarnation is explained already, that starts a new one.
+when the current incarnation holds a ``ledger.restored`` already, that
+starts a new one. A ``ledger.maintenance`` entry does not count here.
 """
 
 from __future__ import annotations
@@ -119,6 +129,7 @@ from audit_trail.ledger import _migrations, _schema
 from audit_trail.ledger._anchor import CheckpointRefusedError, trusted_checkpoint
 from audit_trail.ledger._append import LedgerBusyError, _head, _lock_timeout
 from audit_trail.ledger._checkpoint import LedgerCheckpoint
+from audit_trail.ledger._display import readable_repr
 from audit_trail.ledger._entry import ERASED, REAPPLIES, Head
 from audit_trail.ledger._journal import JournalErasure, LedgerJournal
 from audit_trail.ledger._kit import RestoreKit
@@ -132,6 +143,11 @@ if TYPE_CHECKING:
 
 _NO_DATA_FOUND = "P0002"
 _INVALID_PARAMETER_VALUE = "22023"
+
+_OLDER_KITS = (
+    "if the restore went below the size the proof starts at, pass the proof "
+    "steps of older kits through proof=, ahead of this one's"
+)
 
 
 class _Unset(enum.Enum):
@@ -192,6 +208,9 @@ class RecordedRestore:
     unproven: tuple[JournalErasure, ...]
     head: Head | None
 
+    def __repr__(self) -> str:
+        return readable_repr(self)
+
 
 def record_restore(
     conn: Connection,
@@ -225,6 +244,12 @@ def record_restore(
       established, the first from the stored tree's root at its old size,
       and the last ends at the checkpoint's root.
 
+    A role granted ``EXECUTE`` on the function can call it with any note;
+    ``verify`` fails a ``ledger.restored`` entry whose checkpoint is not
+    signed by a trusted key, given ``verifier`` and ``key_history``, and
+    each re-applied receipt that is not in the journal the checkpoint
+    commits to.
+
     Then ``audit_ledger_record_restore``, a ``SECURITY DEFINER`` function,
     takes the chain's lock (after restore detection, as an append does),
     works out the incarnation, the restored size and the proven prefix,
@@ -257,8 +282,10 @@ def record_restore(
             kit's, when the restore went below where the kit's proof
             starts.
         restored_size: The size the restore brought the chain back to, when
-            restore detection did not see it and appends followed it. When
-            detection started the incarnation, it must be the size before.
+            restore detection did not see it and appends followed it: without
+            it, the chain's size is taken, and a checkpoint at or below that
+            size is refused as not the chain's. When detection started the
+            incarnation, it must be the size before.
         actor: The ``actor`` of the entries appended.
         lock_timeout: The ``lock_timeout`` for the call; ``None`` keeps the
             transaction's.
@@ -478,7 +505,9 @@ def _proven(
         return 0, None, None
     size = steps[0].old_size
     if size > read_state(conn, tables, chain).size:
-        raise RestoreRefusedError(f"the proof starts at size {size}, above the chain's")
+        raise RestoreRefusedError(
+            f"the proof starts at size {size}, above the chain's; {_OLDER_KITS}"
+        )
     positions = frontier_positions(size)
     stored = read_positions(conn, tables, chain, positions)
     if len(stored) != len(positions):
@@ -493,7 +522,7 @@ def _proven(
         if not step.verify(root, new_root):
             raise RestoreRefusedError(
                 f"the proof does not lead from the chain's tree of size {size} to "
-                "the checkpoint's root"
+                f"the checkpoint's root; {_OLDER_KITS}"
             )
         out.append(
             {
