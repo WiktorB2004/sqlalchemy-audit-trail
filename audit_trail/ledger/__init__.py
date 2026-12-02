@@ -23,6 +23,10 @@ row audit and write in the same transaction.
 - ``append`` and ``append_many`` append entries on a connection,
   ``acreate_chain``, ``aappend`` and ``aappend_many`` on an
   ``AsyncConnection``.
+- ``verify`` checks a chain from its stored rows and returns a
+  ``LedgerReport``; ``inclusion_proof`` and ``consistency_proof`` serve
+  proofs from the stored nodes. Async forms ``averify``,
+  ``ainclusion_proof`` and ``aconsistency_proof``.
 
 The entry body, the leaf input and the tree are described in
 ``audit_trail.ledger._entry``. Types and reason codes starting with
@@ -57,6 +61,14 @@ from audit_trail.ledger._migrations import (
     drop_ledger_tables,
     ledger_grant_statements,
 )
+from audit_trail.ledger._proof import (
+    ConsistencyProof,
+    InclusionProof,
+    aconsistency_proof,
+    ainclusion_proof,
+    consistency_proof,
+    inclusion_proof,
+)
 from audit_trail.ledger._schema import (
     CHAIN_PATTERN,
     GROUP_PATTERN,
@@ -65,6 +77,14 @@ from audit_trail.ledger._schema import (
     LedgerTables,
     build_ledger_tables,
 )
+from audit_trail.ledger._verify import (
+    LedgerFailure,
+    LedgerFinding,
+    LedgerHead,
+    LedgerNote,
+    LedgerReport,
+)
+from audit_trail.ledger._verify_db import averify, verify
 
 __all__ = [
     "CHAIN_PATTERN",
@@ -73,18 +93,29 @@ __all__ = [
     "REASON_CODE_PATTERN",
     "TYPE_PATTERN",
     "ChainConfig",
+    "ConsistencyProof",
     "Entry",
     "Head",
+    "InclusionProof",
     "LedgerBusyError",
+    "LedgerFailure",
+    "LedgerFinding",
+    "LedgerHead",
+    "LedgerNote",
+    "LedgerReport",
     "LedgerTables",
     "PendingHead",
     "aappend",
     "aappend_many",
+    "aconsistency_proof",
     "acreate_chain",
     "add",
+    "ainclusion_proof",
     "append",
     "append_many",
+    "averify",
     "build_ledger_tables",
+    "consistency_proof",
     "create_chain",
     "create_ledger_sql",
     "create_ledger_statements",
@@ -92,6 +123,8 @@ __all__ = [
     "drop_ledger_statements",
     "drop_ledger_tables",
     "entry_leaf_hash",
+    "inclusion_proof",
     "leaf_input",
     "ledger_grant_statements",
+    "verify",
 ]
