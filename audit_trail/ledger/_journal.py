@@ -203,6 +203,18 @@ def journal_commitment(form: bytes) -> bytes:
     return hashlib.sha256(JOURNAL_CONTEXT.encode() + b"\x00" + form).digest()
 
 
+def journal_from_value(value: object) -> LedgerJournal:
+    """A journal from the parsed JSON of its canonical form.
+
+    Raises:
+        ValueError: The value is not a journal.
+    """
+    try:
+        return _journal(value)
+    except (TypeError, KeyError, AttributeError) as exc:
+        raise ValueError(f"not a ledger journal: {exc}") from None
+
+
 def _journal(value: object) -> LedgerJournal:
     if not isinstance(value, dict) or set(value) != {"chain", "erasures", "size", "v"}:
         raise ValueError("unexpected fields")

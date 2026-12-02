@@ -46,7 +46,8 @@ row audit and write in the same transaction.
   ``record_checkpoint`` checks the signed note against the key history and
   the tree and appends it as ``ledger.checkpoint``, once per note. A
   checkpoint may commit to the erasure journal of its size
-  (``LedgerJournal``, ``erasure_journal``). Async forms
+  (``LedgerJournal``, ``erasure_journal``), and both return the
+  consistency proof from the newest checkpoint before it. Async forms
   ``aprepare_checkpoint``, ``arecord_checkpoint`` and ``aerasure_journal``.
 - ``export_bundle`` writes a range of a chain to a bundle of stream type
   ``"ledger"``, which ``audit_trail.integrity.verify_bundle`` and the
@@ -61,6 +62,10 @@ row audit and write in the same transaction.
   range and the incarnation it explains, and erases again what the
   checkpoint's journal erased, within the prefix proven shared with it
   (see ``audit_trail.ledger._restore``). Async form ``arecord_restore``.
+  Each checkpoint comes with a consistency proof from the checkpoint
+  before it; ``RestoreKit`` keeps the signed note, the journal and that
+  proof together as JSON, off the database, and ``record_restore`` takes
+  it as ``kit=``.
 
 The entry body, the leaf input and the tree are described in
 ``audit_trail.ledger._entry``. Types and reason codes starting with
@@ -144,6 +149,9 @@ if TYPE_CHECKING:
         JournalErasure,
         LedgerJournal,
     )
+    from audit_trail.ledger._kit import (
+        RestoreKit,
+    )
     from audit_trail.ledger._migrations import (
         create_ledger_sql,
         create_ledger_statements,
@@ -154,8 +162,6 @@ if TYPE_CHECKING:
         ledger_grant_statements,
     )
     from audit_trail.ledger._proof import (
-        ConsistencyProof,
-        InclusionProof,
         aconsistency_proof,
         ainclusion_proof,
         consistency_proof,
@@ -174,6 +180,10 @@ if TYPE_CHECKING:
         TYPE_PATTERN,
         LedgerTables,
         build_ledger_tables,
+    )
+    from audit_trail.ledger._tree import (
+        ConsistencyProof,
+        InclusionProof,
     )
     from audit_trail.ledger._verify import (
         LedgerFailure,
@@ -198,7 +208,7 @@ _LAZY = {
     "CONFIG_CHANGED": "_entry",
     "ChainConfig": "_entry",
     "CheckpointRefusedError": "_anchor",
-    "ConsistencyProof": "_proof",
+    "ConsistencyProof": "_tree",
     "ERASED": "_entry",
     "Entry": "_entry",
     "EntryRange": "_bundle",
@@ -206,7 +216,7 @@ _LAZY = {
     "GROUP_PATTERN": "_schema",
     "Head": "_entry",
     "INCARNATION_STARTED": "_entry",
-    "InclusionProof": "_proof",
+    "InclusionProof": "_tree",
     "JournalErasure": "_journal",
     "LedgerBundleResult": "_bundle",
     "LedgerBusyError": "_append",
@@ -228,6 +238,7 @@ _LAZY = {
     "RESTORED": "_entry",
     "RecordedCheckpoint": "_anchor",
     "RecordedRestore": "_restore",
+    "RestoreKit": "_kit",
     "RestoreRefusedError": "_restore",
     "TYPE_PATTERN": "_schema",
     "aappend": "_append",
@@ -329,6 +340,7 @@ __all__ = [
     "PreparedCheckpoint",
     "RecordedCheckpoint",
     "RecordedRestore",
+    "RestoreKit",
     "RestoreRefusedError",
     "aappend",
     "aappend_many",

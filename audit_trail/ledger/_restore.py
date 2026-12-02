@@ -53,8 +53,9 @@ proven-shared prefix is empty unless the host brings the missing hashes:
 ``proof``, consistency proofs taken before the restore, while the lost
 nodes still existed. One proof from ``m`` to ``C``, or a chain of them
 through intermediate heads (``m`` to ``s1``, ``s1`` to ``s2``, ..., to
-``C``), such as one kept with each checkpoint from the checkpoint before it
-(``consistency_proof(conn, tables, chain, previous.size, checkpoint.size)``).
+``C``), such as the one ``prepare_checkpoint`` and ``record_checkpoint``
+return with each checkpoint, from the checkpoint before it. A ``RestoreKit``
+keeps it with the note and the journal; ``kit=`` takes it.
 Each step is checked against the root the step before established,
 starting from the root of the stored tree of size ``m``, and the last must
 end at the checkpoint's root: then the first ``m`` entries are proven, and
@@ -99,6 +100,7 @@ when the current incarnation is explained already, that starts a new one.
 
 from __future__ import annotations
 
+import enum
 import hmac
 import uuid
 from collections.abc import Iterable, Sequence
@@ -119,6 +121,7 @@ from audit_trail.ledger._append import LedgerBusyError, _head, _lock_timeout
 from audit_trail.ledger._checkpoint import LedgerCheckpoint
 from audit_trail.ledger._entry import ERASED, REAPPLIES, Head
 from audit_trail.ledger._journal import JournalErasure, LedgerJournal
+from audit_trail.ledger._kit import RestoreKit
 from audit_trail.ledger._proof import ConsistencyProof
 from audit_trail.ledger._read import read_positions, read_state
 from audit_trail.ledger._schema import LedgerTables
@@ -129,6 +132,13 @@ if TYPE_CHECKING:
 
 _NO_DATA_FOUND = "P0002"
 _INVALID_PARAMETER_VALUE = "22023"
+
+
+class _Unset(enum.Enum):
+    UNSET = enum.auto()
+
+
+_UNSET = _Unset.UNSET
 
 
 class RestoreRefusedError(CheckpointRefusedError):
@@ -187,9 +197,10 @@ def record_restore(
     conn: Connection,
     tables: LedgerTables,
     chain: str,
-    checkpoint_note: LedgerCheckpoint | str,
+    checkpoint_note: LedgerCheckpoint | str | None = None,
     *,
-    journal: LedgerJournal | str | None,
+    journal: LedgerJournal | str | _Unset | None = _UNSET,
+    kit: RestoreKit | str | None = None,
     verifier: SignatureVerifier,
     key_history: KeyHistory,
     proof: ConsistencyProof | Iterable[ConsistencyProof] = (),
@@ -200,9 +211,10 @@ def record_restore(
     """Record a database restore in a chain, and erase again what it lost.
 
     Run it from the live app after a restore, with the newest signed
-    checkpoint kept off the database and its journal; appends before it are
-    fine. See ``audit_trail.ledger._restore`` for what is proven and what is
-    erased again. Before it writes, it checks:
+    checkpoint kept off the database, its journal and its proof: its
+    ``RestoreKit`` as ``kit``, or each as its own argument. Appends before
+    it are fine. See ``audit_trail.ledger._restore`` for what is proven and
+    what is erased again. Before it writes, it checks:
 
     - the note reads as a ledger checkpoint of this chain, signed, every
       signature of a key ``verifier`` knows verifies, and each such key is
@@ -228,14 +240,22 @@ def record_restore(
         conn: Connection to run on.
         tables: The ledger tables.
         chain: The chain.
-        checkpoint_note: The signed checkpoint, or its note text.
+        checkpoint_note: The signed checkpoint, or its note text; not with
+            ``kit``.
         journal: The checkpoint's journal (``LedgerJournal`` or its
-            ``to_json()`` text), or ``None`` to erase nothing again.
+            ``to_json()`` text), or ``None`` to erase nothing again;
+            required without ``kit``, not with it.
+        kit: The checkpoint's ``RestoreKit``, or its ``to_json()`` text, in
+            place of ``checkpoint_note`` and ``journal``: its note, its
+            journal and its proof steps.
         verifier: Checks the note's signatures.
         key_history: The window of each key, by chain ``seq``.
         proof: Consistency proofs taken before the restore, from a size the
             chain still holds to the checkpoint's size, one or a chain of
             them in order; none proves nothing above the restored size.
+            With ``kit``, the steps before the kit's own, such as an older
+            kit's, when the restore went below where the kit's proof
+            starts.
         restored_size: The size the restore brought the chain back to, when
             restore detection did not see it and appends followed it. When
             detection started the incarnation, it must be the size before.
@@ -250,13 +270,16 @@ def record_restore(
         NoteError: The note is not a ledger checkpoint (``MALFORMED``), a
             signature does not verify (``BAD_SIGNATURE``), or none is of a
             key the verifier knows (``UNKNOWN_KEY``).
-        RestoreRefusedError: A check refused it.
+        RestoreRefusedError: A check refused it, or the kit's text is not a
+            restore kit.
         LedgerBusyError: The lock was not granted within ``lock_timeout``.
         ValueError: The chain name is refused, the connection is in
             ``AUTOCOMMIT``, or there is no such chain.
-        TypeError: An argument has the wrong type.
+        TypeError: An argument has the wrong type, or ``kit`` is given with
+            ``checkpoint_note`` or ``journal``, or neither is given.
     """
     _schema.check_chain(chain)
+    checkpoint_note, journal, proof = _arguments(checkpoint_note, journal, kit, proof)
     checkpoint = trusted_checkpoint(
         checkpoint_note, chain, verifier, key_history, RestoreRefusedError
     )
@@ -311,9 +334,10 @@ async def arecord_restore(
     conn: AsyncConnection,
     tables: LedgerTables,
     chain: str,
-    checkpoint_note: LedgerCheckpoint | str,
+    checkpoint_note: LedgerCheckpoint | str | None = None,
     *,
-    journal: LedgerJournal | str | None,
+    journal: LedgerJournal | str | _Unset | None = _UNSET,
+    kit: RestoreKit | str | None = None,
     verifier: SignatureVerifier,
     key_history: KeyHistory,
     proof: ConsistencyProof | Iterable[ConsistencyProof] = (),
@@ -329,6 +353,7 @@ async def arecord_restore(
             chain,
             checkpoint_note,
             journal=journal,
+            kit=kit,
             verifier=verifier,
             key_history=key_history,
             proof=proof,
@@ -337,6 +362,39 @@ async def arecord_restore(
             lock_timeout=lock_timeout,
         )
     )
+
+
+def _arguments(
+    checkpoint_note: LedgerCheckpoint | str | None,
+    journal: LedgerJournal | str | _Unset | None,
+    kit: RestoreKit | str | None,
+    proof: ConsistencyProof | Iterable[ConsistencyProof],
+) -> tuple[
+    LedgerCheckpoint | str,
+    LedgerJournal | str | None,
+    ConsistencyProof | Iterable[ConsistencyProof],
+]:
+    """The note, journal and proof, from a kit or from the arguments."""
+    if kit is None:
+        if checkpoint_note is None:
+            raise TypeError("give checkpoint_note and journal, or kit")
+        if journal is _UNSET:
+            raise TypeError(
+                "journal is required with checkpoint_note: the checkpoint's "
+                "journal, or None to erase nothing again"
+            )
+        return checkpoint_note, journal, proof
+    if checkpoint_note is not None or journal is not _UNSET:
+        raise TypeError("kit holds the note and the journal; give neither with it")
+    if isinstance(kit, str):
+        try:
+            kit = RestoreKit.from_json(kit)
+        except ValueError as exc:
+            raise RestoreRefusedError(str(exc)) from None
+    if not isinstance(kit, RestoreKit):
+        raise TypeError("kit must be a RestoreKit or its JSON text")
+    before = (proof,) if isinstance(proof, ConsistencyProof) else tuple(proof)
+    return kit.checkpoint, kit.journal, (*before, *kit.proof)
 
 
 def _journal_of(

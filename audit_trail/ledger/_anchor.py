@@ -10,6 +10,20 @@ against the key history and the head against the tree, and appends a
 Entries appended between the two are not covered: the checkpoint names the
 head as it was. A head from before an incarnation started is refused at
 both steps, as integrity refuses a head from before a fork.
+
+What to keep off the database
+-----------------------------
+
+Both steps return, besides the checkpoint, the consistency proof from the
+newest checkpoint recorded before it (the newest ``ledger.checkpoint`` entry
+at or below the checkpoint's size, by default) to the checkpoint. After a
+restore to a size between the two checkpoints, the restored database lacks
+the nodes such a proof needs (``_restore``), and without it the erasures the
+restore lost come back as ``unproven``. So keep, for every checkpoint, the
+signed note, its journal and this proof together, off the database: the
+``RestoreKit`` of ``PreparedCheckpoint.kit(note)`` or
+``RecordedCheckpoint.kit``, as ``to_json()``. ``record_restore(kit=...)``
+reads it back.
 """
 
 from __future__ import annotations
@@ -28,6 +42,7 @@ from audit_trail.integrity._checkpoint import check_extensions
 from audit_trail.integrity._codec import is_int
 from audit_trail.integrity._history import KeyHistory
 from audit_trail.integrity._journal import check_idle
+from audit_trail.integrity._note import NoteError
 from audit_trail.integrity._sign import SignatureVerifier
 from audit_trail.ledger import _entry, _migrations, _schema
 from audit_trail.ledger._append import LedgerBusyError, _head, _lock_timeout
@@ -37,9 +52,16 @@ from audit_trail.ledger._checkpoint import (
     checkpoint_origin,
     split_origin,
 )
-from audit_trail.ledger._entry import ERASED, Entry, Head
+from audit_trail.ledger._entry import CHECKPOINT, ERASED, Entry, Head
 from audit_trail.ledger._journal import LedgerJournal, journal_of
-from audit_trail.ledger._read import read_of_type_after, read_state, reading
+from audit_trail.ledger._kit import RestoreKit, kit_of
+from audit_trail.ledger._proof import ConsistencyProof, serve_consistency
+from audit_trail.ledger._read import (
+    read_latest_of_types,
+    read_of_type_after,
+    read_state,
+    reading,
+)
 from audit_trail.ledger._schema import LedgerTables
 from audit_trail.ledger._verify import LedgerFinding, LedgerHead, LedgerReport
 from audit_trail.ledger._verify_db import head_mismatch
@@ -76,11 +98,35 @@ class PreparedCheckpoint:
         journal: The erasure journal the checkpoint commits to, or ``None``.
             Keep its ``to_json()`` with the signed note, off the database.
         report: The verification the checkpoint rests on.
+        proof: The consistency proof from the newest checkpoint recorded
+            before (or ``since_size``) to this one, from the stored nodes;
+            ``None`` when there is none. Keep it with the signed note.
     """
 
     checkpoint: LedgerCheckpoint
     journal: LedgerJournal | None
     report: LedgerReport
+    proof: ConsistencyProof | None = None
+
+    def kit(self, signed_note: LedgerCheckpoint | str) -> RestoreKit:
+        """The restore kit of the checkpoint once signed: the signed note,
+        the journal and the proof. Keep its ``to_json()`` off the database.
+
+        Args:
+            signed_note: The checkpoint signed, or its note text.
+
+        Raises:
+            ValueError: The note is not this checkpoint (its text differs).
+            NoteError: The note is not a ledger checkpoint.
+        """
+        signed = (
+            signed_note
+            if isinstance(signed_note, LedgerCheckpoint)
+            else LedgerCheckpoint.from_note(signed_note)
+        )
+        if signed.text != self.checkpoint.text:
+            raise ValueError("the signed note is not the prepared checkpoint")
+        return kit_of(signed, self.journal, self.proof)
 
 
 @dataclass(frozen=True)
@@ -96,6 +142,11 @@ class RecordedCheckpoint:
             is the entry that holds it.
         head: The head after the entry, when this call appended it;
             ``None`` when it was recorded before.
+        journal: The journal the checkpoint commits to, or ``None`` when it
+            has no journal line.
+        proof: The consistency proof from the newest checkpoint recorded
+            before (or ``since_size``) to this one; ``None`` when there is
+            none. ``prepare_checkpoint`` returns the same one.
     """
 
     seq: int
@@ -104,6 +155,17 @@ class RecordedCheckpoint:
     checkpoint: LedgerCheckpoint
     created: bool
     head: Head | None
+    journal: LedgerJournal | None = None
+    proof: ConsistencyProof | None = None
+
+    @property
+    def kit(self) -> RestoreKit:
+        """The restore kit: the signed note, the journal and the proof.
+
+        Keep its ``to_json()`` off the database, with the backups; after a
+        restore, give it to ``record_restore(kit=...)``.
+        """
+        return kit_of(self.checkpoint, self.journal, self.proof)
 
 
 def _verify_options(
@@ -134,6 +196,7 @@ def prepare_checkpoint(
     verified: LedgerReport | None = None,
     journal: bool = False,
     extensions: Iterable[str] = (),
+    since_size: int | None = None,
 ) -> PreparedCheckpoint:
     """The unsigned checkpoint of a head of the chain that verified.
 
@@ -173,9 +236,16 @@ def prepare_checkpoint(
             returned with the checkpoint; keep it with the signed note.
         extensions: The host's lines after the statement, signed with it,
             as integrity's checkpoints take them.
+        since_size: The size the returned consistency proof starts from, in
+            ``[1, size)``; by default the size of the newest checkpoint
+            recorded at or below the head's size, and no proof when there
+            is none.
 
     Returns:
-        The unsigned checkpoint, the journal and the report.
+        The unsigned checkpoint, the journal, the report and the proof.
+        Sign the checkpoint, then keep ``kit(note).to_json()`` off the
+        database: see "What to keep off the database" in
+        ``audit_trail.ledger._anchor``.
 
     Raises:
         CheckpointRefusedError: The verification has failures, or its head
@@ -191,6 +261,7 @@ def prepare_checkpoint(
     lines = check_extensions(extensions)
     if not isinstance(journal, bool):
         raise TypeError("journal must be a bool")
+    _check_since(since_size)
     if (verify is None) == (verified is None):
         raise ValueError("give either verify or verified")
     check_idle(conn, "prepare_checkpoint")
@@ -230,6 +301,7 @@ def prepare_checkpoint(
         built = (
             read_journal(conn, tables, chain, head.size, own=False) if journal else None
         )
+        proof = restore_proof(conn, tables, chain, head.size, since_size)
     checkpoint = LedgerCheckpoint(
         checkpoint_origin(origin, chain, head.incarnation),
         head.size,
@@ -237,7 +309,7 @@ def prepare_checkpoint(
         journal=None if built is None else built.commitment,
         extensions=lines,
     )
-    return PreparedCheckpoint(checkpoint, built, report)
+    return PreparedCheckpoint(checkpoint, built, report, proof)
 
 
 def _before_incarnation(head: LedgerHead, incarnation: int) -> str:
@@ -258,6 +330,7 @@ async def aprepare_checkpoint(
     verified: LedgerReport | None = None,
     journal: bool = False,
     extensions: Iterable[str] = (),
+    since_size: int | None = None,
 ) -> PreparedCheckpoint:
     """Async ``prepare_checkpoint``, on an ``AsyncConnection``; the same arguments."""
     return await conn.run_sync(
@@ -270,6 +343,7 @@ async def aprepare_checkpoint(
             verified=verified,
             journal=journal,
             extensions=extensions,
+            since_size=since_size,
         )
     )
 
@@ -284,6 +358,7 @@ def record_checkpoint(
     key_history: KeyHistory,
     actor: str | None = None,
     lock_timeout: str | None = None,
+    since_size: int | None = None,
 ) -> RecordedCheckpoint:
     """Append a signed checkpoint to its chain as ``ledger.checkpoint``, once.
 
@@ -326,9 +401,13 @@ def record_checkpoint(
         actor: The ``actor`` of the entry.
         lock_timeout: The ``lock_timeout`` for the call; ``None`` keeps the
             transaction's.
+        since_size: As ``prepare_checkpoint``'s: where the returned proof
+            starts.
 
     Returns:
-        The entry holding the note, and whether this call appended it.
+        The entry holding the note, whether this call appended it, the
+        journal and the consistency proof from the checkpoint before. Keep
+        ``kit.to_json()`` off the database.
 
     Raises:
         NoteError: The note is not a ledger checkpoint (``MALFORMED``), a
@@ -344,9 +423,11 @@ def record_checkpoint(
             ``AUTOCOMMIT``, or there is no such chain.
     """
     _schema.check_chain(chain)
+    _check_since(since_size)
     checkpoint = trusted_checkpoint(signed_note, chain, verifier, key_history)
     _pg.check_transactional(conn, "record_checkpoint")
     note = checkpoint.to_note()
+    built: LedgerJournal | None = None
     if checkpoint.journal is not None:
         current = read_state(conn, tables, chain).size
         if checkpoint.size <= current:
@@ -387,6 +468,8 @@ def record_checkpoint(
         checkpoint=checkpoint,
         created=created,
         head=_head(tuple(row)[:5]) if created else None,
+        journal=built,
+        proof=restore_proof(conn, tables, chain, checkpoint.size, since_size),
     )
 
 
@@ -400,6 +483,7 @@ async def arecord_checkpoint(
     key_history: KeyHistory,
     actor: str | None = None,
     lock_timeout: str | None = None,
+    since_size: int | None = None,
 ) -> RecordedCheckpoint:
     """Async ``record_checkpoint``, on an ``AsyncConnection``; the same arguments."""
     return await conn.run_sync(
@@ -412,8 +496,51 @@ async def arecord_checkpoint(
             key_history=key_history,
             actor=actor,
             lock_timeout=lock_timeout,
+            since_size=since_size,
         )
     )
+
+
+def _check_since(since_size: object) -> None:
+    if since_size is not None and (not is_int(since_size) or since_size < 1):
+        raise TypeError("since_size must be a positive int or None")
+
+
+def restore_proof(
+    conn: Connection,
+    tables: LedgerTables,
+    chain: str,
+    size: int,
+    since_size: int | None,
+) -> ConsistencyProof | None:
+    """The consistency proof a checkpoint of ``size`` is kept with, in the
+    caller's transaction: from ``since_size``, or from the size of the
+    newest ``ledger.checkpoint`` entry at or below ``size``; ``None`` when
+    there is none.
+
+    Raises:
+        ValueError: ``since_size`` is not below ``size``.
+    """
+    if since_size is None:
+        newest = read_latest_of_types(
+            conn, tables, chain, (CHECKPOINT,), through=size, own=False
+        )
+        attributes = newest.attributes if newest is not None else None
+        note = attributes.get("note") if isinstance(attributes, dict) else None
+        try:
+            found = LedgerCheckpoint.from_note(note) if isinstance(note, str) else None
+        except NoteError:
+            found = None
+        if found is None or not 1 <= found.size < size:
+            return None
+        since = found.size
+    elif since_size >= size:
+        raise ValueError(
+            f"since_size {since_size} is not below the checkpoint's size {size}"
+        )
+    else:
+        since = since_size
+    return serve_consistency(conn, tables, chain, since, size)
 
 
 def trusted_checkpoint(

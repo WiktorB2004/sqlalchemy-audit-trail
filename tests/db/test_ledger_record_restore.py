@@ -279,6 +279,80 @@ def test_a_proof_through_an_earlier_head_proves_up_to_its_start(
     assert clean(run(engine, tables))
 
 
+def kit_of(history: History, *steps: ConsistencyProof) -> ledger.RestoreKit:
+    checkpoint = LedgerCheckpoint.from_note(history.note)
+    return ledger.RestoreKit(checkpoint, history.journal, steps or (history.proof,))
+
+
+def test_a_restore_kit_gives_the_note_the_journal_and_the_proof(
+    engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    restore(engine, tables, history)
+    kit = kit_of(history)
+    with engine.begin() as conn:
+        recorded = ledger.record_restore(
+            conn,
+            tables,
+            CHAIN,
+            kit=kit.to_json(),
+            verifier=KEYS,
+            key_history=HISTORY,
+        )
+    assert recorded.checkpoint == kit.checkpoint
+    assert recorded.proven_size == 14
+    assert targets(recorded.reapplied) == [4, 8]
+    assert recorded.unproven == ()
+    assert clean(run(engine, tables))
+
+
+def test_older_steps_go_before_a_kits_own(
+    engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    """The kit's proof starts at 16, above the restored size 14; a step
+    kept with an older checkpoint, from 12 to 16, goes before it."""
+    restore(engine, tables, history)
+    first, second = history.steps
+    kit = kit_of(history, second)
+    with engine.begin() as conn, pytest.raises(RestoreRefusedError, match="16"):
+        ledger.record_restore(
+            conn, tables, CHAIN, kit=kit, verifier=KEYS, key_history=HISTORY
+        )
+    with engine.begin() as conn:
+        recorded = ledger.record_restore(
+            conn,
+            tables,
+            CHAIN,
+            kit=kit,
+            proof=first,
+            verifier=KEYS,
+            key_history=HISTORY,
+        )
+    assert recorded.proven_size == 12
+    assert targets(recorded.reapplied) == [4, 8]
+
+
+def test_a_kit_takes_the_place_of_the_note_and_the_journal(
+    engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    restore(engine, tables, history)
+    kit = kit_of(history)
+    options: dict[str, Any] = {"verifier": KEYS, "key_history": HISTORY}
+    with engine.connect() as conn:
+        wrong: list[dict[str, Any]] = [
+            {"checkpoint_note": history.note, "kit": kit},
+            {"kit": kit, "journal": None},
+            {},
+            {"checkpoint_note": history.note},
+            {"kit": 42},
+        ]
+        for keywords in wrong:
+            with pytest.raises(TypeError):
+                ledger.record_restore(conn, tables, CHAIN, **keywords, **options)
+        with pytest.raises(RestoreRefusedError, match="not a restore kit"):
+            ledger.record_restore(conn, tables, CHAIN, kit="{}", **options)
+    assert size(engine, tables) == 16
+
+
 def test_an_undetected_restore_starts_its_incarnation(
     engine: Engine, tables: LedgerTables, history: History
 ) -> None:
@@ -678,3 +752,19 @@ async def test_async_form(
         )
     assert targets(recorded.reapplied) == [4, 8]
     assert clean(run(engine, tables))
+
+
+async def test_async_form_with_a_kit(
+    async_engine: AsyncEngine, engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    restore(engine, tables, history)
+    async with async_engine.begin() as conn:
+        recorded = await ledger.arecord_restore(
+            conn,
+            tables,
+            CHAIN,
+            kit=kit_of(history),
+            verifier=KEYS,
+            key_history=HISTORY,
+        )
+    assert targets(recorded.reapplied) == [4, 8]
