@@ -134,6 +134,7 @@ RESTORED = "ledger.restored"
 Its attributes::
 
     {"checkpoint": <signed note>, "incarnation": <int>,
+     "journal": <journal text> | null,
      "lost": [<first>, <last>] | null,
      "proof": [{"path": [<b64>, ...], "root": <b64>, "size": <int>}, ...],
      "proven": {"root": <b64>, "size": <int>} | null,
@@ -141,6 +142,9 @@ Its attributes::
 
 ``checkpoint`` is the signed ledger checkpoint of the history the restore
 lost part of; ``incarnation`` the incarnation the entry explains, its own;
+``journal`` the canonical text of the checkpoint's erasure journal when the
+checkpoint is above the restored size and one was given, ``null``
+otherwise (at or below it, the chain's receipts are the journal);
 ``restored_size`` the chain's size the restore brought it back to; ``lost``
 the ``seq`` range above it that the checkpoint knew, ``null`` when the
 checkpoint is not above it; ``proven`` the size and root of the

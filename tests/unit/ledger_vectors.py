@@ -57,7 +57,7 @@ from audit_trail.ledger._entry import (
     ChainConfig,
     entry_leaf_hash,
 )
-from audit_trail.ledger._journal import LedgerJournal, journal_erasure
+from audit_trail.ledger._journal import JournalErasure, LedgerJournal, journal_erasure
 from audit_trail.ledger._tree import Position, frontier_positions, span, tree_root
 from audit_trail.ledger._verify import (
     LedgerFailure,
@@ -76,6 +76,7 @@ CHAIN = "box-1"
 ORIGIN = "audit.example/ledger"
 CONFIG = ChainConfig(reason_codes=("RETENTION",))
 TRUSTED = [SEALER.vkey, ARCHIVE.vkey]
+KEY_IDS = [SEALER.key_id, ARCHIVE.key_id]
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 HOST = {"host/report.txt": b"the quarterly report\n"}
 MANIFEST_HEADER = "sqlalchemy-audit-trail/bundle-manifest/v1"
@@ -1040,18 +1041,103 @@ def vectors() -> list[Vector]:
         [F.RESTORE_MISMATCH, N.ERASED],
         Options(checkpoints=[note_of(mismatched.checkpoint(7))]),
     )
+    forged = forged_restore()
+    add(
+        "restore-forged-journal",
+        "RESTORE_MISMATCH, RECEIPT_MISMATCH, ERASED: ledger.restored at seq 5 "
+        "names a checkpoint of size 4, at its restored size, whose journal "
+        "line commits to an erasure of entry 2 by a receipt the chain does "
+        "not hold; the receipt at seq 6 re-applies that erasure, which is "
+        "not in the journal of the chain's receipts up to 4",
+        bundle(entries_of(forged, hosts={})),
+        [F.RESTORE_MISMATCH, F.RECEIPT_MISMATCH, N.ERASED],
+        Options(checkpoints=[note_of(forged.checkpoint(6))]),
+    )
+    unsigned_restore = restore_chains(signers=())
+    add(
+        "restore-unsigned",
+        "RESTORE_MISMATCH, ERASED: the restored chain under an unsigned "
+        "checkpoint of size 6, verified with a key history: its re-applied "
+        "erasure is trusted through no key",
+        bundle(entries_of(unsigned_restore, hosts={})),
+        [F.RESTORE_MISMATCH, N.ERASED],
+        Options(
+            checkpoints=[note_of(unsigned_restore.checkpoint(7))],
+            key_history={key: {"valid_from": 1} for key in KEY_IDS},
+        ),
+    )
+    add(
+        "restore-unsigned-required",
+        "RESTORE_MISMATCH, ERASED: the same bundle verified with signatures "
+        "required and no key history",
+        bundle(entries_of(unsigned_restore, hosts={})),
+        [F.RESTORE_MISMATCH, N.ERASED],
+        Options(
+            checkpoints=[note_of(unsigned_restore.checkpoint(7))],
+            require_signatures=True,
+        ),
+    )
+    add(
+        "restore-unsigned-unchecked",
+        "UNCHECKED_SIGNATURES, ERASED: the same bundle verified without a key "
+        "history or signatures required: the restore's checkpoint is noted",
+        bundle(entries_of(unsigned_restore, hosts={})),
+        [N.UNCHECKED_SIGNATURES, N.ERASED],
+        Options(checkpoints=[note_of(unsigned_restore.checkpoint(7))]),
+    )
+    elsewhere = restore_chains(reapply=3)
+    add(
+        "restore-reapplied-elsewhere",
+        "RECEIPT_MISMATCH, ERASED: the receipt at seq 6 names the journal's "
+        "erasure by its receipt id but erases entry 3, which the journal "
+        "ledger.restored carries does not list",
+        bundle(entries_of(elsewhere, hosts={})),
+        [F.RECEIPT_MISMATCH, N.ERASED],
+        Options(checkpoints=[note_of(elsewhere.checkpoint(7))]),
+    )
+    displaced = displaced_checkpoint()
+    add(
+        "displaced-checkpoint",
+        "ANCHORED, UNANCHORED_TAIL: entry 7 alone; checkpoints.jsonl holds the "
+        "newest checkpoint recorded before the scope, unsigned, and the newest "
+        "trusted one, of size 4, which anchors the bundle",
+        bundle(
+            entries_of(
+                displaced,
+                first=7,
+                hosts={},
+                listed=[
+                    (
+                        "chain",
+                        seq,
+                        LedgerCheckpoint.from_note(
+                            displaced.entries[seq - 1].attributes["note"]
+                        ),
+                    )
+                    for seq in (5, 6)
+                ],
+            )
+        ),
+        [N.UNANCHORED_TAIL],
+    )
     return found
 
 
-def restore_chains(*, lost_range: list[int] | None = None) -> Chain:
+def restore_chains(
+    *,
+    lost_range: list[int] | None = None,
+    signers: Iterable[Signer] = (SEALER,),
+    reapply: int = 2,
+) -> Chain:
     """A chain after a restore, with ``ledger.restored``.
 
     Before the restore: a config, two notes with payload, a note, the
-    receipt erasing entry 2 at seq 5 and a note at seq 6, under a signed
-    checkpoint of size 6 that commits to the journal. The restore brings the
-    chain back to size 4; ``ledger.restored`` starts incarnation 2 with the
-    consistency proof from size 3 to 6 the host kept, and the receipt after
-    it erases entry 2 again.
+    receipt erasing entry 2 at seq 5 and a note at seq 6, under a checkpoint
+    of size 6, signed by ``signers``, that commits to the journal. The
+    restore brings the chain back to size 4; ``ledger.restored`` starts
+    incarnation 2, carrying the journal, with the consistency proof from
+    size 3 to 6 the host kept, and the receipt after it re-applies the
+    erasure of entry 2, naming entry ``reapply``.
     """
 
     def opening(built: Chain) -> Chain:
@@ -1064,7 +1150,10 @@ def restore_chains(*, lost_range: list[int] | None = None) -> Chain:
     lost = opening(Chain())
     lost.erase(2)
     lost.add("note.added", {"n": 4})
-    signed = lost.checkpoint(6, journal=True)
+    signed = lost.checkpoint(6, signers, journal=True)
+    receipt = journal_erasure(lost.entries[4])
+    assert receipt is not None
+    journal = LedgerJournal(CHAIN, 6, (receipt,))
     proof = _merkle.consistency_proof(3, 6, lost.get)
     after = opening(Chain())
     after.incarnation = 2
@@ -1073,6 +1162,7 @@ def restore_chains(*, lost_range: list[int] | None = None) -> Chain:
         {
             "checkpoint": signed.to_note(),
             "incarnation": 2,
+            "journal": journal.to_json(),
             "lost": [5, 6] if lost_range is None else lost_range,
             "proof": [
                 {"path": [b64(h) for h in proof], "root": b64(signed.root), "size": 6}
@@ -1084,9 +1174,68 @@ def restore_chains(*, lost_range: list[int] | None = None) -> Chain:
         actor="ops",
         entry_id=uuid.UUID(int=0x2005),
     )
-    after.erase(2, reapplies=lost.entries[4].entry_id, entry_id=uuid.UUID(int=0x2006))
+    after.erase(
+        reapply, reapplies=lost.entries[4].entry_id, entry_id=uuid.UUID(int=0x2006)
+    )
     after.add("note.added", {"n": 5}, entry_id=uuid.UUID(int=0x2007))
     return after
+
+
+def forged_restore() -> Chain:
+    """A restore at or below the restored size, under a checkpoint whose
+    journal line commits to a journal made up for it.
+
+    A config, two notes with payload and a note; ``ledger.restored`` at 5
+    starts incarnation 2 with a restored size of 4 and a checkpoint of size
+    4, signed by a trusted key, whose journal lists an erasure of entry 2 by
+    a receipt the chain never held; the receipt at 6 re-applies it.
+    """
+    built = Chain()
+    built.add(CHAIN_STARTED, CONFIG.as_dict())
+    built.add("note.added", {"n": 1}, {"name": "Ann"})
+    built.add("note.added", {"n": 2}, {"name": "Bob"})
+    built.add("note.added", {"n": 3})
+    made_up = uuid.UUID(int=0xDEAD)
+    journal = LedgerJournal(
+        CHAIN,
+        4,
+        (JournalErasure(3, made_up, built.entries[1].entry_id, 1, 2, "RETENTION"),),
+    )
+    checkpoint = dataclasses.replace(
+        built.checkpoint(4, signers=()), journal=journal.commitment
+    ).signed([SEALER])
+    built.incarnation = 2
+    built.add(
+        RESTORED,
+        {
+            "checkpoint": checkpoint.to_note(),
+            "incarnation": 2,
+            "journal": None,
+            "lost": None,
+            "proof": [],
+            "proven": {"root": b64(checkpoint.root), "size": 4},
+            "reapplied": 1,
+            "restored_size": 4,
+        },
+        actor="ops",
+        entry_id=uuid.UUID(int=0x2005),
+    )
+    built.erase(2, reapplies=made_up, entry_id=uuid.UUID(int=0x2006))
+    return built
+
+
+def displaced_checkpoint() -> Chain:
+    """A signed checkpoint of size 4 recorded at 5, then an unsigned one of
+    size 5, recorded at 6 as the application role can, and a note."""
+    built = Chain()
+    built.add(CHAIN_STARTED, CONFIG.as_dict())
+    built.add("note.added", {"n": 1})
+    built.add("note.added", {"n": 2})
+    built.add("note.added", {"n": 3})
+    built.add(CHECKPOINT, {"note": built.checkpoint(4).to_note()})
+    built.add(CHECKPOINT, {"note": built.checkpoint(5, signers=()).to_note()})
+    built.add("note.added", {"n": 4})
+    return built
 
 
 def build() -> dict[str, bytes]:

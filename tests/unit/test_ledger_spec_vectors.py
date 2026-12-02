@@ -234,6 +234,21 @@ def test_the_cli_checks_a_ledger_bundle(
     assert "audit bundles" in capsys.readouterr().err
 
 
+def test_the_cli_requires_the_restores_checkpoint_signed(
+    keyfile: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--require-signatures`` covers the checkpoint inside
+    ``ledger.restored``: unsigned, it fails, where without it it is noted."""
+    bundle = str(DIRECTORY / "restore-unsigned.zip")
+    args = ["verify-bundle", bundle, "--keys", str(keyfile), "--json"]
+    assert cli_main(args) == 0
+    noted = json.loads(capsys.readouterr().out)
+    assert "UNCHECKED_SIGNATURES" in [n["kind"] for n in noted["notes"]]
+    assert cli_main([*args, "--require-signatures"]) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert [f["kind"] for f in failed["failures"]] == ["RESTORE_MISMATCH"]
+
+
 def test_the_cli_checks_a_ledger_bundle_without_sqlalchemy(keyfile: Path) -> None:
     code = textwrap.dedent(
         f"""

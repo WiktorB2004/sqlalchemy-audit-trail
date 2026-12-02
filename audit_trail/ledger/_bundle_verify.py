@@ -47,7 +47,7 @@ from audit_trail.integrity._bundle_verify import (
     _Reader,
     _text,
 )
-from audit_trail.integrity._codec import decode_canonical, is_int, parse_rfc3339
+from audit_trail.integrity._codec import decode_canonical, parse_rfc3339
 from audit_trail.integrity._history import KeyHistory, KeyProblem, history_from_mapping
 from audit_trail.integrity._note import NoteError, verify_note
 from audit_trail.integrity._sign import SignatureVerifier
@@ -89,6 +89,7 @@ from audit_trail.ledger._verify import (
     StoredState,
     _identity,
     _proven_of,
+    _restored_checkpoint,
     config_of,
     incarnation_start,
     make_report,
@@ -461,6 +462,7 @@ class _Run:
             since=start or None,
             verifier=self.options.verifier,
             key_history=self.options.key_history,
+            require_signatures=self.options.require_signatures,
         )
         checker.nodes = nodes
         if start:
@@ -695,18 +697,25 @@ class _Run:
         attributes = restored.attributes
         if not isinstance(attributes, dict):
             return
-        announced = attributes.get("reapplied")
+        checkpoint = _restored_checkpoint(attributes)
         proven = _proven_of(attributes.get("proven"))
-        if not is_int(announced) or proven is None:
+        if checkpoint is None or proven is None:
             # The entry is malformed; the run did not check it.
             return
+        announced = attributes["reapplied"]
         seq = restored.seq
         while seq < start and reapplies(context.get(seq + 1)):
             seq += 1
         if seq == start and announced > seq - restored.seq:
+            committed, _problems = checker.committed_journal(checkpoint, attributes)
             checker.reapply_left = announced - (seq - restored.seq)
             checker.reapply_proven = proven[0]
             checker.reapply_from = restored
+            checker.reapply_items = (
+                {}
+                if committed is None
+                else {e.receipt_id: e for e in committed.erasures}
+            )
 
     def _entries(
         self,

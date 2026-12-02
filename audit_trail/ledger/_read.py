@@ -242,6 +242,33 @@ def read_of_type_after(
         after = int(rows[-1].seq)
 
 
+def read_of_type_before(
+    conn: Connection,
+    tables: LedgerTables,
+    chain: str,
+    entry_type: str,
+    *,
+    through: int,
+    chunk_rows: int,
+    own: bool,
+) -> Iterator[StoredEntry]:
+    """The entries of ``entry_type`` with a ``seq`` up to ``through``, newest
+    first."""
+    entry = tables.entry
+    while through > 0:
+        query = _entry_select(tables, chain).where(
+            entry.c.seq <= through, entry.c.type == entry_type
+        )
+        with reading(conn, own):
+            rows = conn.execute(
+                query.order_by(entry.c.seq.desc()).limit(chunk_rows)
+            ).all()
+        yield from (_stored_entry(row) for row in rows)
+        if len(rows) < chunk_rows:
+            return
+        through = int(rows[-1].seq) - 1
+
+
 def read_level(
     conn: Connection,
     tables: LedgerTables,
