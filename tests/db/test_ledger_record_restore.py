@@ -810,7 +810,7 @@ def test_only_the_owner_may_call_the_function(
         restore(engine, tables, history)
         with engine.begin() as conn:
             conn.execute(text(f'SET LOCAL ROLE "{role}"'))
-            with pytest.raises(DBAPIError, match="permission denied"):
+            with pytest.raises(ledger.LedgerPermissionError, match="permission denied"):
                 ledger.record_restore(
                     conn,
                     tables,

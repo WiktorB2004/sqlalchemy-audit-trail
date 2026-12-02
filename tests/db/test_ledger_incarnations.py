@@ -369,11 +369,11 @@ def test_the_app_role_appends_across_a_restore_but_calls_nothing_else(
             ):
                 conn.execute(text(statement))
         with (
-            pytest.raises(ProgrammingError, match="permission denied"),
+            pytest.raises(ledger.LedgerPermissionError, match="permission denied"),
             conn.begin_nested(),
         ):
             ledger.record_maintenance(conn, tables, CHAIN, "UPGRADE")
-        with pytest.raises(ProgrammingError, match="permission denied"):
+        with pytest.raises(ledger.LedgerPermissionError, match="permission denied"):
             ledger.confirm_upgrade(conn, tables, CHAIN, 4)
         conn.rollback()
 
