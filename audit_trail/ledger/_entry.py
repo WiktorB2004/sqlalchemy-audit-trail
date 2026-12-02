@@ -38,8 +38,9 @@ under the chain's lock, so it builds the leaf input itself::
 
 LF is the byte 0x0A. ``<chain>`` is the chain name (ASCII, see
 ``CHAIN_PATTERN``); ``<incarnation>``, ``<seq>`` and ``<append time>`` are
-decimal ASCII integers without sign or leading zeros, the append time in
-microseconds since 1970-01-01T00:00:00Z. ``<body>`` is the body bytes as
+decimal ASCII integers without leading zeros, the append time in
+microseconds since 1970-01-01T00:00:00Z, with a ``-`` sign only when it is
+negative. ``<body>`` is the body bytes as
 stored. The leaf hash is the RFC 6962 leaf::
 
     leaf_hash = SHA-256(0x00 || leaf input)

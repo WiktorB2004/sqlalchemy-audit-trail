@@ -29,7 +29,7 @@ Flags, before or after the bundle:
 | Flag | Meaning |
 |---|---|
 | `-key KEY` | A trusted verifier key, `<name>+<hash>+<base64>`; repeatable |
-| `-keys FILE` | A file of verifier keys, one per line; repeatable |
+| `-keys FILE` | A file of verifier keys, one per line; repeatable. At least one key, by `-key` or `-keys`, is required |
 | `-checkpoint FILE` | A file holding a trusted ledger checkpoint note; repeatable |
 | `-key-history FILE` | The key history, as JSON (`{key_id: {"valid_from", "retired_at", "compromised_from"}}`) |
 | `-manifest-sha256 HEX` | The SHA-256 of `manifest.note` |

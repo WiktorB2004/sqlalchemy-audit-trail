@@ -111,6 +111,11 @@ func options(keys, keyFiles, checkpoints multi, history string) (ledger.Options,
 		}
 		opt.Keys[k.ID] = k
 	}
+	// As the Python CLI: the trusted keys are always given, so a restore's
+	// unsigned checkpoint fails rather than being noted.
+	if len(opt.Keys) == 0 {
+		return opt, fmt.Errorf("no trusted verifier key: pass -key or -keys")
+	}
 	for _, path := range checkpoints {
 		data, err := os.ReadFile(path)
 		if err != nil {

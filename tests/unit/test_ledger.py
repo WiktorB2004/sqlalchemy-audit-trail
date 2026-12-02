@@ -67,6 +67,21 @@ def test_leaf_input_and_hash() -> None:
 
 
 @pytest.mark.parametrize(
+    ("appended", "written"),
+    [
+        (datetime(1970, 1, 1, tzinfo=UTC), b"0"),
+        (datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=UTC), b"-1"),
+        (datetime(1, 1, 1, tzinfo=UTC), b"-62135596800000000"),
+    ],
+)
+def test_the_append_time_has_a_sign_only_when_negative(
+    appended: datetime, written: bytes
+) -> None:
+    data = ledger.leaf_input("box-1", 1, 1, appended, b"{}")
+    assert data.split(b"\n")[4] == written
+
+
+@pytest.mark.parametrize(
     ("entry", "error"),
     [
         (Entry("ledger.erased"), "package"),

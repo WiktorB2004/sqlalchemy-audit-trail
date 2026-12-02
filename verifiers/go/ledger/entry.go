@@ -17,6 +17,7 @@ var (
 	uuidPattern   = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	typePattern   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,127}$`)
 	reasonPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,63}$`)
+	groupPattern  = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 )
 
 func isUUID(v *Value) bool { return v.IsString() && uuidPattern.MatchString(v.Str) }
@@ -84,7 +85,7 @@ func readEntry(chain string, r *Record) *Entry {
 	if ok {
 		for _, m := range comms.Members {
 			c, good := decodeBase64(m.Val.Str)
-			if !m.Val.IsString() || !good || len(c) != 32 || m.KeyBad {
+			if !m.Val.IsString() || !good || len(c) != 32 || m.KeyBad || !groupPattern.MatchString(m.Key) {
 				ok = false
 				break
 			}

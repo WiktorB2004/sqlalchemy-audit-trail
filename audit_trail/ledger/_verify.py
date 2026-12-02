@@ -76,7 +76,8 @@ What it checks, per entry:
   ``ledger.restored`` has exactly the members ``_entry.RESTORED`` lists,
   and a ``checkpoint`` that reads as a ledger checkpoint
   (``MALFORMED_ENTRY``). It explains the incarnation it is in, which it
-  starts or restore detection started; its checkpoint names this chain and
+  starts, or which restore detection started and holds no other
+  ``ledger.restored`` before it; its checkpoint names this chain and
   an earlier incarnation; its restored size is the ``seq`` before the
   incarnation started, or below the entry when the entry starts it; its
   lost range is the sizes above it up to the checkpoint's; its proven
@@ -137,7 +138,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
 
 from audit_trail.integrity import _merkle
 from audit_trail.integrity._canonical import (
@@ -219,6 +220,13 @@ _GROUP = re.compile(_schema.GROUP_PATTERN)
 _TYPE = re.compile(_schema.TYPE_PATTERN)
 _REASON_CODE = re.compile(_schema.REASON_CODE_PATTERN)
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)")
+
+
+def is_int64(value: object) -> TypeGuard[int]:
+    """Whether a parsed JSON value is an integer that fits a signed 64-bit
+    integer: the integers the ledger reads from bodies and bundle records.
+    A larger one is malformed, as other verifiers read them as 64 bits."""
+    return is_int(value) and -(2**63) <= value < 2**63
 
 
 class LedgerFailure(StrEnum):
@@ -430,6 +438,9 @@ class Start:
             incarnation of ``previous``.
         identity: The ``to`` identity of the last identity entry before
             the first entry read, and that entry's ``seq``.
+        incarnation_open: Whether restore detection started the
+            incarnation of ``previous`` and it holds no ``ledger.restored``
+            yet, so that a ``ledger.restored`` may explain it.
     """
 
     frontier: _merkle.Frontier = field(default_factory=_merkle.Frontier)
@@ -438,6 +449,7 @@ class Start:
     config_seq: int | None = None
     incarnation_start: int = 1
     identity: tuple[Identity, int] | None = None
+    incarnation_open: bool = False
 
 
 # --- the body ---------------------------------------------------------------
@@ -705,6 +717,9 @@ class ChainVerifier:
         self.key_history = key_history
         self.require_signatures = require_signatures
         self.incarnation_start = start.incarnation_start
+        # Whether a ledger.restored may explain the current incarnation:
+        # restore detection started it and it holds no ledger.restored yet.
+        self.incarnation_open = start.incarnation_open
         self.identity = start.identity
         # The ledger.cluster_changed entries of the run no confirmation
         # named yet, by entry id: their seq. And the entries a confirmation
@@ -777,6 +792,10 @@ class ChainVerifier:
         body, problems = read_body(entry.body)
         for kind, detail in problems:
             self.fail(kind, detail, entry)
+        if body is None and entry.type == RESTORED:
+            # Its incarnation holds a ledger.restored now, as a run from a
+            # later head reads it, though the body cannot say what it explains.
+            self.incarnation_open = False
         if entry.seq == 1 and entry.type != CHAIN_STARTED:
             self.fail(
                 LedgerFailure.CHAIN_START_MISSING,
@@ -838,6 +857,7 @@ class ChainVerifier:
             )
         if entry.incarnation != previous.incarnation:
             self.incarnation_start = entry.seq
+            self.incarnation_open = entry.type == INCARNATION_STARTED
 
     def _leaf(self, entry: StoredEntry) -> None:
         try:
@@ -994,8 +1014,8 @@ class ChainVerifier:
             set(attributes) - {REAPPLIES} != RECEIPT_KEYS
             or (reapplied and _uuid(attributes[REAPPLIES]) is None)
             or target_id is None
-            or not is_int(target_seq)
-            or not is_int(target_incarnation)
+            or not is_int64(target_seq)
+            or not is_int64(target_incarnation)
             or not isinstance(reason, str)
         ):
             self.fail(
@@ -1181,8 +1201,8 @@ class ChainVerifier:
         if (
             set(attributes) != UPGRADE_KEYS
             or target_id is None
-            or not is_int(target_seq)
-            or not is_int(target_incarnation)
+            or not is_int64(target_seq)
+            or not is_int64(target_incarnation)
         ):
             self.fail(
                 LedgerFailure.MALFORMED_ENTRY,
@@ -1221,7 +1241,7 @@ class ChainVerifier:
         reason = attributes.get("reason")
         if (
             set(attributes) != {"incarnation", "reason"}
-            or not is_int(named)
+            or not is_int64(named)
             or not isinstance(reason, str)
             or not _REASON_CODE.fullmatch(reason)
             or _schema.is_reserved(reason)
@@ -1330,6 +1350,8 @@ class ChainVerifier:
 
     def check_restored(self, entry: StoredEntry, body: Body) -> None:
         attributes = body.value["attributes"]
+        explainable = self.incarnation_open
+        self.incarnation_open = False
         checkpoint = _restored_checkpoint(attributes)
         proven = _proven_of(attributes.get("proven"))
         steps = _steps_of(attributes.get("proof"))
@@ -1372,6 +1394,12 @@ class ChainVerifier:
         if starts:
             if not 1 <= restored < entry.seq:
                 problems.append(f"names a restored size {restored} not below it")
+        elif not explainable:
+            problems.append(
+                f"explains incarnation {entry.incarnation}, which restore "
+                f"detection did not start or which holds a {RESTORED} entry "
+                "already"
+            )
         elif entry.incarnation == _schema.FIRST_INCARNATION or (
             restored != self.incarnation_start - 1
         ):
@@ -1694,6 +1722,22 @@ def incarnation_start(
     )
 
 
+def incarnation_open(
+    previous: StoredEntry,
+    started: StoredEntry | None,
+    restored: StoredEntry | None,
+) -> bool:
+    """Whether a ``ledger.restored`` after ``previous`` may explain its
+    incarnation, from the newest ``ledger.incarnation_started`` and
+    ``ledger.restored`` entries at or before it: restore detection started
+    that incarnation, and it holds no ``ledger.restored`` yet."""
+    return (
+        started is not None
+        and started.incarnation == previous.incarnation
+        and (restored is None or restored.incarnation != previous.incarnation)
+    )
+
+
 def reapplies(entry: StoredEntry | None) -> bool:
     """Whether an entry is a re-applied ``ledger.erased`` receipt."""
     return (
@@ -1851,7 +1895,7 @@ def _identity(value: object) -> Identity | None:
     if not (
         isinstance(system, str)
         and _DECIMAL.fullmatch(system)
-        and all(is_int(n) for n in numbers)
+        and all(is_int64(n) for n in numbers)
     ):
         return None
     return (int(system), int(numbers[0]), int(numbers[1]), int(numbers[2]))
@@ -1894,13 +1938,13 @@ def _restored_checkpoint(attributes: Mapping[str, Any]) -> LedgerCheckpoint | No
     """The checkpoint of ``ledger.restored`` attributes with the right members
     and number types; ``None`` otherwise."""
     if set(attributes) != RESTORED_KEYS or not all(
-        is_int(attributes[k]) for k in ("incarnation", "reapplied", "restored_size")
+        is_int64(attributes[k]) for k in ("incarnation", "reapplied", "restored_size")
     ):
         return None
     lost = attributes["lost"]
     if attributes["reapplied"] < 0 or not (
         lost is None
-        or (isinstance(lost, list) and len(lost) == 2 and all(map(is_int, lost)))
+        or (isinstance(lost, list) and len(lost) == 2 and all(map(is_int64, lost)))
     ):
         return None
     journal = attributes["journal"]
@@ -1943,7 +1987,7 @@ def _proven_of(value: object) -> tuple[int, bytes] | None:
     if not isinstance(value, dict) or set(value) != {"root", "size"}:
         return None
     root = _digest(value["root"])
-    if root is None or not is_int(value["size"]) or value["size"] < 1:
+    if root is None or not is_int64(value["size"]) or value["size"] < 1:
         return None
     return int(value["size"]), root
 
@@ -1958,7 +2002,7 @@ def _steps_of(value: object) -> list[ProofStep] | None:
             return None
         root = _digest(item["root"])
         path = item["path"]
-        if root is None or not is_int(item["size"]) or not isinstance(path, list):
+        if root is None or not is_int64(item["size"]) or not isinstance(path, list):
             return None
         hashes = [_digest(h) for h in path]
         if any(h is None for h in hashes):

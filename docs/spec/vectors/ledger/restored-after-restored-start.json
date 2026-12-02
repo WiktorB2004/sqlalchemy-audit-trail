@@ -1,0 +1,29 @@
+{
+  "description": "RESTORE_MISMATCH: ledger.restored at 4 starts incarnation 2 itself, and a second ledger.restored at 5 explains it, which only an incarnation restore detection started allows",
+  "bundle": "restored-after-restored-start.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i2\n5\ndrMIHuI5f+O6589PCK0MH54kN4KHHLWlDSD8SdPorq0=\n\n— audit.example/sealer Lyk2KpS81NNRt/F5ufPKlS5gQ4eIf4r7OmgvHnEAGg1ep0AuMvyPYtGBunzL3jnI+/nWGcCrwt2a51JsQuNOpcbLSwQ=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 5,
+    "failures": [
+      {
+        "kind": "RESTORE_MISMATCH",
+        "seq": 5,
+        "entry_id": "00000000-0000-0000-0000-000000002005"
+      }
+    ],
+    "notes": []
+  }
+}

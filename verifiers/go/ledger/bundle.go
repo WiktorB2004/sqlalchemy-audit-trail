@@ -366,7 +366,7 @@ func readRecord(l line, entry string) (*Record, error) {
 		if !ok1 || !ok2 {
 			return nil, bad("payload")
 		}
-		if i > 0 && !utf16Less(r.Payload[i-1].Group, g.Str) {
+		if i > 0 && r.Payload[i-1].Group >= g.Str {
 			return nil, malformed("%s line %d: the payload groups are not distinct and sorted", entry, l.n)
 		}
 		r.Payload = append(r.Payload, PayloadRow{Group: g.Str, Salt: salt, Value: value})
@@ -407,9 +407,10 @@ func (b *Bundle) readEntries(entries, context []byte) error {
 		if n := len(b.Context); n > 0 && r.Seq <= b.Context[n-1].Seq {
 			return malformed("context.jsonl line %d: seq %d is not above the one before", l.n, r.Seq)
 		}
+		// A context entry in scope without its entries.jsonl line (after a
+		// gap) is not malformed: the run stops at the gap.
 		if r.Seq >= b.First && r.Seq <= b.Last {
-			e, ok := inScope[r.Seq]
-			if !ok || !bytes.Equal(e.Line, r.Line) {
+			if e, ok := inScope[r.Seq]; ok && !bytes.Equal(e.Line, r.Line) {
 				return malformed("context.jsonl line %d: entry %d in scope is not its line in entries.jsonl", l.n, r.Seq)
 			}
 		}
@@ -487,7 +488,7 @@ func (b *Bundle) readCheckpoints(data []byte) error {
 		if !src.IsString() || (src.Str != "given" && src.Str != "chain") {
 			return malformed("checkpoints.jsonl line %d has another source", l.n)
 		}
-		if s := l.v.Get("seq"); s == nil || (s.Kind != Null && !s.IsInteger()) {
+		if s := l.v.Get("seq"); s == nil || (s.Kind != Null && !s.IsInt64()) {
 			return malformed("checkpoints.jsonl line %d: seq is not an integer or null", l.n)
 		}
 		note := l.v.Get("note")
