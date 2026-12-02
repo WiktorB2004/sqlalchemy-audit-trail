@@ -67,6 +67,7 @@ Set the policy where the column is defined, with `mapped_column(info={"audit": .
 | `label` | callable returning the object's label, stored in `object_label` |
 | `scope` | callable returning the scope id (e.g. a tenant), stored in `scope_id` |
 | `target` | callable returning the parent object as `Target(type, id)` or a `(type, id)` tuple |
+| `visibility` | read rules per actor type, `{actor_type: TypeRule(...)}`, applied by `by_actor_type(..., models=Base)` (see [below](#visibility-rules)) |
 
 ### Labels, scope and target
 
@@ -110,6 +111,47 @@ class Post(Base, Audited):
 ```
 
 Changes are captured from the collection's append and remove events and merged to the net change, so appending and removing the same tag records nothing. Only collection relationships can be tracked, and only one side of a bidirectional relationship: tracking both sides would record every change twice, and `check_models()` reports it. See [limitations](../limitations.md#relationships) for what is not captured.
+
+### Visibility rules
+
+What some callers may not see of a model's entries can live on the model, next to its other options. `visibility` maps an actor type to a `TypeRule` (see [visibility](querying.md#visibility)):
+
+```python
+from audit_trail import (
+    UNRESTRICTED,
+    Audited,
+    AuditOptions,
+    AuditTrail,
+    TypeRule,
+    Visibility,
+    by_actor_type,
+)
+
+
+class Invoice(Base, Audited):
+    __tablename__ = "invoice"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    iban: Mapped[str]
+
+    __audit__ = AuditOptions(
+        visibility={
+            "user": TypeRule(hidden_fields={"iban"}),
+            "support": TypeRule(exclude_verbs={"entity.deleted"}),
+        },
+    )
+
+
+audit = AuditTrail(
+    engine,
+    visibility=by_actor_type(
+        {"user": Visibility(), "support": Visibility(), "admin": UNRESTRICTED},
+        models=Base,
+    ),
+)
+```
+
+`by_actor_type(..., models=Base)` reads the rules of every audited model once, when it is built, and adds each one to that actor type's `Visibility` as `types[object_type]`, with the `object_type` the model's entries are written with (a subclass that inherits `__audit__` gets the same rules under its own `object_type`). `audit.visibility_for(AuditContext(actor_type="user"))` shows the result. Model rules only hide more: an actor type that is not in the mapping still gets `by_actor_type`'s `default`, which shows nothing. Every hidden field must be an audited column or a collection relationship of the model, or `by_actor_type` raises a `ValueError` naming the model, the actor type and the field; the same check applies to the `types` rules of the mapping for a model's `object_type`. Build the resolver after all models are imported.
 
 ### JSON columns
 

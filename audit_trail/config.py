@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from audit_trail.integrity._options import Integrity
     from audit_trail.privacy import ScrubbedRecord, ScrubResult
     from audit_trail.query import LabelResolver
-    from audit_trail.visibility import Visibility, VisibilityResolver
+    from audit_trail.visibility import TypeRule, Visibility, VisibilityResolver
     from audit_trail.writer import Entry, TransactionValues
 
 OnError = Literal["log", "raise"]
@@ -100,6 +100,17 @@ class AuditOptions:
         target: Returns the parent object as a ``Target`` (or a plain
             ``(type, id)`` tuple), or ``None``. An id of ``None`` also means
             no target; a tuple id is formatted as a composite ``object_id``.
+        visibility: Read rules for the model's entries: a ``TypeRule`` per
+            actor type (``StrEnum`` keys match their value), for example
+            ``{"support": TypeRule(hidden_fields={"iban"})}``. They apply
+            through ``by_actor_type(..., models=Base)``, which adds each rule
+            to that actor type's ``Visibility`` for the model's
+            ``object_type``. They only hide more: an actor type that
+            ``by_actor_type`` does not map still gets its ``default``.
+
+    Raises:
+        TypeError: ``visibility`` is not a mapping of ``str`` actor types to
+            ``TypeRule``.
     """
 
     severity: IntEnum | None = None
@@ -110,6 +121,29 @@ class AuditOptions:
     label: Callable[[Any], str | None] | None = None
     scope: Callable[[Any], object] | None = None
     target: Callable[[Any], Target | tuple[str, object] | None] | None = None
+    visibility: Mapping[str, TypeRule] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.visibility, Mapping):
+            raise TypeError(
+                "AuditOptions.visibility must be a mapping of actor types to TypeRule"
+            )
+        if not self.visibility:
+            return
+        # Imported here: `audit_trail.visibility` imports this module, and the
+        # `Audited` mixin builds an empty `AuditOptions` while it is imported.
+        from audit_trail.visibility import TypeRule
+
+        for actor_type, rule in self.visibility.items():
+            if not isinstance(actor_type, str):
+                raise TypeError(
+                    f"AuditOptions.visibility: actor type {actor_type!r} must be a str"
+                )
+            if not isinstance(rule, TypeRule):
+                raise TypeError(
+                    f"AuditOptions.visibility[{str(actor_type)!r}] must be a "
+                    f"TypeRule, got {type(rule).__name__}"
+                )
 
 
 class AuditTrail:

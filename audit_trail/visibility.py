@@ -25,14 +25,17 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, ClassVar, Final, TypeAlias, cast
 
-from sqlalchemy import ColumnElement, and_, or_, true
+from sqlalchemy import Column, ColumnElement, and_, or_, true
 
+from audit_trail.checks import _registry_of
 from audit_trail.context import AuditContext
-from audit_trail.diff import MASKED
+from audit_trail.diff import MASKED, _audited_columns, object_type_for, options_of
+from audit_trail.mixin import Audited
 from audit_trail.query import AccessCount, _check_collection, _member_of
 
 if TYPE_CHECKING:
     from sqlalchemy import ColumnClause, Table
+    from sqlalchemy.orm import Mapper, registry
 
     from audit_trail._compaction import ActivityRow, FieldChange
     from audit_trail.context import ContextSnapshot
@@ -298,6 +301,7 @@ def by_actor_type(
     default: Visibility = Visibility.NOTHING,
     same_scope: bool = False,
     unscoped: Collection[str] = (),
+    models: registry | type[Any] | None = None,
 ) -> VisibilityResolver:
     """Build a resolver that picks a ``Visibility`` by the caller's actor type.
 
@@ -320,6 +324,27 @@ def by_actor_type(
             ),
         )
 
+    With ``models``, the rules in each audited model's
+    ``AuditOptions(visibility=...)`` are added too, once, when the resolver
+    is built::
+
+        class Invoice(Base, Audited):
+            ...
+            __audit__ = AuditOptions(
+                visibility={"user": TypeRule(hidden_fields={"iban"})},
+            )
+
+        resolver = by_actor_type({"user": Visibility()}, models=Base)
+        # "user" gets Visibility(types={"Invoice": TypeRule(hidden_fields={"iban"})})
+
+    Each model rule is narrowed into its actor type's ``types[object_type]``,
+    where ``object_type`` is the one the model's entries are written with
+    (``AuditOptions.object_type`` or the class name, also for a subclass
+    that inherits ``__audit__``). Model rules only hide more: an actor type
+    named only in model rules is not in ``mapping``, so it gets ``default``
+    (narrowed by its model rules) and the warning. Models mapped after the
+    resolver is built are not seen.
+
     Args:
         mapping: ``Visibility`` by actor type. ``StrEnum`` keys match their
             value.
@@ -329,14 +354,22 @@ def by_actor_type(
             has no ``scope_id``.
         unscoped: Actor types that ``same_scope`` leaves as they are, for
             example administrators who see every tenant.
+        models: The registry of the audited models, or a declarative base
+            class using it, whose ``AuditOptions.visibility`` rules to add.
+            Its mappers are configured first. ``None`` adds no model rules.
 
     Returns:
         The resolver.
 
     Raises:
         TypeError: ``mapping`` is not a mapping, a key is not a ``str``, a
-            value or ``default`` is not a ``Visibility``, or ``unscoped`` is a
-            ``str`` or holds something other than ``str``.
+            value or ``default`` is not a ``Visibility``, ``unscoped`` is a
+            ``str`` or holds something other than ``str``, or ``models`` is
+            neither a registry nor a declarative base class.
+        ValueError: A ``hidden_fields`` entry of a model rule, or of a
+            ``types`` rule in ``mapping`` or ``default`` for a model's
+            ``object_type``, is not an audited attribute of that model (a
+            column that is not excluded, or a collection relationship).
     """
     if not isinstance(mapping, Mapping):
         raise TypeError("mapping must be a mapping of actor types to Visibility")
@@ -354,6 +387,11 @@ def by_actor_type(
     # A `StrEnum` member is equal to its value and hashes like it, so the
     # keys need no conversion.
     by_type = dict(mapping)
+    known = frozenset(mapping)
+    if models is not None:
+        for actor_type, types in _model_rules(models, mapping, default).items():
+            base = by_type.get(actor_type, default)
+            by_type[actor_type] = base.narrow(Visibility(types=types))
     free = frozenset(unscoped)
     unknown: set[str] = set()
     lock = threading.Lock()
@@ -367,20 +405,94 @@ def by_actor_type(
 
     def resolve(ctx: AuditContext) -> Visibility:
         actor_type = ctx.actor_type
-        visibility = by_type.get(actor_type)
-        if visibility is None:
-            visibility = default
-            if first_seen(actor_type):
-                logger.warning(
-                    "by_actor_type: no visibility for actor type %r, using the default",
-                    actor_type,
-                )
+        visibility = by_type.get(actor_type, default)
+        if actor_type not in known and first_seen(actor_type):
+            logger.warning(
+                "by_actor_type: no visibility for actor type %r, using the default",
+                actor_type,
+            )
         if not same_scope or actor_type in free:
             return visibility
         scope_ids = frozenset({ctx.scope_id}) if ctx.scope_id else frozenset()
         return visibility.narrow(Visibility(scope_ids=scope_ids))
 
     return resolve
+
+
+def _model_rules(
+    models: registry | type[Any],
+    mapping: Mapping[str, Visibility],
+    default: Visibility,
+) -> dict[str, dict[str, TypeRule]]:
+    # The `AuditOptions.visibility` rules of the audited models, as
+    # {actor type: {object type: rule}}, after checking that every hidden
+    # field they and the `types` rules of `mapping` and `default` name for a
+    # model's object type is an audited attribute of that model.
+    reg = _registry_of(models)
+    reg.configure()
+    rules: dict[str, dict[str, TypeRule]] = {}
+    attributes: dict[str, set[str]] = {}
+    models_of: dict[str, list[Mapper[Any]]] = {}
+    mappers = sorted(
+        (mapper for mapper in reg.mappers if issubclass(mapper.class_, Audited)),
+        key=lambda mapper: (len(mapper.class_.__mro__), mapper.class_.__qualname__),
+    )
+    for mapper in mappers:
+        cls = mapper.class_
+        object_type = object_type_for(cls)
+        audited = _audited_keys(mapper)
+        attributes.setdefault(object_type, set()).update(audited)
+        models_of.setdefault(object_type, []).append(mapper)
+        for actor_type, rule in options_of(cls).visibility.items():
+            name = str(actor_type)
+            for hidden in sorted(rule.hidden_fields):
+                if hidden not in audited:
+                    raise ValueError(
+                        f"{cls.__qualname__}.__audit__.visibility[{name!r}] "
+                        f"hides {hidden!r}, which {_not_audited(mapper, hidden)}"
+                    )
+            types = rules.setdefault(name, {})
+            mine = types.get(object_type)
+            types[object_type] = rule if mine is None else _narrow_rule(mine, rule)
+    given = [(f"mapping[{str(key)!r}]", value) for key, value in mapping.items()]
+    for where, visibility in [*given, ("default", default)]:
+        for object_type, rule in sorted(visibility.types.items()):
+            known = attributes.get(object_type)
+            if known is None:
+                continue  # not a model's type, e.g. of custom events
+            for hidden in sorted(rule.hidden_fields):
+                if hidden not in known:
+                    raise ValueError(
+                        f"by_actor_type: {where}.types[{object_type!r}] hides "
+                        f"{hidden!r}, which "
+                        f"{_not_audited(models_of[object_type][0], hidden)}"
+                    )
+    return rules
+
+
+def _audited_keys(mapper: Mapper[Any]) -> frozenset[str]:
+    # The keys an entity entry of the model can have in `data.changes`: its
+    # audited columns and its collection relationships.
+    columns = {spec.key for spec in _audited_columns(mapper)}
+    collections = {key for key, prop in mapper.relationships.items() if prop.uselist}
+    return frozenset(columns | collections)
+
+
+def _not_audited(mapper: Mapper[Any], key: str) -> str:
+    # Why `key` is not in the model's `_audited_keys`, for an error message.
+    model = mapper.class_.__qualname__
+    prop = mapper.attrs.get(key)
+    if prop is None:
+        return f"is not an attribute of {model}"
+    if key in mapper.relationships:
+        return (
+            f"is a scalar relationship of {model}; only collection "
+            "relationships are audited"
+        )
+    column = mapper.column_attrs.get(key)
+    if column is not None and isinstance(column.columns[0], Column):
+        return f'is excluded from the audit on {model} (info={{"audit": "exclude"}})'
+    return f"is not an audited column or collection relationship of {model}"
 
 
 def _effective(
