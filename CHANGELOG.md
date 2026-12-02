@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-02
+
 ### Changed
 
 - The ledger's append function checks an entry body's layout in parts, without one regular expression with groups, and accepts and refuses exactly the bodies it did: about 0.26 ms an entry instead of 1.15 ms, so one chain takes some 3,900 entries a second instead of 900. `create_ledger_tables()` replaces the function on an existing install
