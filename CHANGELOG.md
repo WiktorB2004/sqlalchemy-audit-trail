@@ -4,6 +4,7 @@
 
 ### Changed
 
+- The ledger's append function checks an entry body's layout in parts, without one regular expression with groups, and accepts and refuses exactly the bodies it did: about 0.26 ms an entry instead of 1.15 ms, so one chain takes some 3,900 entries a second instead of 900. `create_ledger_tables()` replaces the function on an existing install
 - `audit_trail.integrity.verify_bundle()` returns `VerificationReport | LedgerReport`: a ledger bundle gives a `LedgerReport`. It reads `header.json` first, so it refuses a bundle version or stream type it does not know before the layout
 - Checkpoint extension lines must read as what they say: `export_checkpoint()`, `prepare_checkpoint()` and `Checkpoint` also refuse a line that is only whitespace, has a private-use or unassigned code point or a blank-looking letter (U+115F, U+1160, U+3164, U+FFA0, U+2800), or starts with `sqlalchemy-audit-trail/` in another case. Notes signed by 0.5.0 with such lines still read and verify: `Checkpoint.from_note()` accepts every line 0.5.0 could write, and a read checkpoint can still be cosigned. The bundle specification states both rules
 - `erasure_journal()` writes version 2 of the journal's canonical form, which adds the rows without commitments (below), committed to under the new domain tag `sqlalchemy-audit-trail/erasure-journal/v2`. 0.5.0 cannot read a version 2 journal. A version 1 journal written by 0.5.0 still reads, keeps its commitment, so its checkpoint still matches, and re-applies as before. `ErasureJournal.version` tells them apart
