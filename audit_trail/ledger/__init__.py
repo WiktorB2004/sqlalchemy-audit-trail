@@ -23,6 +23,11 @@ row audit and write in the same transaction.
 - ``append`` and ``append_many`` append entries on a connection,
   ``acreate_chain``, ``aappend`` and ``aappend_many`` on an
   ``AsyncConnection``.
+- ``erase`` deletes an entry's payload through a second definer function
+  and appends its receipt, ``ledger.erased``; ``change_config`` replaces a
+  chain's config, recorded in ``ledger.config_changed``; ``aerase`` and
+  ``achange_config`` are their async forms. ``ledger_eraser_grant_statements``
+  lists the grants of an optional eraser role.
 - Every append first checks whether the database was restored, and starts
   a new incarnation with a ``ledger.incarnation_started`` entry when it
   was (see "Restore detection" in ``audit_trail.ledger._migrations``).
@@ -52,6 +57,8 @@ from audit_trail.ledger._buffer import PendingHead, add
 from audit_trail.ledger._entry import (
     CHAIN_STARTED,
     CLUSTER_CHANGED,
+    CONFIG_CHANGED,
+    ERASED,
     INCARNATION_STARTED,
     MAINTENANCE,
     NEW_CLUSTER,
@@ -63,12 +70,20 @@ from audit_trail.ledger._entry import (
     entry_leaf_hash,
     leaf_input,
 )
+from audit_trail.ledger._erase import (
+    ErasureRefusedError,
+    achange_config,
+    aerase,
+    change_config,
+    erase,
+)
 from audit_trail.ledger._migrations import (
     create_ledger_sql,
     create_ledger_statements,
     create_ledger_tables,
     drop_ledger_statements,
     drop_ledger_tables,
+    ledger_eraser_grant_statements,
     ledger_grant_statements,
 )
 from audit_trail.ledger._schema import (
@@ -84,6 +99,8 @@ __all__ = [
     "CHAIN_PATTERN",
     "CHAIN_STARTED",
     "CLUSTER_CHANGED",
+    "CONFIG_CHANGED",
+    "ERASED",
     "GROUP_PATTERN",
     "INCARNATION_STARTED",
     "MAINTENANCE",
@@ -94,18 +111,22 @@ __all__ = [
     "TYPE_PATTERN",
     "ChainConfig",
     "Entry",
+    "ErasureRefusedError",
     "Head",
     "LedgerBusyError",
     "LedgerTables",
     "PendingHead",
     "aappend",
     "aappend_many",
+    "achange_config",
     "acreate_chain",
     "add",
+    "aerase",
     "append",
     "append_many",
     "arecord_maintenance",
     "build_ledger_tables",
+    "change_config",
     "create_chain",
     "create_ledger_sql",
     "create_ledger_statements",
@@ -113,7 +134,9 @@ __all__ = [
     "drop_ledger_statements",
     "drop_ledger_tables",
     "entry_leaf_hash",
+    "erase",
     "leaf_input",
+    "ledger_eraser_grant_statements",
     "ledger_grant_statements",
     "record_maintenance",
 ]

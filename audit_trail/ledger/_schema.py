@@ -57,6 +57,17 @@ APPEND_ARGUMENTS = "text, bytea[], integer[], text[], bytea[], bytea[]"
 CREATE_CHAIN_ARGUMENTS = "text, jsonb, bytea"
 """The argument types of the create function."""
 
+ERASE_FUNCTION = "audit_ledger_erase"
+"""The definer function that erases an entry's payload and appends the receipt."""
+
+ERASE_ARGUMENTS = "text, uuid, text, bytea"
+"""The argument types of the erase function."""
+
+CHANGE_CONFIG_FUNCTION = "audit_ledger_change_config"
+"""The definer function that changes a chain's config."""
+
+CHANGE_CONFIG_ARGUMENTS = "text, jsonb, bytea"
+"""The argument types of the change-config function."""
 CLUSTER_IDENTITY_ARGUMENTS = ""
 """The argument types of the identity function: none."""
 

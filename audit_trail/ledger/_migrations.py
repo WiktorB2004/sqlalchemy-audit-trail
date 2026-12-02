@@ -95,7 +95,7 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 
 from audit_trail import _pg
 from audit_trail.integrity._commit import COMMIT_CONTEXT, SALT_LENGTH
-from audit_trail.ledger import _entry, _schema
+from audit_trail.ledger import _entry, _erase_sql, _schema
 from audit_trail.ledger._schema import LedgerTables
 
 # With the "named" paramstyle a "%" in a name is not doubled.
@@ -392,53 +392,7 @@ BEGIN
         RAISE EXCEPTION 'ledger: a chain name must match %', '@chain_pattern@'
             USING ERRCODE = '22023';
     END IF;
-    IF coalesce(
-        jsonb_typeof(p_config) <> 'object'
-        OR NOT p_config ?& ARRAY[
-            'detect_restores', 'precondition', 'protected_types', 'reason_codes'
-        ]
-        OR (SELECT count(*) FROM jsonb_object_keys(p_config)) <> 4
-        OR jsonb_typeof(p_config -> 'detect_restores') <> 'boolean'
-        OR jsonb_typeof(p_config -> 'precondition') NOT IN ('string', 'null')
-        OR jsonb_typeof(p_config -> 'protected_types') <> 'array'
-        OR jsonb_typeof(p_config -> 'reason_codes') <> 'array'
-        OR EXISTS (
-            SELECT
-            FROM jsonb_array_elements(
-                (p_config -> 'protected_types') || (p_config -> 'reason_codes')
-            ) AS x (value)
-            WHERE jsonb_typeof(x.value) <> 'string'
-        ),
-        true
-    ) THEN
-        RAISE EXCEPTION 'ledger: not a chain config' USING ERRCODE = '22023';
-    END IF;
-    -- The checks of ChainConfig, on the values (their types are checked).
-    IF coalesce(
-        EXISTS (
-            SELECT
-            FROM jsonb_array_elements_text(p_config -> 'reason_codes') AS r (value)
-            WHERE r.value !~ '@reason_code_pattern@'
-                OR lower(left(r.value, @reserved_length@)) = '@reserved_prefix@'
-        )
-        OR EXISTS (
-            SELECT
-            FROM jsonb_array_elements_text(p_config -> 'protected_types') AS t (value)
-            WHERE t.value !~ '@type_pattern@'
-        )
-        OR (
-            SELECT count(*) <> count(DISTINCT r.value)
-            FROM jsonb_array_elements_text(p_config -> 'reason_codes') AS r (value)
-        )
-        OR (
-            SELECT count(*) <> count(DISTINCT t.value)
-            FROM jsonb_array_elements_text(p_config -> 'protected_types') AS t (value)
-        )
-        OR (p_config ->> 'precondition') !~ '@precondition_pattern@',
-        false
-    ) THEN
-        RAISE EXCEPTION 'ledger: not a chain config' USING ERRCODE = '22023';
-    END IF;
+@check_config@
     IF coalesce(
         jsonb_typeof(v_body) <> 'object'
         OR v_body ->> 'type' <> '@chain_started@'
@@ -684,6 +638,59 @@ $ledger$
 """
 
 
+# The checks of a config "p_config", as ChainConfig makes them; the create
+# and change-config functions both include them.
+_CHECK_CONFIG = """
+    IF coalesce(
+        jsonb_typeof(p_config) <> 'object'
+        OR NOT p_config ?& ARRAY[
+            'detect_restores', 'precondition', 'protected_types', 'reason_codes'
+        ]
+        OR (SELECT count(*) FROM jsonb_object_keys(p_config)) <> 4
+        OR jsonb_typeof(p_config -> 'detect_restores') <> 'boolean'
+        OR jsonb_typeof(p_config -> 'precondition') NOT IN ('string', 'null')
+        OR jsonb_typeof(p_config -> 'protected_types') <> 'array'
+        OR jsonb_typeof(p_config -> 'reason_codes') <> 'array'
+        OR EXISTS (
+            SELECT
+            FROM jsonb_array_elements(
+                (p_config -> 'protected_types') || (p_config -> 'reason_codes')
+            ) AS x (value)
+            WHERE jsonb_typeof(x.value) <> 'string'
+        ),
+        true
+    ) THEN
+        RAISE EXCEPTION 'ledger: not a chain config' USING ERRCODE = '22023';
+    END IF;
+    -- The checks of ChainConfig, on the values (their types are checked).
+    IF coalesce(
+        EXISTS (
+            SELECT
+            FROM jsonb_array_elements_text(p_config -> 'reason_codes') AS r (value)
+            WHERE r.value !~ '@reason_code_pattern@'
+                OR lower(left(r.value, @reserved_length@)) = '@reserved_prefix@'
+        )
+        OR EXISTS (
+            SELECT
+            FROM jsonb_array_elements_text(p_config -> 'protected_types') AS t (value)
+            WHERE t.value !~ '@type_pattern@'
+        )
+        OR (
+            SELECT count(*) <> count(DISTINCT r.value)
+            FROM jsonb_array_elements_text(p_config -> 'reason_codes') AS r (value)
+        )
+        OR (
+            SELECT count(*) <> count(DISTINCT t.value)
+            FROM jsonb_array_elements_text(p_config -> 'protected_types') AS t (value)
+        )
+        OR (p_config ->> 'precondition') !~ '@precondition_pattern@',
+        false
+    ) THEN
+        RAISE EXCEPTION 'ledger: not a chain config' USING ERRCODE = '22023';
+    END IF;
+"""
+
+
 def _name(tables: LedgerTables, name: str) -> str:
     return f"{_PREPARER.quote_schema(tables.schema)}.{_PREPARER.quote(name)}"
 
@@ -703,6 +710,8 @@ _MARKER = re.compile("@([a-z_]+)@")
 
 def _render(template: str, tables: LedgerTables, fn: str) -> str:
     state_name = _table(tables.state)
+    # The config checks hold markers of their own, so they go in first.
+    template = template.replace("@check_config@", _CHECK_CONFIG)
     values = {
         "fn": _name(tables, fn),
         "head": _HEAD_COLUMNS,
@@ -738,6 +747,9 @@ def _render(template: str, tables: LedgerTables, fn: str) -> str:
         "commit_context": COMMIT_CONTEXT.decode(),
         "chain_started": _entry.CHAIN_STARTED,
         "first_incarnation": str(_schema.FIRST_INCARNATION),
+        "schema_literal": tables.schema.replace("'", "''"),
+        "erased": _entry.ERASED,
+        "config_changed": _entry.CONFIG_CHANGED,
     }
     # One pass, so an "@" in a substituted name is never read as a marker.
     return _MARKER.sub(lambda match: values[match.group(1)], template).strip()
@@ -756,6 +768,12 @@ _FUNCTIONS = (
     (_schema.APPEND_ENTRIES_FUNCTION, _schema.APPEND_ARGUMENTS, _APPEND_ENTRIES),
     (_schema.APPEND_FUNCTION, _schema.APPEND_ARGUMENTS, _APPEND),
     (_schema.CREATE_CHAIN_FUNCTION, _schema.CREATE_CHAIN_ARGUMENTS, _CREATE_CHAIN),
+    (_schema.ERASE_FUNCTION, _schema.ERASE_ARGUMENTS, _erase_sql.ERASE),
+    (
+        _schema.CHANGE_CONFIG_FUNCTION,
+        _schema.CHANGE_CONFIG_ARGUMENTS,
+        _erase_sql.CHANGE_CONFIG,
+    ),
     (
         _schema.CLUSTER_IDENTITY_FUNCTION,
         _schema.CLUSTER_IDENTITY_ARGUMENTS,
@@ -811,6 +829,10 @@ def create_ledger_statements(tables: LedgerTables) -> list[str]:
       the work for it and for the package's own entries;
     - ``audit_ledger_create_chain(chain, config, body)``, which
       ``create_chain`` calls;
+    - ``audit_ledger_erase(chain, entry_id, reason, body)``, which ``erase``
+      calls;
+    - ``audit_ledger_change_config(chain, config, body)``, which
+      ``change_config`` calls.
     - ``audit_ledger_cluster_identity()``, which reads the cluster identity;
     - ``audit_ledger_detect_restore(chain)``, which every append calls
       first (see "Restore detection");
@@ -866,20 +888,24 @@ def drop_ledger_statements(tables: LedgerTables) -> list[str]:
     return statements
 
 
-def ledger_grant_statements(tables: LedgerTables, role: str) -> list[str]:
+def ledger_grant_statements(
+    tables: LedgerTables, role: str, *, erase: bool = False
+) -> list[str]:
     """The grants an application role needs to append to the ledger and read it.
 
     ``USAGE`` on the schema, ``SELECT`` on the five tables and ``EXECUTE`` on
     ``audit_ledger_append``. No ``INSERT``, ``UPDATE`` or ``DELETE``: the
     role writes only through the function, so it can append new entries but
-    not change, reorder or delete existing ones. Creating a chain and
-    recording maintenance need the owner of the functions, or ``EXECUTE`` on
-    ``audit_ledger_create_chain`` or ``audit_ledger_record_maintenance``
+    not change, reorder or delete existing ones. Creating a chain, changing
+    its config or recording maintenance needs the owner of the functions, or
+    ``EXECUTE`` on ``audit_ledger_create_chain``,
+    ``audit_ledger_change_config`` or ``audit_ledger_record_maintenance``
     granted separately.
 
     The statements also revoke ``EXECUTE`` on every other ledger function
-    from the role, in case default privileges (``ALTER DEFAULT PRIVILEGES ...
-    GRANT EXECUTE ON FUNCTIONS``) granted it when the functions were created.
+    and, unless ``erase`` is set, ``audit_ledger_erase`` from the role, in
+    case default privileges (``ALTER DEFAULT PRIVILEGES ... GRANT EXECUTE ON
+    FUNCTIONS``) granted it when the functions were created.
 
     Run them as the owner of the ledger tables, after
     ``create_ledger_tables``.
@@ -887,6 +913,10 @@ def ledger_grant_statements(tables: LedgerTables, role: str) -> list[str]:
     Args:
         tables: The ledger tables.
         role: The application role.
+        erase: Also grant ``EXECUTE`` on ``audit_ledger_erase``, so that the
+            application erases itself, with no eraser role. Without it,
+            these statements revoke what ``ledger_eraser_grant_statements``
+            granted the same role.
 
     Returns:
         The statements, without trailing semicolons.
@@ -894,26 +924,75 @@ def ledger_grant_statements(tables: LedgerTables, role: str) -> list[str]:
     grantee = _PREPARER.quote(role)
     names = ", ".join(_table(table) for table in _tables(tables))
     append = _name(tables, _schema.APPEND_FUNCTION)
-    inner = _name(tables, _schema.APPEND_ENTRIES_FUNCTION)
-    create = _name(tables, _schema.CREATE_CHAIN_FUNCTION)
-    identity = _name(tables, _schema.CLUSTER_IDENTITY_FUNCTION)
-    detect = _name(tables, _schema.DETECT_RESTORE_FUNCTION)
-    maintenance = _name(tables, _schema.RECORD_MAINTENANCE_FUNCTION)
-    return [
-        f"REVOKE EXECUTE ON FUNCTION {inner}({_schema.APPEND_ARGUMENTS}) "
-        f"FROM {grantee}",
-        f"REVOKE EXECUTE ON FUNCTION {create}({_schema.CREATE_CHAIN_ARGUMENTS}) "
-        f"FROM {grantee}",
-        f"REVOKE EXECUTE ON FUNCTION {identity}({_schema.CLUSTER_IDENTITY_ARGUMENTS}) "
-        f"FROM {grantee}",
-        f"REVOKE EXECUTE ON FUNCTION {detect}({_schema.DETECT_RESTORE_ARGUMENTS}) "
-        f"FROM {grantee}",
-        f"REVOKE EXECUTE ON FUNCTION {maintenance}"
-        f"({_schema.RECORD_MAINTENANCE_ARGUMENTS}) FROM {grantee}",
+    statements = _revoke_statements(tables, grantee)
+    if not erase:
+        statements.append(_erase_privilege(tables, grantee, grant=False))
+    statements += [
         f"GRANT USAGE ON SCHEMA {_PREPARER.quote_schema(tables.schema)} TO {grantee}",
         f"GRANT SELECT ON {names} TO {grantee}",
         f"GRANT EXECUTE ON FUNCTION {append}({_schema.APPEND_ARGUMENTS}) TO {grantee}",
     ]
+    if erase:
+        statements.append(_erase_privilege(tables, grantee, grant=True))
+    return statements
+
+
+def ledger_eraser_grant_statements(tables: LedgerTables, role: str) -> list[str]:
+    """The grants of an optional eraser role, which may only erase.
+
+    ``USAGE`` on the schema, ``SELECT`` on ``audit_ledger_entry`` (``erase``
+    reads the entry's ``incarnation`` and ``seq`` for the receipt) and
+    ``EXECUTE`` on ``audit_ledger_erase``. Nothing else: the role cannot
+    append, delete payload rows itself, or change the config. Like
+    ``ledger_grant_statements``, the statements first revoke ``EXECUTE`` on
+    the other functions it must not call.
+
+    The eraser role is optional: ``ledger_grant_statements(...,
+    erase=True)`` lets the application role erase instead.
+
+    Args:
+        tables: The ledger tables.
+        role: The eraser role.
+
+    Returns:
+        The statements, without trailing semicolons.
+    """
+    grantee = _PREPARER.quote(role)
+    append = _name(tables, _schema.APPEND_FUNCTION)
+    return [
+        *_revoke_statements(tables, grantee),
+        f"REVOKE EXECUTE ON FUNCTION {append}({_schema.APPEND_ARGUMENTS}) "
+        f"FROM {grantee}",
+        f"GRANT USAGE ON SCHEMA {_PREPARER.quote_schema(tables.schema)} TO {grantee}",
+        f"GRANT SELECT ON {_table(tables.entry)} TO {grantee}",
+        _erase_privilege(tables, grantee, grant=True),
+    ]
+
+
+def _revoke_statements(tables: LedgerTables, grantee: str) -> list[str]:
+    """Revoke the functions no role but the owner calls."""
+    return [
+        f"REVOKE EXECUTE ON FUNCTION {_name(tables, function)}({arguments}) "
+        f"FROM {grantee}"
+        for function, arguments in (
+            (_schema.APPEND_ENTRIES_FUNCTION, _schema.APPEND_ARGUMENTS),
+            (_schema.CREATE_CHAIN_FUNCTION, _schema.CREATE_CHAIN_ARGUMENTS),
+            (_schema.CHANGE_CONFIG_FUNCTION, _schema.CHANGE_CONFIG_ARGUMENTS),
+            (_schema.CLUSTER_IDENTITY_FUNCTION, _schema.CLUSTER_IDENTITY_ARGUMENTS),
+            (_schema.DETECT_RESTORE_FUNCTION, _schema.DETECT_RESTORE_ARGUMENTS),
+            (
+                _schema.RECORD_MAINTENANCE_FUNCTION,
+                _schema.RECORD_MAINTENANCE_ARGUMENTS,
+            ),
+        )
+    ]
+
+
+def _erase_privilege(tables: LedgerTables, grantee: str, *, grant: bool) -> str:
+    erase = f"{_name(tables, _schema.ERASE_FUNCTION)}({_schema.ERASE_ARGUMENTS})"
+    if grant:
+        return f"GRANT EXECUTE ON FUNCTION {erase} TO {grantee}"
+    return f"REVOKE EXECUTE ON FUNCTION {erase} FROM {grantee}"
 
 
 def create_ledger_sql(tables: LedgerTables) -> str:
