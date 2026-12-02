@@ -23,6 +23,12 @@ row audit and write in the same transaction.
 - ``append`` and ``append_many`` append entries on a connection,
   ``acreate_chain``, ``aappend`` and ``aappend_many`` on an
   ``AsyncConnection``.
+- Every append first checks whether the database was restored, and starts
+  a new incarnation with a ``ledger.incarnation_started`` entry when it
+  was (see "Restore detection" in ``audit_trail.ledger._migrations``).
+  ``record_maintenance`` and ``arecord_maintenance`` append
+  ``ledger.maintenance`` with a reason code, to explain an incarnation
+  that planned work started.
 
 The entry body, the leaf input and the tree are described in
 ``audit_trail.ledger._entry``. Types and reason codes starting with
@@ -38,11 +44,19 @@ from audit_trail.ledger._append import (
     acreate_chain,
     append,
     append_many,
+    arecord_maintenance,
     create_chain,
+    record_maintenance,
 )
 from audit_trail.ledger._buffer import PendingHead, add
 from audit_trail.ledger._entry import (
     CHAIN_STARTED,
+    CLUSTER_CHANGED,
+    INCARNATION_STARTED,
+    MAINTENANCE,
+    NEW_CLUSTER,
+    NEW_TIMELINE,
+    RECREATED,
     ChainConfig,
     Entry,
     Head,
@@ -69,8 +83,14 @@ from audit_trail.ledger._schema import (
 __all__ = [
     "CHAIN_PATTERN",
     "CHAIN_STARTED",
+    "CLUSTER_CHANGED",
     "GROUP_PATTERN",
+    "INCARNATION_STARTED",
+    "MAINTENANCE",
+    "NEW_CLUSTER",
+    "NEW_TIMELINE",
     "REASON_CODE_PATTERN",
+    "RECREATED",
     "TYPE_PATTERN",
     "ChainConfig",
     "Entry",
@@ -84,6 +104,7 @@ __all__ = [
     "add",
     "append",
     "append_many",
+    "arecord_maintenance",
     "build_ledger_tables",
     "create_chain",
     "create_ledger_sql",
@@ -94,4 +115,5 @@ __all__ = [
     "entry_leaf_hash",
     "leaf_input",
     "ledger_grant_statements",
+    "record_maintenance",
 ]

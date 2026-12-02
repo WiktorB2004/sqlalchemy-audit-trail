@@ -6,10 +6,11 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, Row, TextClause, text
 from sqlalchemy.exc import DBAPIError
 
 from audit_trail import _pg
+from audit_trail.integrity._canonical import canonical
 from audit_trail.ledger import _entry, _migrations, _schema
 from audit_trail.ledger._entry import ChainConfig, Entry, Head
 from audit_trail.ledger._schema import LedgerTables
@@ -136,6 +137,14 @@ def append_many(
     their leaves and the new roots, and stores the entries, their payloads
     and the subtree nodes they close.
 
+    With the chain's ``detect_restores`` on, the function first compares
+    the stored cluster identity with the observed one, under the lock, and
+    when the database was restored starts a new incarnation: it appends
+    ``ledger.incarnation_started`` before the entries, which then go into
+    the new incarnation (``ledger.cluster_changed`` after a ``pg_upgrade``).
+    That entry gets no head here; the heads returned are the entries'. See
+    "Restore detection" in ``audit_trail.ledger._migrations`` for the rules.
+
     The lock is held until the transaction ends, so append last, just before
     commit. The heads are provisional until then: a rollback frees their
     numbers. An empty ``entries`` touches nothing and takes no lock.
@@ -192,18 +201,108 @@ def append_many(
         "values": [row.value for _index, row in payload],
     }
     with _lock_timeout(connection, lock_timeout):
-        try:
-            rows = connection.execute(statement, parameters).all()
-        except DBAPIError as exc:
-            if _pg.is_sqlstate(exc, _pg.LOCK_NOT_AVAILABLE):
-                raise LedgerBusyError(
-                    f"ledger chain {chain!r} is busy: its lock was not granted "
-                    "within lock_timeout"
-                ) from exc
-            if _pg.is_sqlstate(exc, _NO_DATA_FOUND):
-                raise ValueError(f"there is no ledger chain named {chain!r}") from exc
-            raise
+        rows = _call(connection, chain, statement, parameters)
     return [_head(row) for row in rows]
+
+
+def record_maintenance(
+    connection: Connection,
+    tables: LedgerTables,
+    chain: str,
+    reason: str,
+    *,
+    actor: str | None = None,
+    lock_timeout: str | None = None,
+) -> Head:
+    """Append ``ledger.maintenance``, explaining the chain's incarnation.
+
+    A restore the append function detects starts a new incarnation with a
+    ``ledger.incarnation_started`` entry. Planned work can look the same
+    from inside the database: a dump-and-restore upgrade, a switchover. After
+    it, record the reason, so that a verifier can tell it from an
+    unexplained incarnation. The entry's attributes are ``{"incarnation":
+    n, "reason": reason}``: ``n`` is the chain's incarnation after the
+    append's own restore detection, so a restore detected by this call is
+    the one it explains.
+
+    Runs in the connection's current transaction, under the chain's lock,
+    as ``append_many`` does; the caller commits. It calls
+    ``audit_ledger_record_maintenance``, which by default only the owner of
+    the ledger functions may execute.
+
+    Args:
+        connection: Connection to run on.
+        tables: The ledger tables.
+        chain: The chain's name.
+        reason: The host's reason code (``REASON_CODE_PATTERN``, not
+            starting with ``ledger.``); no free text.
+        actor: The ``actor`` of the entry.
+        lock_timeout: The ``lock_timeout`` for the call; ``None`` keeps the
+            transaction's.
+
+    Returns:
+        The head after the entry.
+
+    Raises:
+        LedgerBusyError: The lock was not granted within ``lock_timeout``.
+        ValueError: The chain name or the reason code is refused, the
+            connection is in ``AUTOCOMMIT``, or there is no such chain (the
+            transaction is then aborted).
+        TypeError: ``actor`` is not a ``str`` or ``None``.
+    """
+    _schema.check_chain(chain)
+    _schema.check_reason_code(reason)
+    if actor is not None:
+        if not isinstance(actor, str):
+            raise TypeError("actor must be a str or None")
+        canonical(actor)  # refuses what has no canonical encoding
+    _pg.check_transactional(connection, "record_maintenance")
+    function = _migrations.function_name(tables, _schema.RECORD_MAINTENANCE_FUNCTION)
+    statement = text(
+        "SELECT incarnation, seq, leaf_hash, size, root FROM "
+        f"{function}(CAST(:chain AS text), CAST(:reason AS text), "
+        "CAST(:actor AS text))"
+    )
+    parameters = {"chain": chain, "reason": reason, "actor": actor}
+    with _lock_timeout(connection, lock_timeout):
+        rows = _call(connection, chain, statement, parameters)
+    return _head(rows[0])
+
+
+async def arecord_maintenance(
+    connection: AsyncConnection,
+    tables: LedgerTables,
+    chain: str,
+    reason: str,
+    *,
+    actor: str | None = None,
+    lock_timeout: str | None = None,
+) -> Head:
+    """Async ``record_maintenance``, on an ``AsyncConnection``; the same arguments."""
+    return await connection.run_sync(
+        lambda sync_conn: record_maintenance(
+            sync_conn, tables, chain, reason, actor=actor, lock_timeout=lock_timeout
+        )
+    )
+
+
+def _call(
+    connection: Connection,
+    chain: str,
+    statement: TextClause,
+    parameters: dict[str, Any],
+) -> Sequence[Row[Any]]:
+    try:
+        return connection.execute(statement, parameters).all()
+    except DBAPIError as exc:
+        if _pg.is_sqlstate(exc, _pg.LOCK_NOT_AVAILABLE):
+            raise LedgerBusyError(
+                f"ledger chain {chain!r} is busy: its lock was not granted "
+                "within lock_timeout"
+            ) from exc
+        if _pg.is_sqlstate(exc, _NO_DATA_FOUND):
+            raise ValueError(f"there is no ledger chain named {chain!r}") from exc
+        raise
 
 
 async def acreate_chain(

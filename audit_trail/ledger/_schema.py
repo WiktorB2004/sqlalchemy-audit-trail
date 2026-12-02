@@ -41,11 +41,30 @@ reserved ``ledger.`` types."""
 CREATE_CHAIN_FUNCTION = "audit_ledger_create_chain"
 """The definer function that creates a chain and appends its first entry."""
 
+CLUSTER_IDENTITY_FUNCTION = "audit_ledger_cluster_identity"
+"""The definer function that reads the cluster identity the state row keeps."""
+
+DETECT_RESTORE_FUNCTION = "audit_ledger_detect_restore"
+"""The definer function that compares the stored identity with the observed
+one, under the chain's lock, before every append."""
+
+RECORD_MAINTENANCE_FUNCTION = "audit_ledger_record_maintenance"
+"""The definer function that appends ``ledger.maintenance``."""
+
 APPEND_ARGUMENTS = "text, bytea[], integer[], text[], bytea[], bytea[]"
 """The argument types of both append functions, as ``GRANT`` names them."""
 
 CREATE_CHAIN_ARGUMENTS = "text, jsonb, bytea"
 """The argument types of the create function."""
+
+CLUSTER_IDENTITY_ARGUMENTS = ""
+"""The argument types of the identity function: none."""
+
+DETECT_RESTORE_ARGUMENTS = "text"
+"""The argument types of the detect function."""
+
+RECORD_MAINTENANCE_ARGUMENTS = "text, text, text"
+"""The argument types of the maintenance function."""
 
 FIRST_INCARNATION = 1
 """The incarnation a new chain starts in."""

@@ -69,6 +69,9 @@ jobs:
       AUDIT_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/postgres
       AUDIT_TEST_EXPECT_PG: ${{ matrix.postgres }}
       AUDIT_TEST_EXPECT_SA: ${{ matrix.sqlalchemy }}
+      # The ledger's pg_upgrade check pulls an image holding both versions;
+      # one job runs it.
+      AUDIT_TEST_PG_UPGRADE: ${{ matrix.python == '3.12' && matrix.postgres == '18' && matrix.sqlalchemy == '2.1' && '14-to-18' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
