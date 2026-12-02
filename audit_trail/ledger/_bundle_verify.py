@@ -12,7 +12,9 @@ which the bundle carries), ``NODE_MISMATCH``, ``ROOT_MISMATCH`` and
 ``STATE_MISMATCH`` (nodes and state are rebuilt from the leaves) and
 ``CONFIG_MISMATCH``. A bundle is tied to the real chain by trusted
 checkpoints instead: a checkpoint names a size and a root, and matches when
-the bundle's tree has that root at that size. Memory grows with the scope:
+the bundle's tree has that root at that size. The consistency proofs
+between the checkpoints of ``checkpoints.jsonl`` are checked too, so that a
+bundle can be kept as a record of them. Memory grows with the scope:
 the run keeps every node the entries close, 64 bytes an entry, to serve the
 proofs of checkpoints.
 """
@@ -398,6 +400,38 @@ class _Listed:
     report: bool
 
 
+@dataclass(frozen=True)
+class _CheckpointLine:
+    """A line of ``checkpoints.jsonl``: its checkpoint, and its proof as
+    ``(the number of the line it starts from, path)``."""
+
+    checkpoint: LedgerCheckpoint
+    proof: tuple[int, tuple[bytes, ...]] | None
+
+
+def _line_proof(
+    record: Mapping[str, Any], where: object
+) -> tuple[int, tuple[bytes, ...]] | None:
+    if "proof" not in record:
+        raise BundleError(f"{where}: no proof")
+    value = record["proof"]
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"from", "path"}:
+        raise BundleError(f"{where}: the proof is not null or a from and a path")
+    origin = _int(value, "from", where)
+    path = value["path"]
+    if not isinstance(path, list):
+        raise BundleError(f"{where}: the proof's path is not a list")
+    hashes = []
+    for item in path:
+        digest = decode_canonical(item) if isinstance(item, str) else None
+        if digest is None or len(digest) != _merkle.HASH_SIZE:
+            raise BundleError(f"{where}: the proof's path holds a non-hash")
+        hashes.append(digest)
+    return origin, tuple(hashes)
+
+
 class _Run:
     """One check of one ledger bundle."""
 
@@ -417,7 +451,7 @@ class _Run:
         start = header.first - 1
         nodes = _Nodes(self._nodes(start), start)
         context, records = self._context()
-        listed = self._listed()
+        listed, lines = self._listed()
         frontier = self._frontier(nodes, start)
         checker = _Checker(
             header.chain,
@@ -444,6 +478,7 @@ class _Run:
             checker.config_seq,
         )
         checker.finish()
+        self._line_proofs(checker, lines)
         anchored = self._anchor(checker, nodes, context, listed, header, start)
         self._keys(reader.json(KEYS))
         for name in reader.hosts:
@@ -527,11 +562,13 @@ class _Run:
             records[entry.seq] = record
         return entries, records
 
-    def _listed(self) -> list[_Listed]:
+    def _listed(self) -> tuple[list[_Listed], list[_CheckpointLine]]:
         """The trusted checkpoints: those given, then each of the bundle's
-        that a key the verifier knows signed."""
+        that a key the verifier knows signed; and every line of
+        ``checkpoints.jsonl``."""
         verifier = self.options.verifier
         listed = [_Listed(c, True, True) for c in self.options.checkpoints]
+        lines: list[_CheckpointLine] = []
         for number, record in self.reader.lines(CHECKPOINTS):
             where = _Line(CHECKPOINTS, number)
             if record.get("source") not in ("given", "chain"):
@@ -540,9 +577,41 @@ class _Run:
             checkpoint = _checkpoint(_text(record, "note", where))
             if checkpoint is None:
                 raise BundleError(f"{where}: not a ledger checkpoint")
+            lines.append(_CheckpointLine(checkpoint, _line_proof(record, where)))
             if any(verifier.key_algorithm(s.key_id) for s in checkpoint.signatures):
                 listed.append(_Listed(checkpoint, False, True))
-        return listed
+        for number, line in enumerate(lines):
+            if line.proof is None:
+                continue
+            origin = line.proof[0]
+            if (
+                not 0 <= origin < len(lines)
+                or lines[origin].checkpoint.size >= line.checkpoint.size
+            ):
+                raise BundleError(
+                    f"{_Line(CHECKPOINTS, number + 1)}: the proof is not from "
+                    "another line of a smaller size"
+                )
+        return listed, lines
+
+    def _line_proofs(self, checker: _Checker, lines: list[_CheckpointLine]) -> None:
+        """Check the consistency proofs between the lines of
+        ``checkpoints.jsonl``: a proof that does not lead from the root of
+        the line it names to its own fails with ``CHAIN_MISMATCH``."""
+        for line in lines:
+            if line.proof is None:
+                continue
+            origin, path = line.proof
+            old, new = lines[origin].checkpoint, line.checkpoint
+            if not _merkle.verify_consistency(
+                old.size, new.size, old.root, new.root, list(path)
+            ):
+                checker.fail(
+                    LedgerFailure.CHAIN_MISMATCH,
+                    f"the consistency proof of the checkpoint of size {new.size} "
+                    f"from the one of size {old.size} in {CHECKPOINTS} does not hold",
+                    seq=new.size,
+                )
 
     def _frontier(self, nodes: _Nodes, start: int) -> _merkle.Frontier:
         try:

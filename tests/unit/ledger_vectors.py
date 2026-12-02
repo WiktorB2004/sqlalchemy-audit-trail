@@ -283,6 +283,30 @@ def needed(build: Callable[[Callable[[int, int], bytes]], object]) -> set[Positi
     return asked
 
 
+def checkpoint_lines(
+    built: Chain, listed: list[tuple[str, int | None, LedgerCheckpoint]]
+) -> list[dict[str, Any]]:
+    """The lines of ``checkpoints.jsonl``: each checkpoint whose root is the
+    chain's at its size gets the consistency proof from the first line of
+    the next smaller such size."""
+    size = len(built.entries)
+    first: dict[int, int] = {}
+    for number, (_s, _q, c) in enumerate(listed):
+        if 1 <= c.size <= size and built.root(c.size) == c.root:
+            first.setdefault(c.size, number)
+    sizes = sorted(first)
+    previous = dict(zip(sizes[1:], sizes, strict=False))
+    out = []
+    for source, seq, c in listed:
+        old = previous.get(c.size)
+        proof = None
+        if old is not None and built.root(c.size) == c.root:
+            path = _merkle.consistency_proof(old, c.size, built.get)
+            proof = {"from": first[old], "path": [b64(h) for h in path]}
+        out.append({"source": source, "seq": seq, "note": c.to_note(), "proof": proof})
+    return out
+
+
 def entries_of(
     built: Chain,
     *,
@@ -370,9 +394,7 @@ def entries_of(
             {"level": level, "index": index, "hash": b64(built.nodes[level, index])}
             for level, index in nodes
         ),
-        "checkpoints.jsonl": lines(
-            {"source": s, "seq": q, "note": c.to_note()} for s, q, c in listed
-        ),
+        "checkpoints.jsonl": lines(checkpoint_lines(built, listed)),
         "keys.json": canonical({"key_ids": key_ids, "history": None}),
     }
     found.update(hosts)
@@ -566,6 +588,31 @@ def vectors() -> list[Vector]:
             )
         ),
         [N.UNANCHORED_TAIL],
+    )
+    both = [
+        ("given", None, chain.checkpoint(4)),
+        ("given", None, chain.checkpoint(6)),
+    ]
+    proved = entries_of(chain, listed=both)
+    add(
+        "checkpoint-proofs",
+        "VALID: two checkpoints in checkpoints.jsonl, the one of size 6 with "
+        "the consistency proof from the one of size 4",
+        bundle(proved),
+    )
+
+    def broken(found: dict[str, bytes]) -> dict[str, bytes]:
+        records = [json.loads(line) for line in found["checkpoints.jsonl"].splitlines()]
+        records[1]["proof"]["path"][0] = b64(bytes(32))
+        return {**found, "checkpoints.jsonl": lines(records)}
+
+    add(
+        "checkpoint-proof-mismatch",
+        "CHAIN_MISMATCH: the consistency proof from the checkpoint of size 4 to "
+        "the one of size 6 in checkpoints.jsonl does not hold; both checkpoints "
+        "still match the entries",
+        bundle(broken(proved)),
+        [F.CHAIN_MISMATCH],
     )
     add(
         "manifest-sha256",

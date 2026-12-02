@@ -112,6 +112,19 @@ A checkpoint is a [C2SP tlog-checkpoint](https://c2sp.org/tlog-checkpoint) carri
 
 A note's signatures are checked as the bundle format spec says ([signed notes](bundle-v1.md#signed-notes)), and each key against its window in a key history at the checkpoint's size.
 
+### Restore kits
+
+A **restore kit** keeps together what [`record_restore`](#restores) needs of one checkpoint and the restored database may have lost: the signed note, its journal and consistency proofs taken while the nodes existed. The host keeps it off the database, next to the backups; `prepare_checkpoint` and `record_checkpoint` return the proof from the newest `ledger.checkpoint` entry at or below the checkpoint's size, or from a size the host gives. Its text is JSON, written as `canonical` JSON, with exactly these members:
+
+| Member | Value |
+|---|---|
+| `checkpoint` | The signed checkpoint note |
+| `journal` | The members of the canonical form of the [journal](#erasure-journals) the note's journal line commits to, or `null` when it has none |
+| `proof` | The steps, in order: `{"new_root": base64, "new_size": integer, "old_root": base64, "old_size": integer, "path": [base64, ...]}`, each hash of 32 bytes |
+| `v` | `1` |
+
+A kit is well formed when the journal is present exactly when the note has a journal line, is of the note's chain and size, and has the commitment the line states; and the steps go up from a size of at least 1, each starts at the size and root where the one before ends, its path is an RFC 9162 consistency proof between its own two roots, and the last ends at the note's size and root. Nothing in a kit is trusted for being there: `record_restore` checks the note's signatures, and the steps from the restored tree's root at the first `old_size` to the note's root, as [restores](#restores) say; the roots between are anchored only through the proofs.
+
 ## Erasure journals
 
 The journal of size `n` lists every `ledger.erased` receipt with a `seq` up to `n`, all incarnations together. Its canonical form is
@@ -243,7 +256,9 @@ When the start is above 0: the hashes of the tree of the start's size that the c
 
 ### `checkpoints.jsonl`
 
-One checkpoint per line: `source`, `"given"` or `"chain"`; `seq`, the `seq` of the `ledger.checkpoint` entry that recorded it, or `null`; `note`, the checkpoint note. A writer includes the checkpoints it was given, the newest `ledger.checkpoint` entry up to the start, and the `ledger.checkpoint` entries after `last` of a size up to `last`. `source` and `seq` are informative.
+One checkpoint per line: `source`, `"given"` or `"chain"`; `seq`, the `seq` of the `ledger.checkpoint` entry that recorded it, or `null`; `note`, the checkpoint note; `proof`, `null` or `{"from": integer, "path": [base64 of 32 bytes, ...]}`. A writer includes the checkpoints it was given, the newest `ledger.checkpoint` entry up to the start, and the `ledger.checkpoint` entries after `last` of a size up to `last`. `source` and `seq` are informative.
+
+A `proof` links the line to another: `from` is the 0-based number of a line of `checkpoints.jsonl` whose checkpoint's size is below this line's, and `path` the RFC 9162 consistency proof from that checkpoint's size and root to this one's. A writer computes them from the chain's stored tree: of the lines whose checkpoint's root is the tree's root at its size, each gets the proof from the first such line of the next smaller size, and the others, those of the smallest such size among them, get `null`; so do the lines whose root is not the tree's. The proofs make a bundle a record of the [restore kits](#restore-kits)' proofs between its checkpoints.
 
 ### The host-files digest
 
@@ -263,7 +278,7 @@ A ledger bundle is malformed, an error and not a report, when it is malformed as
 - an entry record has a field of the wrong type, a payload whose groups are not distinct and sorted, or `entries.jsonl` is not in increasing `seq` order inside the scope; `context.jsonl` is not in increasing `seq` order; a context entry in scope is not its line in `entries.jsonl`;
 - a node is not at a position entirely before the start, is not 32 bytes, or comes twice;
 - when the start is above 0, `nodes.jsonl` lacks a node of the start's frontier, or `context.jsonl` lacks the entry at the start;
-- a checkpoint record has another `source`, a `seq` that is not an integer or `null`, or a note that is not a ledger checkpoint.
+- a checkpoint record has another `source`, a `seq` that is not an integer or `null`, or a note that is not a ledger checkpoint; or it has no `proof`, or a `proof` that is neither `null` nor an object of exactly an integer `from`, the number of another line whose checkpoint's size is below its own, and a `path` of 32-byte hashes.
 
 ### Verifying a ledger bundle
 
@@ -283,6 +298,8 @@ The inputs are those of an audit bundle but retention and the system severity: t
     - and the incarnation of the origin must be that of the entry at its size, when the bundle holds it. A root or incarnation that does not match: `CHAIN_MISMATCH` (`seq`).
 
     A checkpoint that passes **matches**. The report is `ANCHORED` when one matches. When the last entry read is after the largest size that matched, note `UNANCHORED_TAIL` (`seq`: one after that size, `count`: the entries after it).
+
+    Every `proof` of `checkpoints.jsonl`, of a trusted checkpoint or not, MUST lead from the root of the line it names to the root of its own line by RFC 9162, section 2.1.4.2; otherwise fail with `CHAIN_MISMATCH` (`seq`: the size of its own line).
 6. Check `keys.json` and [the manifest](bundle-v1.md#the-manifest-and-its-anchors) as an audit bundle's (`MANIFEST_MISMATCH`, `BAD_SIGNATURE`, `KEY_NOT_VALID`, `KEY_COMPROMISED`). The host files are anchored by a trusted signature of the manifest, by the manifest hash given, or by the log: a `ledger.bundle_manifest` entry in scope whose digest is the [host-files digest](#the-host-files-digest) of the host files read, at a `seq` up to the largest size a trusted checkpoint matched. Otherwise each host file is noted `UNANCHORED`.
 
 The report has `status` (`FAILED` with any failure, else `VALID_WITH_NOTES` with any note, else `VALID`), `anchor`, `verified_to` (the `seq` of the last entry read), `failures` and `notes`. The reference verifier also returns the head of the entries read and `since`, the start when it is above 0.
@@ -313,6 +330,8 @@ Most vectors are built from one chain: `ledger.chain_started`, two notes with pa
 | `valid` | `VALID`, `ANCHORED`: the whole chain, a checkpoint of its last entry given, the host file anchored by the log |
 | `valid-range` | `VALID`: entries 3 to 6, from the frontier of size 2 and the context entries |
 | `recorded-checkpoint-before-scope` | `ANCHORED`, `UNANCHORED_TAIL`: entry 6 alone, anchored by the checkpoint recorded at 5, of size 4, by a consistency proof from `nodes.jsonl` |
+| `checkpoint-proofs` | `VALID`: two checkpoints in `checkpoints.jsonl`, the one of size 6 with the consistency proof from the one of size 4 |
+| `checkpoint-proof-mismatch` | `CHAIN_MISMATCH`: that proof altered; both checkpoints still match |
 | `manifest-sha256` | `VALID`: another host file, anchored by the manifest hash given |
 | `manifest-signed` | `VALID`: another host file, under a manifest a trusted key signed |
 | `manifest-mismatch` | `MANIFEST_MISMATCH`, `UNANCHORED`: the host file changed after the manifest |

@@ -29,7 +29,10 @@ the ledger's own entries, specified in ``docs/spec/ledger-v1.md``:
 ``checkpoints.jsonl``
     The checkpoints given, and those recorded outside the scope that a
     verifier can use: the newest at or before the entry before the scope,
-    and those after it of a size in scope.
+    and those after it of a size in scope. Each whose root is the chain's
+    at its size carries the consistency proof, from the stored nodes, from
+    the next smaller such size listed: the proofs a ``RestoreKit`` needs,
+    which a verifier checks.
 ``keys.json``, ``host/<name>``, ``manifest.note``
     As in an audit bundle.
 
@@ -45,6 +48,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, BinaryIO
 
@@ -95,7 +99,7 @@ from audit_trail.ledger._read import (
     reading,
 )
 from audit_trail.ledger._schema import LedgerTables
-from audit_trail.ledger._tree import Position, frontier_positions, span
+from audit_trail.ledger._tree import Position, frontier_positions, span, tree_root
 from audit_trail.ledger._verify import StoredEntry
 from audit_trail.ledger._verify_db import DEFAULT_CHUNK_ROWS
 
@@ -405,13 +409,21 @@ def _export(conn: Connection, job: _Job, handle: IO[bytes]) -> LedgerBundleResul
         with bundle.entry(CONTEXT) as out:
             for entry in context:
                 out.line(entry_record(entry))
+        proofs = _checkpoint_proofs(conn, job, listed, size, own)
         nodes = _nodes(conn, job, start, context, below, seen.below, own)
         with bundle.entry(NODES) as out:
             for (level, index), digest in nodes:
                 out.line({"level": level, "index": index, "hash": b64(digest)})
         with bundle.entry(CHECKPOINTS) as out:
-            for kind, seq, checkpoint in listed:
-                out.line({"source": kind, "seq": seq, "note": checkpoint.to_note()})
+            for (kind, seq, checkpoint), proof in zip(listed, proofs, strict=True):
+                out.line(
+                    {
+                        "source": kind,
+                        "seq": seq,
+                        "note": checkpoint.to_note(),
+                        "proof": proof,
+                    }
+                )
         if job.signer is not None:
             seen.key_ids.add(job.signer.key_id)
         windows = None if job.key_history is None else job.key_history
@@ -521,6 +533,59 @@ def _listed_checkpoints(
         if checkpoint is not None and (entry.seq <= start or checkpoint.size <= last):
             listed.append(("chain", entry.seq, checkpoint))
     return listed
+
+
+def _checkpoint_proofs(
+    conn: Connection,
+    job: _Job,
+    listed: list[tuple[str, int | None, LedgerCheckpoint]],
+    size: int,
+    own: bool,
+) -> list[dict[str, Any] | None]:
+    """The ``proof`` of each line of ``checkpoints.jsonl``.
+
+    Of the checkpoints whose root is the stored tree's at their size, each
+    but those of the smallest size gets the consistency proof from the next
+    smaller size, ``{"from": <the first line of that size>, "path": [...]}``;
+    the others ``None``.
+    """
+    proofs: list[dict[str, Any] | None] = [None] * len(listed)
+    sizes = {c.size for _s, _q, c in listed if 1 <= c.size <= size}
+    if len(sizes) < 2:
+        return proofs
+    with reading(conn, own):
+        wanted = {p for s in sizes for p in frontier_positions(s)}
+        stored = read_positions(conn, job.tables, job.chain, wanted)
+        roots = {
+            s: tree_root(lambda level, index: stored[level, index], s)
+            for s in sizes
+            if all(p in stored for p in frontier_positions(s))
+        }
+        first: dict[int, int] = {}
+        for number, (_s, _q, checkpoint) in enumerate(listed):
+            root = roots.get(checkpoint.size)
+            if root is not None and root == checkpoint.root:
+                first.setdefault(checkpoint.size, number)
+        steps = list(pairwise(sorted(first)))
+        asked = {
+            p
+            for old, new in steps
+            for p in needed(partial(_merkle.consistency_proof, old, new))
+        }
+        stored = read_positions(conn, job.tables, job.chain, asked)
+    paths = {
+        new: _merkle.consistency_proof(old, new, lambda lv, ix: stored[lv, ix])
+        for old, new in steps
+    }
+    previous = {new: old for old, new in steps}
+    for number, (_s, _q, checkpoint) in enumerate(listed):
+        old = previous.get(checkpoint.size)
+        if old is not None and roots[checkpoint.size] == checkpoint.root:
+            proofs[number] = {
+                "from": first[old],
+                "path": [b64(h) for h in paths[checkpoint.size]],
+            }
+    return proofs
 
 
 def _context(

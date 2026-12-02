@@ -18,6 +18,7 @@ import os
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from typing import Any, NoReturn
 
 import pytest
@@ -439,3 +440,106 @@ def test_record_a_promotion_that_lost_entries(image: str) -> None:
         with connected(url_for(primary, 5433, "test")) as standby:
             wait_for(standby, "SELECT pg_is_in_recovery()", False)
             record_and_check(standby, kept, "new_timeline")
+
+
+def checkpoint(engine: Engine) -> ledger.RecordedCheckpoint:
+    """Prepare, sign and record a checkpoint committing to its journal."""
+    with engine.connect() as conn:
+        prepared = ledger.prepare_checkpoint(
+            conn,
+            TABLES,
+            CHAIN,
+            origin="audit.example.org/ledger",
+            verify={},
+            journal=True,
+        )
+    note = prepared.checkpoint.signed([SIGNER]).to_note()
+    with engine.begin() as conn:
+        recorded = ledger.record_checkpoint(
+            conn, TABLES, CHAIN, note, verifier=KEYS, key_history=HISTORY
+        )
+    assert recorded.kit == prepared.kit(note)
+    return recorded
+
+
+def test_a_restore_kit_proves_what_a_restore_between_checkpoints_lost(
+    image: str, tmp_path: Path
+) -> None:
+    """Checkpoint A, a backup, erasures, checkpoint B with its kit kept off
+    the database; then the backup, between A and B, restored. B's kit
+    carries the proof from A, so the lost erasures are applied again; its
+    note and journal alone would leave them unproven."""
+    payload = TABLES.payload
+    with postgres(image) as source:
+        with connected(source.get_connection_url()) as engine:
+            build_with_payload(engine)
+            first = checkpoint(engine)
+            assert (first.checkpoint.size, first.seq, first.proof) == (5, 6, None)
+            run(source, "pg_dump -U test -Fc -f /tmp/full.dump test")
+            entry = TABLES.entry
+            with engine.begin() as conn:
+                for seq in (2, 3):
+                    target = conn.execute(
+                        select(entry.c.entry_id).where(entry.c.seq == seq)
+                    ).scalar_one()
+                    ledger.erase(conn, TABLES, CHAIN, target, "RETENTION")
+                ledger.append(conn, TABLES, CHAIN, Entry("note.added"))
+            second = checkpoint(engine)
+            assert (second.checkpoint.size, second.seq) == (9, 10)
+            assert second.proof is not None
+            assert (second.proof.old_size, second.proof.new_size) == (5, 9)
+            assert second.proof.verify(first.checkpoint.root, second.checkpoint.root)
+            kept = tmp_path / "box-1-i1-9.kit.json"
+            kept.write_text(second.kit.to_json(), encoding="utf-8")
+        run(
+            source,
+            "psql -U test -d test -c 'CREATE DATABASE restored'\n"
+            "pg_restore -U test -d restored /tmp/full.dump",
+        )
+        with connected(url_for(source, 5432, "restored")) as engine:
+            with engine.connect() as conn:
+                assert set(conn.execute(select(payload.c.seq)).scalars()) == {
+                    2,
+                    3,
+                    4,
+                    5,
+                }
+            with engine.begin() as conn:
+                ledger.append(conn, TABLES, CHAIN, Entry("note.added"))
+            kit = ledger.RestoreKit.from_json(kept.read_text(encoding="utf-8"))
+            # The note and the journal without the proof prove nothing above
+            # the restored size: the erasures would stay undone.
+            with engine.connect() as conn:
+                without = ledger.record_restore(
+                    conn,
+                    TABLES,
+                    CHAIN,
+                    kit.checkpoint,
+                    journal=kit.journal,
+                    verifier=KEYS,
+                    key_history=HISTORY,
+                )
+                assert without.proven_size == 0
+                assert [e.seq for e in without.unproven] == [2, 3]
+                conn.rollback()
+            with engine.begin() as conn:
+                recorded = ledger.record_restore(
+                    conn,
+                    TABLES,
+                    CHAIN,
+                    kit=kept.read_text(encoding="utf-8"),
+                    verifier=KEYS,
+                    key_history=HISTORY,
+                )
+            assert (recorded.seq, recorded.incarnation) == (9, 2)
+            assert (recorded.restored_size, recorded.lost) == (6, (7, 9))
+            assert recorded.proven_size == 5
+            assert [e.seq for e in recorded.reapplied] == [2, 3]
+            assert recorded.unproven == ()
+            with engine.connect() as conn:
+                assert set(conn.execute(select(payload.c.seq)).scalars()) == {4, 5}
+                report = ledger.verify(
+                    conn, TABLES, CHAIN, verifier=KEYS, key_history=HISTORY
+                )
+            assert not report.failures, report.failures
+            assert {n.kind for n in report.notes} == {ledger.LedgerNote.ERASED}
