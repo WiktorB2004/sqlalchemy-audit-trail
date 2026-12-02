@@ -6,6 +6,10 @@
 
 - Checkpoint extension lines must read as what they say: `export_checkpoint()`, `prepare_checkpoint()` and `Checkpoint` also refuse a line that is only whitespace, has a private-use or unassigned code point or a blank-looking letter (U+115F, U+1160, U+3164, U+FFA0, U+2800), or starts with `sqlalchemy-audit-trail/` in another case. Notes signed by 0.5.0 with such lines still read and verify: `Checkpoint.from_note()` accepts every line 0.5.0 could write, and a read checkpoint can still be cosigned. The bundle specification states both rules
 
+### Added
+
+- RFC 9162 Merkle inclusion and consistency proofs, internal for now (`audit_trail.integrity._merkle`), for the coming ledger: proofs built from stored complete-subtree nodes (node `(level, index)` is the tree hash of leaves `[index * 2**level, (index + 1) * 2**level)`, level 0 the leaf hash) in O(log n) lookups, their verification, and a frontier of the complete subtrees of a tree with a byte encoding a SQL function can store. Test vectors under `docs/spec/vectors/merkle/`, cross-checked against `github.com/transparency-dev/merkle` by `tools/crosscheck/merkle.go`. Integrity's Merkle roots are unchanged
+
 ## 0.5.0 - 2026-12-01
 
 ### Changed
