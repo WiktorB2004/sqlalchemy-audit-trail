@@ -80,6 +80,54 @@ BODY_KEYS: tuple[str, ...] = (
 CHAIN_STARTED = "ledger.chain_started"
 """The type of a chain's first entry, which holds the chain's config."""
 
+ERASED = "ledger.erased"
+"""The type of an erasure's receipt.
+
+Its attributes are ``entry_id``, ``incarnation`` and ``seq`` of the erased
+entry, and the ``reason_code``."""
+
+CONFIG_CHANGED = "ledger.config_changed"
+"""The type of the entry that records a chain's new config, whole."""
+INCARNATION_STARTED = "ledger.incarnation_started"
+"""The type of the entry an append writes first when it detects a restore.
+
+It is the first entry of the new incarnation. Its attributes::
+
+    {"cause": "new_cluster" | "recreated" | "new_timeline",
+     "from": <identity>, "to": <identity>}
+
+where an identity is ``{"server_major": <int>, "system_identifier":
+"<decimal>", "table_oid": <int>, "timeline": <int>}``: the identity stored
+before and the one observed. The system identifier is a string, since it
+does not fit a double."""
+
+CLUSTER_CHANGED = "ledger.cluster_changed"
+"""The type of the entry an append writes first after a ``pg_upgrade``.
+
+A new system identifier with a higher major version and the same state-table
+OID: no new incarnation. Its attributes are ``{"from": <identity>, "to":
+<identity>}``, as in ``ledger.incarnation_started``."""
+
+MAINTENANCE = "ledger.maintenance"
+"""The type of the entry ``record_maintenance`` appends.
+
+Its attributes are ``{"incarnation": <int>, "reason": <reason code>}``: the
+incarnation it explains, the chain's incarnation when it was appended (so
+also the entry's own), and the host's reason code."""
+
+NEW_CLUSTER = "new_cluster"
+"""The cause of an incarnation: the state table's OID and the system
+identifier changed (a dump restored into a new cluster), or the system
+identifier changed without a higher major version."""
+
+RECREATED = "recreated"
+"""The cause of an incarnation: the state table's OID changed in the same
+cluster (a dump restored into it)."""
+
+NEW_TIMELINE = "new_timeline"
+"""The cause of an incarnation: the WAL timeline changed (point-in-time
+recovery, a standby promoted)."""
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MICROSECOND = timedelta(microseconds=1)
 
@@ -151,7 +199,10 @@ class ChainConfig:
             (``REASON_CODE_PATTERN``, not starting with ``ledger.``).
         protected_types: The entry types that may not be erased.
         precondition: The name of a SQL function an erasure must pass,
-            optionally schema-qualified, or ``None``.
+            optionally schema-qualified (a bare name is in the ledger's
+            schema), or ``None``. The function takes ``(chain text,
+            entry_id uuid, reason_code text)`` and returns ``boolean``; see
+            ``erase``.
         detect_restores: Store the cluster identity, so that appends can
             tell when the database was restored. Creating a chain with it on
             fails where the identity functions cannot be called.

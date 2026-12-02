@@ -140,6 +140,49 @@ def test_chain_names_are_restricted(chain: str) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("chain", "reason", "actor", "error"),
+    [
+        ("box 1", "UPGRADE", None, ValueError),
+        ("box-1", "ledger.upgrade", None, ValueError),
+        ("box-1", "two words", None, ValueError),
+        ("box-1", "UPGRADE", 3, TypeError),
+        ("box-1", "UPGRADE", "\x00", ValueError),
+        ("box-1", "UPGRADE", "\ud800", ValueError),
+    ],
+)
+def test_record_maintenance_checks_before_the_database(
+    chain: str, reason: str, actor: Any, error: type[Exception]
+) -> None:
+    tables = ledger.build_ledger_tables()
+    with pytest.raises(error):
+        ledger.record_maintenance(
+            cast(Connection, None), tables, chain, reason, actor=actor
+        )
+
+
+def test_the_functions_write_the_package_types_and_detect_before_the_lock() -> None:
+    tables = ledger.build_ledger_tables(schema="ev")
+    sql = ledger.create_ledger_sql(tables)
+    for kind in (
+        ledger.INCARNATION_STARTED,
+        ledger.CLUSTER_CHANGED,
+        ledger.MAINTENANCE,
+    ):
+        assert f"'{kind}'" in sql
+    for cause in (ledger.NEW_CLUSTER, ledger.RECREATED, ledger.NEW_TIMELINE):
+        assert f"'{cause}'" in sql
+    # Every append detects first, under the chain's lock.
+    append = next(
+        s
+        for s in ledger.create_ledger_statements(tables)
+        if s.startswith("CREATE OR REPLACE FUNCTION ev.audit_ledger_append_entries(")
+    )
+    assert append.index("ev.audit_ledger_detect_restore(p_chain)") < append.index(
+        "FOR UPDATE"
+    )
+
+
 def test_an_empty_batch_touches_no_connection() -> None:
     tables = ledger.build_ledger_tables()
     assert ledger.append_many(cast(Connection, None), tables, "box-1", []) == []
@@ -174,7 +217,7 @@ def test_the_functions_run_as_definer_with_a_fixed_search_path() -> None:
     tables = ledger.build_ledger_tables(schema="ev")
     statements = ledger.create_ledger_statements(tables)
     functions = [s for s in statements if s.startswith("CREATE OR REPLACE FUNCTION")]
-    assert len(functions) == 3
+    assert len(functions) == 8
     for function in functions:
         assert "SECURITY DEFINER" in function
         assert "SET search_path = pg_catalog, pg_temp" in function
@@ -190,25 +233,78 @@ def test_the_functions_run_as_definer_with_a_fixed_search_path() -> None:
         "text[], bytea[], bytea[]) FROM PUBLIC",
         "REVOKE ALL ON FUNCTION ev.audit_ledger_create_chain(text, jsonb, bytea) "
         "FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION ev.audit_ledger_erase(text, uuid, text, bytea) "
+        "FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION ev.audit_ledger_change_config(text, jsonb, bytea) "
+        "FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION ev.audit_ledger_cluster_identity() FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION ev.audit_ledger_detect_restore(text) FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION ev.audit_ledger_record_maintenance(text, text, "
+        "text) FROM PUBLIC",
     ]
     assert all("IF NOT EXISTS" in s for s in statements if s.startswith("CREATE TABLE"))
     assert ledger.create_ledger_sql(tables).count(";\n") >= len(statements)
 
 
+REVOKES = [
+    "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_append_entries(text, bytea[], "
+    'integer[], text[], bytea[], bytea[]) FROM "app user"',
+    "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_create_chain(text, jsonb, "
+    'bytea) FROM "app user"',
+    "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_change_config(text, jsonb, "
+    'bytea) FROM "app user"',
+    'REVOKE EXECUTE ON FUNCTION ev.audit_ledger_cluster_identity() FROM "app user"',
+    'REVOKE EXECUTE ON FUNCTION ev.audit_ledger_detect_restore(text) FROM "app user"',
+    "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_record_maintenance(text, "
+    'text, text) FROM "app user"',
+]
+GRANTS = [
+    'GRANT USAGE ON SCHEMA ev TO "app user"',
+    "GRANT SELECT ON ev.audit_ledger_state, ev.audit_ledger_entry, "
+    "ev.audit_ledger_payload, ev.audit_ledger_node, ev.audit_ledger_config "
+    'TO "app user"',
+    "GRANT EXECUTE ON FUNCTION ev.audit_ledger_append(text, bytea[], "
+    'integer[], text[], bytea[], bytea[]) TO "app user"',
+]
+ERASE = 'ON FUNCTION ev.audit_ledger_erase(text, uuid, text, bytea) {} "app user"'
+
+
 def test_grants() -> None:
     tables = ledger.build_ledger_tables(schema="ev")
     assert ledger.ledger_grant_statements(tables, "app user") == [
-        "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_append_entries(text, bytea[], "
-        'integer[], text[], bytea[], bytea[]) FROM "app user"',
-        "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_create_chain(text, jsonb, "
-        'bytea) FROM "app user"',
-        'GRANT USAGE ON SCHEMA ev TO "app user"',
-        "GRANT SELECT ON ev.audit_ledger_state, ev.audit_ledger_entry, "
-        "ev.audit_ledger_payload, ev.audit_ledger_node, ev.audit_ledger_config "
-        'TO "app user"',
-        "GRANT EXECUTE ON FUNCTION ev.audit_ledger_append(text, bytea[], "
-        'integer[], text[], bytea[], bytea[]) TO "app user"',
+        *REVOKES,
+        "REVOKE EXECUTE " + ERASE.format("FROM"),
+        *GRANTS,
     ]
+    assert ledger.ledger_grant_statements(tables, "app user", erase=True) == [
+        *REVOKES,
+        *GRANTS,
+        "GRANT EXECUTE " + ERASE.format("TO"),
+    ]
+    assert ledger.ledger_eraser_grant_statements(tables, "app user") == [
+        *REVOKES,
+        "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_append(text, bytea[], "
+        'integer[], text[], bytea[], bytea[]) FROM "app user"',
+        'GRANT USAGE ON SCHEMA ev TO "app user"',
+        'GRANT SELECT ON ev.audit_ledger_entry TO "app user"',
+        "GRANT EXECUTE " + ERASE.format("TO"),
+    ]
+
+
+def test_erase_and_change_config_check_their_arguments_first() -> None:
+    tables = ledger.build_ledger_tables()
+    none = cast(Connection, None)
+    with pytest.raises(ValueError, match="chain name"):
+        ledger.erase(none, tables, "a b", uuid.uuid4(), "RETENTION")
+    with pytest.raises(ValueError, match="package's own"):
+        ledger.erase(none, tables, "box-1", uuid.uuid4(), "ledger.restore")
+    with pytest.raises(ValueError, match="reason code"):
+        ledger.erase(none, tables, "box-1", uuid.uuid4(), "free text")
+    with pytest.raises(TypeError, match="uuid"):
+        ledger.erase(none, tables, "box-1", cast(uuid.UUID, "x"), "RETENTION")
+    with pytest.raises(TypeError, match="ChainConfig"):
+        ledger.change_config(none, tables, "box-1", cast(ChainConfig, {}))
+    assert issubclass(ledger.ErasureRefusedError, ValueError)
 
 
 def test_canonical_errors_are_value_errors() -> None:

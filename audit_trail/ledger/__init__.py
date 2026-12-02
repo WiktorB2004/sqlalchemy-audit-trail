@@ -27,6 +27,17 @@ row audit and write in the same transaction.
   ``LedgerReport``; ``inclusion_proof`` and ``consistency_proof`` serve
   proofs from the stored nodes. Async forms ``averify``,
   ``ainclusion_proof`` and ``aconsistency_proof``.
+- ``erase`` deletes an entry's payload through a second definer function
+  and appends its receipt, ``ledger.erased``; ``change_config`` replaces a
+  chain's config, recorded in ``ledger.config_changed``; ``aerase`` and
+  ``achange_config`` are their async forms. ``ledger_eraser_grant_statements``
+  lists the grants of an optional eraser role.
+- Every append first checks whether the database was restored, and starts
+  a new incarnation with a ``ledger.incarnation_started`` entry when it
+  was (see "Restore detection" in ``audit_trail.ledger._migrations``).
+  ``record_maintenance`` and ``arecord_maintenance`` append
+  ``ledger.maintenance`` with a reason code, to explain an incarnation
+  that planned work started.
 
 The entry body, the leaf input and the tree are described in
 ``audit_trail.ledger._entry``. Types and reason codes starting with
@@ -42,16 +53,33 @@ from audit_trail.ledger._append import (
     acreate_chain,
     append,
     append_many,
+    arecord_maintenance,
     create_chain,
+    record_maintenance,
 )
 from audit_trail.ledger._buffer import PendingHead, add
 from audit_trail.ledger._entry import (
     CHAIN_STARTED,
+    CLUSTER_CHANGED,
+    CONFIG_CHANGED,
+    ERASED,
+    INCARNATION_STARTED,
+    MAINTENANCE,
+    NEW_CLUSTER,
+    NEW_TIMELINE,
+    RECREATED,
     ChainConfig,
     Entry,
     Head,
     entry_leaf_hash,
     leaf_input,
+)
+from audit_trail.ledger._erase import (
+    ErasureRefusedError,
+    achange_config,
+    aerase,
+    change_config,
+    erase,
 )
 from audit_trail.ledger._migrations import (
     create_ledger_sql,
@@ -59,6 +87,7 @@ from audit_trail.ledger._migrations import (
     create_ledger_tables,
     drop_ledger_statements,
     drop_ledger_tables,
+    ledger_eraser_grant_statements,
     ledger_grant_statements,
 )
 from audit_trail.ledger._proof import (
@@ -89,12 +118,21 @@ from audit_trail.ledger._verify_db import averify, verify
 __all__ = [
     "CHAIN_PATTERN",
     "CHAIN_STARTED",
+    "CLUSTER_CHANGED",
+    "CONFIG_CHANGED",
+    "ERASED",
     "GROUP_PATTERN",
+    "INCARNATION_STARTED",
+    "MAINTENANCE",
+    "NEW_CLUSTER",
+    "NEW_TIMELINE",
     "REASON_CODE_PATTERN",
+    "RECREATED",
     "TYPE_PATTERN",
     "ChainConfig",
     "ConsistencyProof",
     "Entry",
+    "ErasureRefusedError",
     "Head",
     "InclusionProof",
     "LedgerBusyError",
@@ -107,14 +145,18 @@ __all__ = [
     "PendingHead",
     "aappend",
     "aappend_many",
+    "achange_config",
     "aconsistency_proof",
     "acreate_chain",
     "add",
+    "aerase",
     "ainclusion_proof",
     "append",
     "append_many",
+    "arecord_maintenance",
     "averify",
     "build_ledger_tables",
+    "change_config",
     "consistency_proof",
     "create_chain",
     "create_ledger_sql",
@@ -123,8 +165,11 @@ __all__ = [
     "drop_ledger_statements",
     "drop_ledger_tables",
     "entry_leaf_hash",
+    "erase",
     "inclusion_proof",
     "leaf_input",
+    "ledger_eraser_grant_statements",
     "ledger_grant_statements",
+    "record_maintenance",
     "verify",
 ]
