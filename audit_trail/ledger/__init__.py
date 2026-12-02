@@ -34,7 +34,8 @@ row audit and write in the same transaction.
   and appends its receipt, ``ledger.erased``; ``change_config`` replaces a
   chain's config, recorded in ``ledger.config_changed``; ``aerase`` and
   ``achange_config`` are their async forms. ``ledger_eraser_grant_statements``
-  lists the grants of an optional eraser role.
+  lists the grants of an optional eraser role, and
+  ``ledger_reader_grant_statements`` those of a read-only verifier role.
 - Every append first checks whether the database was restored, and starts
   a new incarnation with a ``ledger.incarnation_started`` entry when it
   was (see "Restore detection" in ``audit_trail.ledger._migrations``).
@@ -174,6 +175,7 @@ if TYPE_CHECKING:
         drop_ledger_tables,
         ledger_eraser_grant_statements,
         ledger_grant_statements,
+        ledger_reader_grant_statements,
     )
     from audit_trail.ledger._proof import (
         aconsistency_proof,
@@ -305,6 +307,7 @@ _LAZY = {
     "leaf_input": "_entry",
     "ledger_eraser_grant_statements": "_migrations",
     "ledger_grant_statements": "_migrations",
+    "ledger_reader_grant_statements": "_migrations",
     "prepare_checkpoint": "_anchor",
     "record_bundle_manifest": "_bundle",
     "record_checkpoint": "_anchor",
@@ -418,6 +421,7 @@ __all__ = [
     "leaf_input",
     "ledger_eraser_grant_statements",
     "ledger_grant_statements",
+    "ledger_reader_grant_statements",
     "prepare_checkpoint",
     "record_bundle_manifest",
     "record_checkpoint",

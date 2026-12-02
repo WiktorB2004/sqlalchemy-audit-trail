@@ -65,7 +65,7 @@ from audit_trail.ledger._verify import (
     incarnation_start,
     make_report,
     read_checkpoints,
-    signature_problem,
+    trust_problem,
 )
 
 if TYPE_CHECKING:
@@ -295,13 +295,15 @@ def _anchor(
     matched: int | None = None
     for checkpoint in checkpoints:
         size = checkpoint.size
-        if checkpoint.signatures and checker.verifier is not None:
-            problem = signature_problem(
-                checkpoint, checker.verifier, checker.key_history
-            )
-            if problem is not None:
-                checker.fail(*problem, seq=size)
-                continue
+        problem = trust_problem(
+            checkpoint,
+            checker.verifier,
+            checker.key_history,
+            require_signatures=checker.require_signatures,
+        )
+        if problem is not None:
+            checker.fail(*problem, seq=size)
+            continue
         _host, of_chain, incarnation = split_origin(checkpoint.origin)
         if of_chain != chain:
             checker.fail(
@@ -356,6 +358,7 @@ def verify(
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
     verifier: SignatureVerifier | None = None,
     key_history: KeyHistory | None = None,
+    require_signatures: bool = False,
 ) -> LedgerReport:
     """Check a chain from its stored rows; report every failure and note.
 
@@ -399,11 +402,11 @@ def verify(
             verify (``BAD_SIGNATURE``, ``UNKNOWN_KEY``), each key in its
             window of ``key_history`` (``KEY_NOT_VALID``,
             ``KEY_COMPROMISED``), or it is not used; an unsigned one is
-            taken on your word. The report is ``ANCHORED`` when one
-            matched, and the entries after the largest one that matched are
-            an ``UNANCHORED_TAIL`` note. This is what shows a chain
-            rewritten whole, hashes and all: ``verify`` alone checks the
-            chain only against itself.
+            taken on your word, unless ``require_signatures`` is set. The
+            report is ``ANCHORED`` when one matched, and the entries after
+            the largest one that matched are an ``UNANCHORED_TAIL`` note.
+            This is what shows a chain rewritten whole, hashes and all:
+            ``verify`` alone checks the chain only against itself.
         chunk_rows: Entries, or nodes of one level, read per transaction;
             at least 1.
         verifier: Checks the signatures of ``ledger.checkpoint`` entries:
@@ -413,6 +416,17 @@ def verify(
         key_history: With ``verifier``, the window of each key, by chain
             ``seq``: a key must be valid at the size its checkpoint names
             (``KEY_NOT_VALID``, ``KEY_COMPROMISED``).
+        require_signatures: Every checkpoint the run relies on must be
+            signed by a key ``verifier`` knows, as with
+            ``verify_bundle(require_signatures=True)``: an unsigned one of
+            ``checkpoints`` fails with ``BAD_SIGNATURE`` and is not used,
+            and the checkpoint of a ``ledger.restored`` entry, which its
+            re-applied erasures are trusted through, fails with
+            ``RESTORE_MISMATCH`` unless a key ``verifier`` knows signed it.
+            A ``ledger.checkpoint`` entry is not relied on: one without a
+            signature of a known key stays an ``UNCHECKED_SIGNATURES``
+            note, since the application role can record unsigned ones.
+            Needs ``verifier``.
 
     Returns:
         The report.
@@ -422,7 +436,8 @@ def verify(
         ValueError: There is no such chain, ``chunk_rows`` is below 1,
             ``since`` is not a clean report of this chain, a checkpoint text
             is not a ledger checkpoint (a ``NoteError``), or
-            ``key_history`` is given without ``verifier``.
+            ``key_history`` or ``require_signatures`` is given without
+            ``verifier``.
     """
     _schema.check_chain(chain)
     if isinstance(chunk_rows, bool) or not isinstance(chunk_rows, int):
@@ -431,6 +446,8 @@ def verify(
         raise ValueError("chunk_rows must be at least 1")
     if key_history is not None and verifier is None:
         raise ValueError("key_history needs a verifier")
+    if require_signatures and verifier is None:
+        raise ValueError("require_signatures needs a verifier")
     if key_history is not None and not isinstance(key_history, KeyHistory):
         raise ValueError("key_history is a KeyHistory")
     trusted = read_checkpoints(checkpoints)
@@ -453,6 +470,7 @@ def verify(
         since=None if old is None else old.size,
         verifier=verifier,
         key_history=key_history,
+        require_signatures=require_signatures,
     )
     for entry in read_entries(
         conn,
@@ -479,6 +497,7 @@ async def averify(
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
     verifier: SignatureVerifier | None = None,
     key_history: KeyHistory | None = None,
+    require_signatures: bool = False,
 ) -> LedgerReport:
     """Async ``verify``, on an ``AsyncConnection``; the same arguments."""
     return await conn.run_sync(
@@ -491,5 +510,6 @@ async def averify(
             chunk_rows=chunk_rows,
             verifier=verifier,
             key_history=key_history,
+            require_signatures=require_signatures,
         )
     )
