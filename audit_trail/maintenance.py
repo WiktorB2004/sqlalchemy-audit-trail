@@ -137,6 +137,7 @@ _CHILDREN = text(
         CROSS JOIN LATERAL pg_catalog.pg_get_expr(c.relpartbound, c.oid) AS b(bound)
         WHERE i.inhparent = :parent
     ) s
+    ORDER BY nspname, relname
     """
 ).bindparams(bindparam("range_pattern", _RANGE_BOUND))
 

@@ -367,7 +367,7 @@ So a cluster change stays **unconfirmed** until the owner confirms it. Appends g
 
 1. Right before the upgrade, stop the writers, take a checkpoint (`prepare_checkpoint()`, sign, `record_checkpoint()`) and store its kit off the database.
 2. Upgrade. The first append after it writes `ledger.cluster_changed`; note its `seq`.
-3. Verify the chain against that checkpoint. It must be `ANCHORED`, with no failures: a chain that lost entries fails with `TRUNCATED` or `CHAIN_MISMATCH`, and is a restore to record with `record_restore()`, not an upgrade.
+3. Verify the chain against that checkpoint. It must be `ANCHORED`, with no failures: a chain that lost entries fails with `TRUNCATED` or `CHAIN_MISMATCH`, and is a restore to record with `record_restore()`, not an upgrade. Pass `restored_size=` the `seq` before the `ledger.cluster_changed` entry: detection started no incarnation here, so without it the call takes the chain's current size, which includes the entries appended since, and understates the lost range.
 4. Confirm the upgrade as the owner with `confirm_upgrade()`, which appends `ledger.upgrade_confirmed` naming that entry:
 
 ```python
@@ -392,6 +392,8 @@ with owner_engine.begin() as conn:
 ```
 
 `confirm_upgrade()` refuses, with `ValueError`, a `seq` that is not a `ledger.cluster_changed` entry and one that is confirmed already; `aconfirm_upgrade()` is its async form. Only the owner may call them: the application, eraser and reader roles get no `EXECUTE` on the function. A verifier fails a confirmation that names anything else, or the same cluster change twice, with `MALFORMED_ENTRY`, and it confirms nothing.
+
+A cluster change recorded as a restore is never confirmed, so its `UNCONFIRMED_UPGRADE` note stays: the `ledger.restored` entry after it is what explains it. Do not confirm it to clear the note.
 
 ## Checkpoints
 
