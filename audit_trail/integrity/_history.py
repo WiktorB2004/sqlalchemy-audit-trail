@@ -15,11 +15,12 @@ compromised key from the verifier used for newly received checkpoints.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
 from audit_trail.integrity._codec import is_int
+from audit_trail.integrity._sign import parse_vkey
 
 
 class KeyProblem(StrEnum):
@@ -100,6 +101,30 @@ class KeyHistory:
                 raise ValueError(f"the window of {key_id} is not a KeyWindow")
             checked[key_id] = window
         self._windows = checked
+
+    @classmethod
+    def from_vkeys(cls, vkeys: Iterable[str]) -> KeyHistory:
+        """The history of keys that were never rotated: each verifier key
+        may sign from block 1 on, with no end.
+
+        For one key, or keys none of which was retired or compromised; give
+        it the same verifier keys as the verifier. Once a key is rotated
+        out, build the history with its window instead.
+
+        Args:
+            vkeys: The verifier keys, as ``Ed25519Signer.vkey`` and
+                ``EcdsaP256Signer.vkey`` give them.
+
+        Raises:
+            ValueError: A key is not a verifier key.
+        """
+        windows: dict[str, KeyWindow] = {}
+        for vkey in vkeys:
+            if not isinstance(vkey, str):
+                raise ValueError("a verifier key is text")
+            key = parse_vkey(vkey, f"{vkey!r} is not a verifier key")
+            windows[key.key_id] = KeyWindow()
+        return cls(windows)
 
     @property
     def windows(self) -> dict[str, KeyWindow]:

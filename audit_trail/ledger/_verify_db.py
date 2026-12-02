@@ -18,7 +18,8 @@ consistency proof from the stored nodes.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import dataclasses
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING
 
 from sqlalchemy import Connection
@@ -26,7 +27,9 @@ from sqlalchemy import Connection
 from audit_trail.integrity import _merkle
 from audit_trail.integrity._history import KeyHistory
 from audit_trail.integrity._sign import SignatureVerifier
+from audit_trail.integrity._verify import Anchor
 from audit_trail.ledger import _schema
+from audit_trail.ledger._checkpoint import LedgerCheckpoint, split_origin
 from audit_trail.ledger._entry import (
     CHAIN_STARTED,
     CLUSTER_CHANGED,
@@ -52,6 +55,7 @@ from audit_trail.ledger._verify import (
     LedgerFailure,
     LedgerFinding,
     LedgerHead,
+    LedgerNote,
     LedgerReport,
     Start,
     StoredEntry,
@@ -60,6 +64,8 @@ from audit_trail.ledger._verify import (
     config_of,
     incarnation_start,
     make_report,
+    read_checkpoints,
+    signature_problem,
 )
 
 if TYPE_CHECKING:
@@ -275,12 +281,78 @@ def _after(
     )
 
 
+def _anchor(
+    conn: Connection,
+    tables: LedgerTables,
+    chain: str,
+    state: StoredState,
+    checker: ChainVerifier,
+    checkpoints: list[LedgerCheckpoint],
+    own: bool,
+) -> Anchor:
+    """Check the trusted checkpoints against the stored tree, as an earlier
+    head is checked; ``ANCHORED`` when one matched."""
+    matched: int | None = None
+    for checkpoint in checkpoints:
+        size = checkpoint.size
+        if checkpoint.signatures and checker.verifier is not None:
+            problem = signature_problem(
+                checkpoint, checker.verifier, checker.key_history
+            )
+            if problem is not None:
+                checker.fail(*problem, seq=size)
+                continue
+        _host, of_chain, incarnation = split_origin(checkpoint.origin)
+        if of_chain != chain:
+            checker.fail(
+                LedgerFailure.CHAIN_MISMATCH,
+                f"a checkpoint of chain {of_chain!r}",
+                seq=size,
+            )
+            continue
+        found = head_mismatch(
+            conn,
+            tables,
+            chain,
+            state,
+            LedgerHead(chain, incarnation, size, checkpoint.root),
+            own,
+        )
+        if isinstance(found, LedgerFinding):
+            if found.kind is LedgerFailure.TRUNCATED:
+                checker.fail(
+                    LedgerFailure.TRUNCATED,
+                    f"a checkpoint of size {size}; the chain has {state.size} entries",
+                    seq=size,
+                )
+            else:
+                checker.fail(
+                    LedgerFailure.CHAIN_MISMATCH,
+                    f"a checkpoint of size {size} whose root or incarnation is "
+                    "not the chain's",
+                    seq=size,
+                )
+            continue
+        matched = size if matched is None else max(matched, size)
+    if matched is None:
+        return Anchor.UNANCHORED
+    if matched < state.size:
+        checker.note(
+            LedgerNote.UNANCHORED_TAIL,
+            f"entries after the newest checkpoint that matched, of size {matched}",
+            seq=matched + 1,
+            count=state.size - matched,
+        )
+    return Anchor.ANCHORED
+
+
 def verify(
     conn: Connection,
     tables: LedgerTables,
     chain: str,
     *,
     since: LedgerReport | None = None,
+    checkpoints: Iterable[LedgerCheckpoint | str] = (),
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
     verifier: SignatureVerifier | None = None,
     key_history: KeyHistory | None = None,
@@ -317,6 +389,21 @@ def verify(
             now). Then only the entries after it are read and checked, from
             that frontier; the entries before it are left to the next full
             run. ``report.since`` names the size it started from.
+        checkpoints: Trusted checkpoints, kept off the database host, as
+            ``LedgerCheckpoint`` objects or note texts, such as the signed
+            notes of your restore kits. Each must name this chain and a
+            head of the stored tree, in the incarnation its origin names,
+            checked as ``since``'s head is: a chain shorter than one is
+            ``TRUNCATED``, another root or incarnation at its size is
+            ``CHAIN_MISMATCH``. With ``verifier``, a signed checkpoint must
+            verify (``BAD_SIGNATURE``, ``UNKNOWN_KEY``), each key in its
+            window of ``key_history`` (``KEY_NOT_VALID``,
+            ``KEY_COMPROMISED``), or it is not used; an unsigned one is
+            taken on your word. The report is ``ANCHORED`` when one
+            matched, and the entries after the largest one that matched are
+            an ``UNANCHORED_TAIL`` note. This is what shows a chain
+            rewritten whole, hashes and all: ``verify`` alone checks the
+            chain only against itself.
         chunk_rows: Entries, or nodes of one level, read per transaction;
             at least 1.
         verifier: Checks the signatures of ``ledger.checkpoint`` entries:
@@ -333,7 +420,8 @@ def verify(
     Raises:
         TypeError: ``chunk_rows`` is not an int.
         ValueError: There is no such chain, ``chunk_rows`` is below 1,
-            ``since`` is not a clean report of this chain, or
+            ``since`` is not a clean report of this chain, a checkpoint text
+            is not a ledger checkpoint (a ``NoteError``), or
             ``key_history`` is given without ``verifier``.
     """
     _schema.check_chain(chain)
@@ -345,6 +433,7 @@ def verify(
         raise ValueError("key_history needs a verifier")
     if key_history is not None and not isinstance(key_history, KeyHistory):
         raise ValueError("key_history is a KeyHistory")
+    trusted = read_checkpoints(checkpoints)
     old = _since_head(since, chain)
     own = not conn.in_transaction()
     with reading(conn, own):
@@ -353,7 +442,8 @@ def verify(
     if old is not None:
         found = _after(conn, tables, chain, state, old, own)
         if isinstance(found, LedgerFinding):
-            return make_report(chain, state, [found], [], since=old.size, entries=0)
+            report = make_report(chain, state, [found], [], since=old.size, entries=0)
+            return dataclasses.replace(report, anchor=Anchor.UNANCHORED)
         start = found
     checker = ChainVerifier(
         chain,
@@ -375,7 +465,8 @@ def verify(
     ):
         checker.add(entry)
     checker.finish()
-    return checker.report()
+    anchor = _anchor(conn, tables, chain, state, checker, trusted, own)
+    return dataclasses.replace(checker.report(), anchor=anchor)
 
 
 async def averify(
@@ -384,6 +475,7 @@ async def averify(
     chain: str,
     *,
     since: LedgerReport | None = None,
+    checkpoints: Iterable[LedgerCheckpoint | str] = (),
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
     verifier: SignatureVerifier | None = None,
     key_history: KeyHistory | None = None,
@@ -395,6 +487,7 @@ async def averify(
             tables,
             chain,
             since=since,
+            checkpoints=checkpoints,
             chunk_rows=chunk_rows,
             verifier=verifier,
             key_history=key_history,

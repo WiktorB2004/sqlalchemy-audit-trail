@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from audit_trail.integrity import _merkle
+from audit_trail.ledger._display import readable_repr
 
 Position = tuple[int, int]
 """A node position, ``(level, index)``; level 0 is a leaf."""
@@ -61,6 +62,9 @@ class InclusionProof:
     root: bytes
     path: tuple[bytes, ...]
 
+    def __repr__(self) -> str:
+        return readable_repr(self)
+
     def verify(self, root: bytes, leaf_hash: bytes | None = None) -> bool:
         """Check that the entry is in the tree of ``size`` whose root is
         ``root``, by RFC 9162 section 2.1.3.2.
@@ -102,6 +106,9 @@ class ConsistencyProof:
     old_root: bytes
     new_root: bytes
     path: tuple[bytes, ...]
+
+    def __repr__(self) -> str:
+        return readable_repr(self)
 
     def verify(self, old_root: bytes, new_root: bytes) -> bool:
         """Check that the tree of ``new_size`` with root ``new_root`` extends

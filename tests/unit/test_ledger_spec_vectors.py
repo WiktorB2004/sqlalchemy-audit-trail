@@ -244,8 +244,9 @@ def test_the_cli_requires_the_restores_checkpoint_signed(
     keyfile: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """``--require-signatures`` covers the checkpoint inside
-    ``ledger.restored``: unsigned, it fails, where without it it is noted."""
-    bundle = str(DIRECTORY / "restore-unsigned.zip")
+    ``ledger.restored``: signed by no trusted key, it fails, where without
+    it it is noted; unsigned, it fails with trusted keys alone."""
+    bundle = str(DIRECTORY / "restore-unknown-key.zip")
     args = ["verify-bundle", bundle, "--keys", str(keyfile), "--json"]
     assert cli_main(args) == 0
     noted = json.loads(capsys.readouterr().out)
@@ -253,6 +254,8 @@ def test_the_cli_requires_the_restores_checkpoint_signed(
     assert cli_main([*args, "--require-signatures"]) == 1
     failed = json.loads(capsys.readouterr().out)
     assert [f["kind"] for f in failed["failures"]] == ["RESTORE_MISMATCH"]
+    unsigned = str(DIRECTORY / "restore-unsigned.zip")
+    assert cli_main(["verify-bundle", unsigned, "--keys", str(keyfile)]) == 1
 
 
 def test_the_cli_checks_a_ledger_bundle_without_sqlalchemy(keyfile: Path) -> None:

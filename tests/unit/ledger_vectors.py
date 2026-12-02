@@ -1064,8 +1064,16 @@ def vectors() -> list[Vector]:
     add(
         "restore-unsigned",
         "RESTORE_MISMATCH, ERASED: the restored chain under an unsigned "
-        "checkpoint of size 6, verified with a key history: its re-applied "
-        "erasure is trusted through no key",
+        "checkpoint of size 6, verified with trusted keys and no key history: "
+        "its re-applied erasure is trusted through no key, and record_restore "
+        "never records an unsigned checkpoint",
+        bundle(entries_of(unsigned_restore, hosts={})),
+        [F.RESTORE_MISMATCH, N.ERASED],
+        Options(checkpoints=[note_of(unsigned_restore.checkpoint(7))]),
+    )
+    add(
+        "restore-unsigned-history",
+        "RESTORE_MISMATCH, ERASED: the same bundle verified with a key history",
         bundle(entries_of(unsigned_restore, hosts={})),
         [F.RESTORE_MISMATCH, N.ERASED],
         Options(
@@ -1084,13 +1092,15 @@ def vectors() -> list[Vector]:
             require_signatures=True,
         ),
     )
+    other_restore = restore_chains(signers=(OTHER,))
     add(
-        "restore-unsigned-unchecked",
-        "UNCHECKED_SIGNATURES, ERASED: the same bundle verified without a key "
-        "history or signatures required: the restore's checkpoint is noted",
-        bundle(entries_of(unsigned_restore, hosts={})),
+        "restore-unknown-key",
+        "UNCHECKED_SIGNATURES, ERASED: the restored chain under a checkpoint "
+        "signed only by a key the verifier does not know, verified without a "
+        "key history or signatures required: the restore's checkpoint is noted",
+        bundle(entries_of(other_restore, hosts={})),
         [N.UNCHECKED_SIGNATURES, N.ERASED],
-        Options(checkpoints=[note_of(unsigned_restore.checkpoint(7))]),
+        Options(checkpoints=[note_of(other_restore.checkpoint(7))]),
     )
     elsewhere = restore_chains(reapply=3)
     add(

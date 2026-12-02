@@ -78,6 +78,7 @@ from audit_trail.ledger._bundle_format import (
     host_files_digest,
 )
 from audit_trail.ledger._checkpoint import LedgerCheckpoint
+from audit_trail.ledger._display import readable_repr
 from audit_trail.ledger._entry import (
     CHAIN_STARTED,
     CHECKPOINT,
@@ -165,6 +166,9 @@ class LedgerBundleResult:
     manifest: str
     manifest_sha256: str
 
+    def __repr__(self) -> str:
+        return readable_repr(self)
+
 
 @dataclass(frozen=True)
 class _Job:
@@ -184,13 +188,13 @@ def export_bundle(
     tables: LedgerTables,
     chain: str,
     destination: str | os.PathLike[str] | BinaryIO,
-    *,
     scope: EntryRange | None = None,
+    *,
     checkpoints: Iterable[LedgerCheckpoint | str] = (),
     key_history: KeyHistory | None = None,
     verifier: SignatureVerifier | None = None,
     host_files: HostFiles | None = None,
-    manifest_signer: Signer | None = None,
+    signer: Signer | None = None,
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
 ) -> LedgerBundleResult:
     """Write a range of a chain's entries to a bundle, to check offline.
@@ -209,7 +213,7 @@ def export_bundle(
     lock, and does not verify: run ``verify`` for that.
 
     Host files are covered by the manifest only as far as it is anchored:
-    by ``manifest_signer``'s signature, by its hash kept elsewhere
+    by ``signer``'s signature, by its hash kept elsewhere
     (``LedgerBundleResult.manifest_sha256``), or by a
     ``ledger.bundle_manifest`` entry in scope (``record_bundle_manifest``)
     that a trusted checkpoint covers.
@@ -244,7 +248,7 @@ def export_bundle(
             path to read. A name is one or more ``/``-separated parts of
             letters, digits, ``.``, ``_`` and ``-``, none of them ``.`` or
             ``..``.
-        manifest_signer: Signs the manifest; ``None`` leaves it unsigned.
+        signer: Signs the manifest; ``None`` leaves it unsigned.
         chunk_rows: Entries read per transaction, at least 1.
 
     Returns:
@@ -266,7 +270,7 @@ def export_bundle(
         key_history,
         verifier,
         host_files,
-        manifest_signer,
+        signer,
         chunk_rows,
     )
     if isinstance(engine_or_conn, Connection):
@@ -280,13 +284,13 @@ async def aexport_bundle(
     tables: LedgerTables,
     chain: str,
     destination: str | os.PathLike[str] | BinaryIO,
-    *,
     scope: EntryRange | None = None,
+    *,
     checkpoints: Iterable[LedgerCheckpoint | str] = (),
     key_history: KeyHistory | None = None,
     verifier: SignatureVerifier | None = None,
     host_files: HostFiles | None = None,
-    manifest_signer: Signer | None = None,
+    signer: Signer | None = None,
     chunk_rows: int = DEFAULT_CHUNK_ROWS,
 ) -> LedgerBundleResult:
     """Async ``export_bundle``, for an ``AsyncEngine`` or ``AsyncConnection``;
@@ -311,7 +315,7 @@ async def aexport_bundle(
         key_history,
         verifier,
         host_files,
-        manifest_signer,
+        signer,
         chunk_rows,
     )
     if isinstance(engine_or_conn, AsyncConnection):

@@ -624,8 +624,9 @@ def test_a_journal_at_or_below_the_restored_size_must_be_the_chains(
 def test_verify_fails_a_restore_under_an_untrusted_checkpoint(
     engine: Engine, tables: LedgerTables, history: History
 ) -> None:
-    """Given the keys to trust, a ledger.restored entry whose checkpoint none
-    of them signed fails; without a key history it is only noted."""
+    """Given the keys to trust, a ledger.restored entry whose checkpoint is
+    not signed fails, with or without a key history (record_restore never
+    records one); without a verifier it is only noted."""
     restore(engine, tables, history)
     recorded = record_restore(engine, tables, history, proof=())
     with engine.connect() as conn:
@@ -650,10 +651,17 @@ def test_verify_fails_a_restore_under_an_untrusted_checkpoint(
     ]
     assert "not signed" in report.failures[0].detail
     with engine.connect() as conn:
-        noted = ledger.verify(conn, tables, CHAIN, verifier=KEYS)
+        keys_only = ledger.verify(conn, tables, CHAIN, verifier=KEYS)
+        noted = ledger.verify(conn, tables, CHAIN)
+    assert [(f.kind, f.seq) for f in keys_only.failures] == [
+        (LedgerFailure.RESTORE_MISMATCH, forged)
+    ]
     assert not noted.failures
+    # Without a verifier, no checkpoint's signatures are checked: the
+    # recorded restore's are noted too.
     assert [(n.kind, n.seq) for n in noted.notes if n.kind != LedgerNote.ERASED] == [
-        (LedgerNote.UNCHECKED_SIGNATURES, forged)
+        (LedgerNote.UNCHECKED_SIGNATURES, recorded.seq),
+        (LedgerNote.UNCHECKED_SIGNATURES, forged),
     ]
 
 
