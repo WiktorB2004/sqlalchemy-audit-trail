@@ -149,8 +149,9 @@ def test_str_is_not_a_collection(query: AuditQuery, field: str) -> None:
 
 @pytest.mark.parametrize("field", ["object_types", "verbs", "scope_ids"])
 def test_visibility_rejects_str(field: str) -> None:
+    options: dict[str, Any] = {field: "abc"}
     with pytest.raises(TypeError, match=field):
-        Visibility(**{field: "abc"})
+        Visibility(**options)
 
 
 def test_severities_are_deduplicated_and_sorted() -> None:
