@@ -25,7 +25,9 @@ row audit and write in the same transaction.
   ``AsyncConnection``.
 - ``verify`` checks a chain from its stored rows and returns a
   ``LedgerReport``; ``inclusion_proof`` and ``consistency_proof`` serve
-  proofs from the stored nodes. Async forms ``averify``,
+  proofs from the stored nodes, which a client checks against roots it
+  trusts with ``InclusionProof.verify`` and ``ConsistencyProof.verify``.
+  Async forms ``averify``,
   ``ainclusion_proof`` and ``aconsistency_proof``.
 - ``erase`` deletes an entry's payload through a second definer function
   and appends its receipt, ``ledger.erased``; ``change_config`` replaces a

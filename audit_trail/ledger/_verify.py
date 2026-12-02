@@ -26,15 +26,29 @@ What it checks, per entry:
   value canonical (``NON_CANONICAL``). A committed group without a row needs
   a ``ledger.erased`` receipt naming the entry (an ``ERASED`` note), or it
   is ``PAYLOAD_MISSING``.
-- The package's own entries, by type (``ENTRY_CHECKS``): a receipt must
-  name an earlier entry by id, incarnation and ``seq``, of a type the
-  chain's config did not protect then, with a reason code it allowed then,
-  and with no payload left (``RECEIPT_MISMATCH``); a config entry must hold
-  a whole config (``MALFORMED_ENTRY``); an incarnation must be explained by
-  ``ledger.maintenance`` or ``ledger.restored`` (else an
-  ``UNEXPLAINED_INCARNATION`` note); ``ledger.cluster_changed`` is a
-  ``CLUSTER_CHANGED`` note. A ``ledger.`` type this version does not know is
-  an ``UNKNOWN_TYPE`` note.
+- The package's own entries, by type (``ENTRY_CHECKS``), in the formats of
+  ``_entry``. Each has no commitments and ``type_version`` 1; those the
+  functions write (``ledger.incarnation_started``,
+  ``ledger.cluster_changed``, ``ledger.maintenance``) were declared in
+  the call that appended them, so not after their append time, the first
+  two with a null actor (``MALFORMED_ENTRY``).
+  A receipt (``ledger.erased``) has exactly ``entry_id``, ``incarnation``,
+  ``reason_code`` and ``seq`` (``MALFORMED_ENTRY``), and must name an
+  earlier entry by id, incarnation and ``seq``, not of a package type nor
+  of a type the chain's config protected then, that had payload and has
+  none left, that no earlier receipt erased, with a reason code the config
+  allowed then (``RECEIPT_MISMATCH``), as the erase function refuses
+  otherwise. A config entry holds a whole config, and
+  ``ledger.config_changed`` keeps ``detect_restores`` (``MALFORMED_ENTRY``).
+  ``ledger.incarnation_started`` has exactly ``cause``, ``from`` and ``to``,
+  two cluster identities whose difference gives that cause by the rules of
+  restore detection; ``ledger.cluster_changed`` has ``from`` and ``to``
+  that show a ``pg_upgrade``, and is a ``CLUSTER_CHANGED`` note.
+  ``ledger.maintenance`` has exactly ``incarnation``, the one it was
+  appended in, and a ``reason`` code; it explains that incarnation, and an
+  incarnation it does not explain is an ``UNEXPLAINED_INCARNATION`` note.
+  A ``ledger.`` type this version does not know is an ``UNKNOWN_TYPE``
+  note.
 
 And for the chain:
 
@@ -79,41 +93,41 @@ from audit_trail.ledger import _schema
 from audit_trail.ledger._entry import (
     BODY_KEYS,
     CHAIN_STARTED,
+    CLUSTER_CHANGED,
+    CONFIG_CHANGED,
+    ERASED,
+    INCARNATION_STARTED,
+    MAINTENANCE,
+    NEW_CLUSTER,
+    NEW_TIMELINE,
+    RECREATED,
     ChainConfig,
     entry_leaf_hash,
 )
 
-ERASED = "ledger.erased"
-"""The receipt ``erase`` appends: ``attributes`` name the erased entry by
-``entry_id``, ``incarnation`` and ``seq``, and give the ``reason`` code."""
-
-CONFIG_CHANGED = "ledger.config_changed"
-"""A new config of the chain: ``attributes`` hold all of it, as
-``ledger.chain_started`` does."""
-
-INCARNATION_STARTED = "ledger.incarnation_started"
-"""The first entry of an incarnation an append started on detecting a
-restore: ``attributes`` give its ``cause``."""
-
-CLUSTER_CHANGED = "ledger.cluster_changed"
-"""The cluster identity changed without a new incarnation (``pg_upgrade``)."""
-
-MAINTENANCE = "ledger.maintenance"
-"""A host's explanation of an incarnation: a ``reason`` code, and the
-``incarnation`` it explains (the one it was appended in, by default)."""
-
-RESTORED = "ledger.restored"
-"""A restore recorded from the live application; it explains the
-incarnation it names (the one it was appended in, by default)."""
-
-CAUSES: frozenset[str] = frozenset({"new_cluster", "recreated", "new_timeline"})
+CAUSES: frozenset[str] = frozenset({NEW_CLUSTER, RECREATED, NEW_TIMELINE})
 """The causes a ``ledger.incarnation_started`` may give."""
 
-STARTS_INCARNATION: frozenset[str] = frozenset({INCARNATION_STARTED, RESTORED})
-"""The types whose entry may be the first of a new incarnation."""
+WRITTEN_IN_SQL: frozenset[str] = frozenset(
+    {INCARNATION_STARTED, CLUSTER_CHANGED, MAINTENANCE}
+)
+"""The package types the functions write themselves: their ``declared_at``
+is the time the function read just before the append read its own, so
+never after the append time."""
+
+WITHOUT_ACTOR: frozenset[str] = frozenset({INCARNATION_STARTED, CLUSTER_CHANGED})
+"""The package types written with a null ``actor``."""
+
+IDENTITY_KEYS: frozenset[str] = frozenset(
+    {"server_major", "system_identifier", "table_oid", "timeline"}
+)
+"""The members of a cluster identity in ``ledger.incarnation_started`` and
+``ledger.cluster_changed``."""
 
 _GROUP = re.compile(_schema.GROUP_PATTERN)
 _TYPE = re.compile(_schema.TYPE_PATTERN)
+_REASON_CODE = re.compile(_schema.REASON_CODE_PATTERN)
+_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)")
 
 
 class LedgerFailure(StrEnum):
@@ -276,6 +290,10 @@ class Source(Protocol):
 
     def receipts_after(self, size: int) -> Iterable[StoredEntry]:
         """The ``ledger.erased`` entries with a ``seq`` above ``size``."""
+
+    def receipt_before(self, entry_id: uuid.UUID, seq: int) -> int | None:
+        """The lowest ``seq`` below ``seq`` of a ``ledger.erased`` entry
+        naming ``entry_id``, or ``None``."""
 
 
 @dataclass
@@ -561,6 +579,7 @@ class ChainVerifier:
             self._payload(entry, body)
             check = ENTRY_CHECKS.get(entry.type)
             if check is not None:
+                self._package_header(entry, body)
                 check(self, entry, body)
             elif _schema.is_reserved(entry.type):
                 self.note(
@@ -597,7 +616,7 @@ class ChainVerifier:
                 )
         elif not (
             entry.incarnation == previous.incarnation + 1
-            and entry.type in STARTS_INCARNATION
+            and entry.type == INCARNATION_STARTED
         ):
             self.fail(
                 LedgerFailure.INCARNATION_MISMATCH,
@@ -700,6 +719,28 @@ class ChainVerifier:
 
     # The package's own entries.
 
+    def _package_header(self, entry: StoredEntry, body: Body) -> None:
+        """What every package entry shares: no commitments, version 1, and
+        for those the functions write, a null actor where the function sets
+        none and a ``declared_at`` not after the append time."""
+        problems = []
+        if body.commitments:
+            problems.append("commits to payload")
+        if body.value["type_version"] != 1:
+            problems.append("has a type_version other than 1")
+        if entry.type in WITHOUT_ACTOR and body.value["actor"] is not None:
+            problems.append("has an actor")
+        if entry.type in WRITTEN_IN_SQL and (
+            body.declared_at is not None and body.declared_at > entry.appended_at
+        ):
+            problems.append("was declared after its append time")
+        if problems:
+            self.fail(
+                LedgerFailure.MALFORMED_ENTRY,
+                f"a {entry.type} entry that " + " and ".join(problems),
+                entry,
+            )
+
     def check_config(self, entry: StoredEntry, body: Body) -> None:
         config = config_of(body.value["attributes"])
         if config is None:
@@ -715,6 +756,17 @@ class ChainVerifier:
                 f"a {CHAIN_STARTED} entry after the first",
                 entry,
             )
+        if (
+            entry.type == CONFIG_CHANGED
+            and self.config is not None
+            and config.detect_restores != self.config.detect_restores
+        ):
+            self.fail(
+                LedgerFailure.MALFORMED_ENTRY,
+                f"a {CONFIG_CHANGED} entry that changes detect_restores, which "
+                "is set when a chain is created",
+                entry,
+            )
         self.config = config
         self.config_seq = entry.seq
 
@@ -723,22 +775,24 @@ class ChainVerifier:
         target_id = _uuid(attributes.get("entry_id"))
         target_seq = attributes.get("seq")
         target_incarnation = attributes.get("incarnation")
-        reason = attributes.get("reason")
+        reason = attributes.get("reason_code")
         if (
-            target_id is None
+            set(attributes) != {"entry_id", "incarnation", "reason_code", "seq"}
+            or target_id is None
             or not is_int(target_seq)
             or not is_int(target_incarnation)
             or not isinstance(reason, str)
         ):
             self.fail(
                 LedgerFailure.MALFORMED_ENTRY,
-                "a receipt without the entry_id, incarnation, seq and reason "
-                "of its target",
+                "a receipt whose attributes are not the entry_id, incarnation "
+                "and seq of its target and a reason_code",
                 entry,
             )
             return
         problems: list[str] = []
         target = self.source.entry(target_seq) if 1 <= target_seq < entry.seq else None
+        first = None
         if target is None:
             problems.append(f"names no earlier entry at seq {target_seq}")
         else:
@@ -752,8 +806,16 @@ class ChainVerifier:
                 self.config.protected_types
             ):
                 problems.append("erases an entry of a protected type")
+            target_body, _problems = read_body(target.body)
+            if target_body is not None and not target_body.commitments:
+                problems.append("erases an entry that had no payload")
             if target.payload:
                 problems.append("its target still has payload rows")
+            first = self.source.receipt_before(target_id, entry.seq)
+            if first is not None:
+                problems.append(
+                    f"erases an entry the receipt at seq {first} erased already"
+                )
         if self.config is None or reason not in self.config.reason_codes:
             problems.append("gives a reason code the chain's config does not allow")
         if problems:
@@ -762,7 +824,7 @@ class ChainVerifier:
                 "the receipt " + "; ".join(problems),
                 entry,
             )
-        if target is None or target.entry_id != target_id:
+        if target is None or target.entry_id != target_id or first is not None:
             return
         _seq, groups = self.unerased.pop(target_id, (target_seq, ()))
         self.note(
@@ -773,42 +835,91 @@ class ChainVerifier:
             entry_id=target_id,
         )
 
+    def _rule_of(
+        self, entry: StoredEntry, attributes: Mapping[str, Any], keys: set[str]
+    ) -> str | None:
+        """The rule restore detection applies from the attributes' ``from``
+        identity to their ``to``; ``None``, after failing the entry, when
+        the attributes are not ``keys`` with two identities."""
+        if set(attributes) == keys:
+            old = _identity(attributes["from"])
+            new = _identity(attributes["to"])
+            if old is not None and new is not None:
+                return _rule(old, new) or "none"
+        self.fail(
+            LedgerFailure.MALFORMED_ENTRY,
+            f"a {entry.type} entry whose attributes are not "
+            + ", ".join(sorted(keys))
+            + " with two cluster identities",
+            entry,
+        )
+        return None
+
     def check_incarnation_started(self, entry: StoredEntry, body: Body) -> None:
-        cause = body.value["attributes"].get("cause")
-        if cause not in CAUSES:
-            self.fail(
-                LedgerFailure.MALFORMED_ENTRY,
-                f"a {INCARNATION_STARTED} entry without a known cause",
-                entry,
-            )
+        attributes = body.value["attributes"]
+        rule = self._rule_of(entry, attributes, {"cause", "from", "to"})
+        if rule is not None:
+            cause = attributes["cause"]
+            if cause not in CAUSES:
+                self.fail(
+                    LedgerFailure.MALFORMED_ENTRY,
+                    f"a {INCARNATION_STARTED} entry without a known cause",
+                    entry,
+                )
+            elif cause != rule:
+                self.fail(
+                    LedgerFailure.MALFORMED_ENTRY,
+                    f"a {INCARNATION_STARTED} entry whose cause {cause} is not "
+                    "what its identities show",
+                    entry,
+                )
         if self.previous is not None and entry.incarnation != (
             self.previous.incarnation
         ):
             self.started[entry.incarnation] = entry.seq
 
-    def check_explanation(self, entry: StoredEntry, body: Body) -> None:
-        attributes = body.value["attributes"]
-        named = attributes.get("incarnation", entry.incarnation)
-        reason = attributes.get("reason")
-        if not is_int(named) or (
-            entry.type == MAINTENANCE and not isinstance(reason, str)
-        ):
+    def check_cluster_changed(self, entry: StoredEntry, body: Body) -> None:
+        rule = self._rule_of(entry, body.value["attributes"], {"from", "to"})
+        if rule is not None and rule != CLUSTER_CHANGED:
             self.fail(
                 LedgerFailure.MALFORMED_ENTRY,
-                f"a {entry.type} entry without a reason code or with an "
-                "incarnation that is not a number",
+                f"a {CLUSTER_CHANGED} entry whose identities do not show a pg_upgrade",
                 entry,
             )
-            return
-        self.explained.add(named)
-
-    def check_cluster_changed(self, entry: StoredEntry, body: Body) -> None:
         self.note(
             LedgerNote.CLUSTER_CHANGED,
             "the cluster identity changed (pg_upgrade); compare the chain "
             "against the newest external anchor",
             entry,
         )
+
+    def check_maintenance(self, entry: StoredEntry, body: Body) -> None:
+        attributes = body.value["attributes"]
+        named = attributes.get("incarnation")
+        reason = attributes.get("reason")
+        if (
+            set(attributes) != {"incarnation", "reason"}
+            or not is_int(named)
+            or not isinstance(reason, str)
+            or not _REASON_CODE.fullmatch(reason)
+            or _schema.is_reserved(reason)
+        ):
+            self.fail(
+                LedgerFailure.MALFORMED_ENTRY,
+                f"a {MAINTENANCE} entry whose attributes are not an incarnation "
+                "and a reason code",
+                entry,
+            )
+            return
+        if named != entry.incarnation:
+            self.fail(
+                LedgerFailure.MALFORMED_ENTRY,
+                f"a {MAINTENANCE} entry naming incarnation {named}, not the one "
+                f"it was appended in, {entry.incarnation}",
+                entry,
+            )
+            return
+        self.explained.add(named)
 
     # The end.
 
@@ -884,8 +995,8 @@ class ChainVerifier:
             if incarnation not in self.explained:
                 self.note(
                     LedgerNote.UNEXPLAINED_INCARNATION,
-                    f"incarnation {incarnation} is explained by neither "
-                    f"{MAINTENANCE} nor {RESTORED}",
+                    f"incarnation {incarnation} is not explained by a "
+                    f"{MAINTENANCE} entry",
                     seq=seq,
                 )
 
@@ -906,9 +1017,8 @@ ENTRY_CHECKS: dict[str, EntryCheck] = {
     CONFIG_CHANGED: ChainVerifier.check_config,
     ERASED: ChainVerifier.check_receipt,
     INCARNATION_STARTED: ChainVerifier.check_incarnation_started,
-    MAINTENANCE: ChainVerifier.check_explanation,
-    RESTORED: ChainVerifier.check_explanation,
     CLUSTER_CHANGED: ChainVerifier.check_cluster_changed,
+    MAINTENANCE: ChainVerifier.check_maintenance,
 }
 """The checks of the package's own entry types, by type. A ``ledger.`` type
 missing here is an ``UNKNOWN_TYPE`` note."""
@@ -974,3 +1084,36 @@ def _uuid(value: object) -> uuid.UUID | None:
     except ValueError:
         return None
     return parsed if str(parsed) == value else None
+
+
+Identity = tuple[int, int, int, int]
+"""A cluster identity: system identifier, timeline, table OID, major version."""
+
+
+def _identity(value: object) -> Identity | None:
+    if not isinstance(value, dict) or set(value) != IDENTITY_KEYS:
+        return None
+    system = value["system_identifier"]
+    numbers = (value["timeline"], value["table_oid"], value["server_major"])
+    if not (
+        isinstance(system, str)
+        and _DECIMAL.fullmatch(system)
+        and all(is_int(n) for n in numbers)
+    ):
+        return None
+    return (int(system), int(numbers[0]), int(numbers[1]), int(numbers[2]))
+
+
+def _rule(old: Identity, new: Identity) -> str | None:
+    """What restore detection writes for a change from ``old`` to ``new``,
+    by the rules of ``_migrations``: a cause, ``ledger.cluster_changed``, or
+    ``None`` when nothing it watches changed."""
+    system, timeline, oid, major = old
+    new_system, new_timeline, new_oid, new_major = new
+    if new_oid != oid:
+        return NEW_CLUSTER if new_system != system else RECREATED
+    if new_system != system:
+        return CLUSTER_CHANGED if new_major > major else NEW_CLUSTER
+    if new_timeline != timeline:
+        return NEW_TIMELINE
+    return None

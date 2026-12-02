@@ -7,11 +7,12 @@ inside a transaction is read in it.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from sqlalchemy import Connection, Select, select, tuple_
+from sqlalchemy import Connection, Select, func, select, tuple_
 
 from audit_trail import _pg
 from audit_trail.integrity._types import read_exactly
@@ -300,3 +301,28 @@ def read_positions(
         ):
             out[int(level), int(index)] = bytes(digest)
     return out
+
+
+def read_receipt_before(
+    conn: Connection,
+    tables: LedgerTables,
+    chain: str,
+    receipt_type: str,
+    entry_id: uuid.UUID,
+    *,
+    before: int,
+    own: bool,
+) -> int | None:
+    """The lowest ``seq`` below ``before`` of a ``receipt_type`` entry whose
+    ``attributes`` name ``entry_id``, or ``None``."""
+    entry = tables.entry
+    with reading(conn, own):
+        seq = conn.execute(
+            select(func.min(entry.c.seq)).where(
+                entry.c.chain == chain,
+                entry.c.seq < before,
+                entry.c.type == receipt_type,
+                entry.c.attributes["entry_id"].astext == str(entry_id),
+            )
+        ).scalar_one_or_none()
+    return None if seq is None else int(seq)

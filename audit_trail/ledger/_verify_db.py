@@ -12,6 +12,7 @@ receipt explains them.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
@@ -19,7 +20,7 @@ from sqlalchemy import Connection
 
 from audit_trail.integrity import _merkle
 from audit_trail.ledger import _schema
-from audit_trail.ledger._entry import CHAIN_STARTED
+from audit_trail.ledger._entry import CHAIN_STARTED, CONFIG_CHANGED, ERASED
 from audit_trail.ledger._proof import frontier_positions, serve_consistency
 from audit_trail.ledger._read import (
     read_entries,
@@ -28,13 +29,12 @@ from audit_trail.ledger._read import (
     read_level,
     read_of_type_after,
     read_positions,
+    read_receipt_before,
     read_state,
     reading,
 )
 from audit_trail.ledger._schema import LedgerTables
 from audit_trail.ledger._verify import (
-    CONFIG_CHANGED,
-    ERASED,
     ChainVerifier,
     LedgerFailure,
     LedgerFinding,
@@ -119,6 +119,17 @@ class _Source:
             ERASED,
             after=size,
             chunk_rows=self.chunk_rows,
+            own=self.own,
+        )
+
+    def receipt_before(self, entry_id: uuid.UUID, seq: int) -> int | None:
+        return read_receipt_before(
+            self.conn,
+            self.tables,
+            self.chain,
+            ERASED,
+            entry_id,
+            before=seq,
             own=self.own,
         )
 

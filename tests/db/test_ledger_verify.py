@@ -2,8 +2,10 @@
 
 Each tamper runs as the table owner, then ``rebuild`` recomputes the leaves,
 nodes and state from the rows as they now are, so that a test sees only the
-finding it is about. Entries of package types the package cannot write yet
-are appended through the inner append function, as the owner.
+finding it is about. Package entries come from ``erase``, ``change_config``,
+``record_maintenance`` and restore detection, under an identity set as in
+``test_ledger_incarnations``; only tampers append them through the inner
+append function, as the owner.
 """
 
 from __future__ import annotations
@@ -32,9 +34,10 @@ from audit_trail.ledger import (
     LedgerReport,
     LedgerTables,
 )
-from audit_trail.ledger._entry import encode_entry
+from audit_trail.ledger._entry import EncodedEntry, encode_entry
 from audit_trail.ledger._schema import is_reserved
 from audit_trail.ledger._verify import commitment_of
+from tests.db.test_ledger_incarnations import NEW_SYSTEM, OLD, Identity, observe
 
 CHAIN = "box-1"
 CONFIG = ChainConfig(reason_codes=("RETENTION",), protected_types=("doc.signed",))
@@ -45,6 +48,7 @@ def tables(engine: Engine, schema: str) -> LedgerTables:
     built = ledger.build_ledger_tables(schema=schema)
     with engine.begin() as conn:
         ledger.create_ledger_tables(conn, built)
+        observe(conn, built, OLD)
     return built
 
 
@@ -187,23 +191,76 @@ def entry_at(conn: Connection, tables: LedgerTables, seq: int) -> Any:
     ).one()
 
 
-def receipt(target: Any, reason: str = "RETENTION", **changes: Any) -> Entry:
+def receipt(target: Any, **changes: Any) -> Entry:
     attributes = {
         "entry_id": str(target.entry_id),
         "incarnation": target.incarnation,
+        "reason_code": "RETENTION",
         "seq": target.seq,
-        "reason": reason,
         **changes,
     }
     return Entry("ledger.erased", attributes=attributes)
 
 
-def erase(conn: Connection, tables: LedgerTables, at: int, **changes: Any) -> None:
-    """Erase as the RFC says ``erase`` does: delete the payload, append a receipt."""
+def erase(
+    conn: Connection, tables: LedgerTables, at: int, reason: str = "RETENTION"
+) -> None:
+    """Erase the entry at ``at`` with ``ledger.erase``."""
+    ledger.erase(conn, tables, CHAIN, entry_at(conn, tables, at).entry_id, reason)
+
+
+def forge_erase(
+    conn: Connection, tables: LedgerTables, at: int, **changes: Any
+) -> None:
+    """Delete the payload and append a receipt as the owner, past the checks
+    of the erase function."""
     target = entry_at(conn, tables, at)
     payload = tables.payload
     conn.execute(delete(payload).where(payload.c.chain == CHAIN, payload.c.seq == at))
     append_package(conn, tables, [receipt(target, **changes)])
+
+
+def forge(
+    conn: Connection,
+    tables: LedgerTables,
+    entry: Entry,
+    *,
+    incarnation: int | None = None,
+) -> int:
+    """Append a package entry as the owner, declared at its append time as
+    the functions write them, optionally in a new ``incarnation``."""
+    if incarnation is not None:
+        conn.execute(update(tables.state).values(incarnation=incarnation))
+    (head,) = append_package(conn, tables, [entry])
+    row = entry_at(conn, tables, head.seq)
+    encoded = replace_entry(
+        conn,
+        tables,
+        head.seq,
+        dataclasses.replace(entry, entry_id=row.entry_id, declared_at=row.appended_at),
+    )
+    payload = tables.payload
+    conn.execute(
+        delete(payload).where(payload.c.chain == CHAIN, payload.c.seq == head.seq)
+    )
+    for item in encoded.payload:
+        conn.execute(
+            payload.insert().values(
+                chain=CHAIN,
+                seq=head.seq,
+                group_name=item.group,
+                salt=item.salt,
+                value=item.value,
+            )
+        )
+    rebuild(conn, tables)
+    return head.seq
+
+
+def restore(conn: Connection, tables: LedgerTables, identity: Identity) -> list[Head]:
+    """Observe ``identity``, then append, which detects the change."""
+    observe(conn, tables, identity)
+    return ledger.append_many(conn, tables, CHAIN, [Entry("note.added")])
 
 
 def failures(report: LedgerReport) -> set[LedgerFailure | LedgerNote]:
@@ -272,9 +329,10 @@ def test_inclusion_proofs_check_against_every_head(
                 assert (proof.seq, proof.size) == (seq, size)
                 assert proof.leaf_hash == heads[seq].leaf_hash
                 assert proof.root == head.root
-                assert _merkle.verify_inclusion(
-                    heads[seq].leaf_hash, seq - 1, size, list(proof.path), head.root
-                )
+                assert proof.verify(head.root, heads[seq].leaf_hash)
+                assert proof.verify(head.root)
+                assert not proof.verify(bytes(32))
+                assert not proof.verify(head.root, bytes(32))
         current = ledger.inclusion_proof(conn, tables, CHAIN, 7)
         assert current.size == 20
         assert current.root == heads[20].root
@@ -291,9 +349,9 @@ def test_consistency_proofs_check_between_every_pair_of_heads(
                     conn, tables, CHAIN, old_size, new_size
                 )
                 assert (proof.old_root, proof.new_root) == (old_root, new.root)
-                assert _merkle.verify_consistency(
-                    old_size, new_size, old_root, new.root, list(proof.path)
-                )
+                assert proof.verify(old_root, new.root)
+                # The empty tree is consistent with every tree.
+                assert proof.verify(old_root, bytes(32)) is (old_size == 0)
         assert ledger.consistency_proof(conn, tables, CHAIN, 3).new_size == 20
 
 
@@ -655,9 +713,12 @@ def test_payload_missing(
     assert "name" in report.failures[0].detail
 
 
-def replace_entry(conn: Connection, tables: LedgerTables, seq: int, new: Entry) -> None:
+def replace_entry(
+    conn: Connection, tables: LedgerTables, seq: int, new: Entry
+) -> EncodedEntry:
     """Put another entry at ``seq``, its columns copying its body."""
-    body = encode_entry(new, package=is_reserved(new.type)).body
+    encoded = encode_entry(new, package=is_reserved(new.type))
+    body = encoded.body
     entry = tables.entry
     conn.execute(
         update(entry)
@@ -672,6 +733,7 @@ def replace_entry(conn: Connection, tables: LedgerTables, seq: int, new: Entry) 
             attributes=dict(new.attributes),
         )
     )
+    return encoded
 
 
 def test_chain_start_missing(
@@ -819,6 +881,8 @@ def test_an_erased_entry_with_its_receipt_is_noted(
     with engine.begin() as conn:
         erase(conn, tables, 3)
         erase(conn, tables, 7)
+        attributes = entry_at(conn, tables, 21).attributes
+    assert set(attributes) == {"entry_id", "incarnation", "reason_code", "seq"}
     report = run(engine, tables)
     assert report.status is Status.VALID_WITH_NOTES, report.failures
     erased = [n for n in report.notes if n.kind is LedgerNote.ERASED]
@@ -860,9 +924,10 @@ def state_frontier(heads: dict[int, Head]) -> list[bytes]:
 @pytest.mark.parametrize(
     ("seq", "changes", "detail"),
     [
-        pytest.param(3, {"reason": "OTHER"}, "reason code", id="reason"),
+        pytest.param(3, {"reason_code": "OTHER"}, "reason code", id="reason"),
         pytest.param(20, {}, "protected type", id="protected"),
         pytest.param(1, {}, "package's own", id="package-entry"),
+        pytest.param(4, {}, "had no payload", id="no-payload"),
         pytest.param(3, {"entry_id": str(uuid.uuid4())}, "entry id", id="entry-id"),
         pytest.param(3, {"incarnation": 2}, "incarnation", id="incarnation"),
         pytest.param(3, {"seq": 99}, "no earlier entry", id="seq"),
@@ -877,7 +942,7 @@ def test_receipt_mismatch(
     detail: str,
 ) -> None:
     with engine.begin() as conn:
-        erase(conn, tables, seq, **changes)
+        forge_erase(conn, tables, seq, **changes)
     report = run(engine, tables)
     assert LedgerFailure.RECEIPT_MISMATCH in failures(report), report.failures
     mismatch = next(
@@ -892,6 +957,28 @@ def test_receipt_mismatch(
     }
 
 
+def test_a_second_receipt_for_an_entry_fails(
+    engine: Engine, tables: LedgerTables, heads: dict[int, Head]
+) -> None:
+    with engine.begin() as conn:
+        erase(conn, tables, 3)
+        append_package(conn, tables, [receipt(entry_at(conn, tables, 3))])
+    report = run(engine, tables)
+    only(report, LedgerFailure.RECEIPT_MISMATCH)
+    assert report.failures[0].seq == 22
+    assert "seq 21 erased already" in report.failures[0].detail
+    assert [(n.kind, n.seq) for n in report.notes] == [(LedgerNote.ERASED, 3)]
+    # Also when the first receipt is before the earlier head.
+    with engine.begin() as conn:
+        conn.execute(delete(tables.entry).where(tables.entry.c.seq == 22))
+        rebuild(conn, tables)
+    first = run(engine, tables)
+    assert first.failures == []
+    with engine.begin() as conn:
+        append_package(conn, tables, [receipt(entry_at(conn, tables, 3))])
+    only(run(engine, tables, since=first), LedgerFailure.RECEIPT_MISMATCH)
+
+
 def test_a_receipt_whose_target_kept_its_payload(
     engine: Engine, tables: LedgerTables, heads: dict[int, Head]
 ) -> None:
@@ -902,11 +989,19 @@ def test_a_receipt_whose_target_kept_its_payload(
     assert "payload" in report.failures[0].detail
 
 
+@pytest.mark.parametrize("change", ["only-seq", "reason", "extra"])
 def test_a_receipt_without_its_fields_is_malformed(
-    engine: Engine, tables: LedgerTables, heads: dict[int, Head]
+    engine: Engine, tables: LedgerTables, heads: dict[int, Head], change: str
 ) -> None:
     with engine.begin() as conn:
-        append_package(conn, tables, [Entry("ledger.erased", attributes={"seq": 3})])
+        attributes = dict(receipt(entry_at(conn, tables, 3)).attributes)
+        if change == "only-seq":
+            attributes = {"seq": 3}
+        elif change == "reason":
+            attributes["reason"] = attributes.pop("reason_code")
+        else:
+            attributes["note"] = "x"
+        append_package(conn, tables, [Entry("ledger.erased", attributes=attributes)])
     only(run(engine, tables), LedgerFailure.MALFORMED_ENTRY)
 
 
@@ -915,24 +1010,41 @@ def test_a_config_change_is_followed(
 ) -> None:
     changed = ChainConfig(reason_codes=("RETENTION", "LEGAL"))
     with engine.begin() as conn:
-        append_package(
-            conn, tables, [Entry("ledger.config_changed", attributes=changed.as_dict())]
-        )
-    # Not recorded in the config table yet.
-    only(run(engine, tables), LedgerFailure.CONFIG_MISMATCH)
-    with engine.begin() as conn:
-        conn.execute(
-            update(tables.config).values(
-                reason_codes=["RETENTION", "LEGAL"],
-                protected_types=[],
-                recorded_seq=21,
-            )
-        )
+        ledger.change_config(conn, tables, CHAIN, changed)
         # Under the new config, the reason code and the type are allowed.
         erase(conn, tables, 20, reason="LEGAL")
+        recorded = conn.execute(select(tables.config.c.recorded_seq)).scalar_one()
+    assert recorded == 21
     report = run(engine, tables)
     assert report.status is Status.VALID_WITH_NOTES, report.failures
     assert report.kinds() == {LedgerNote.ERASED}
+
+
+def test_a_config_change_not_in_the_config_table_fails(
+    engine: Engine, tables: LedgerTables, heads: dict[int, Head]
+) -> None:
+    changed = ChainConfig(reason_codes=("RETENTION", "LEGAL"))
+    with engine.begin() as conn:
+        append_package(
+            conn, tables, [Entry("ledger.config_changed", attributes=changed.as_dict())]
+        )
+    only(run(engine, tables), LedgerFailure.CONFIG_MISMATCH)
+
+
+def test_a_config_change_of_detect_restores_is_malformed(
+    engine: Engine, tables: LedgerTables, heads: dict[int, Head]
+) -> None:
+    changed = dataclasses.replace(CONFIG, detect_restores=False)
+    with engine.begin() as conn:
+        append_package(
+            conn, tables, [Entry("ledger.config_changed", attributes=changed.as_dict())]
+        )
+        conn.execute(
+            update(tables.config).values(detect_restores=False, recorded_seq=21)
+        )
+    report = run(engine, tables)
+    only(report, LedgerFailure.MALFORMED_ENTRY)
+    assert "detect_restores" in report.failures[0].detail
 
 
 def test_a_config_entry_without_a_config_is_malformed(
@@ -947,83 +1059,227 @@ def test_a_config_entry_without_a_config_is_malformed(
     only(run(engine, tables), LedgerFailure.MALFORMED_ENTRY)
 
 
-def start_incarnation(
-    conn: Connection, tables: LedgerTables, cause: str = "new_cluster"
-) -> list[Head]:
-    """Start an incarnation as the append function will on a restore."""
-    conn.execute(
-        update(tables.state).values(incarnation=tables.state.c.incarnation + 1)
-    )
-    return append_package(
-        conn, tables, [Entry("ledger.incarnation_started", attributes={"cause": cause})]
-    )
-
-
+@pytest.mark.parametrize(
+    ("identity", "cause"),
+    [
+        pytest.param(dataclasses.replace(OLD, timeline=2), "new_timeline", id="pitr"),
+        pytest.param(
+            dataclasses.replace(OLD, system_identifier=NEW_SYSTEM),
+            "new_cluster",
+            id="new-cluster",
+        ),
+        pytest.param(
+            dataclasses.replace(OLD, table_oid=24581), "recreated", id="recreated"
+        ),
+    ],
+)
 def test_an_unexplained_incarnation_is_noted(
-    engine: Engine, tables: LedgerTables, heads: dict[int, Head]
+    engine: Engine,
+    tables: LedgerTables,
+    heads: dict[int, Head],
+    identity: Identity,
+    cause: str,
 ) -> None:
     with engine.begin() as conn:
-        (started,) = start_incarnation(conn, tables)
-        ledger.append(conn, tables, CHAIN, Entry("note.added"))
-    assert started.incarnation == 2
+        (note,) = restore(conn, tables, identity)
+        started = entry_at(conn, tables, 21)
+    assert (note.seq, note.incarnation) == (22, 2)
+    assert (started.type, started.incarnation) == ("ledger.incarnation_started", 2)
+    assert started.attributes["cause"] == cause
     report = run(engine, tables)
     assert report.status is Status.VALID_WITH_NOTES, report.failures
-    (note,) = report.notes
-    assert (note.kind, note.seq) == (LedgerNote.UNEXPLAINED_INCARNATION, 21)
+    (finding,) = report.notes
+    assert (finding.kind, finding.seq) == (LedgerNote.UNEXPLAINED_INCARNATION, 21)
     assert report.head.incarnation == 2
 
 
-@pytest.mark.parametrize(
-    "explanation",
-    [
-        Entry("ledger.maintenance", attributes={"reason": "UPGRADE"}),
-        Entry("ledger.maintenance", attributes={"reason": "UPGRADE", "incarnation": 2}),
-        Entry("ledger.restored", attributes={"incarnation": 2}),
-    ],
-)
+@pytest.mark.parametrize("actor", [None, "ops"])
 def test_an_explained_incarnation_is_not_noted(
-    engine: Engine, tables: LedgerTables, heads: dict[int, Head], explanation: Entry
+    engine: Engine, tables: LedgerTables, heads: dict[int, Head], actor: str | None
 ) -> None:
     with engine.begin() as conn:
-        start_incarnation(conn, tables, "new_timeline")
-        ledger.append(conn, tables, CHAIN, Entry("note.added"))
-        append_package(conn, tables, [explanation])
+        restore(conn, tables, dataclasses.replace(OLD, timeline=2))
+        ledger.record_maintenance(conn, tables, CHAIN, "UPGRADE", actor=actor)
     report = run(engine, tables)
     assert report.status is Status.VALID, report.failures + report.notes
 
 
-def test_an_explanation_of_another_incarnation_explains_nothing(
+def test_maintenance_before_a_restore_explains_nothing(
     engine: Engine, tables: LedgerTables, heads: dict[int, Head]
 ) -> None:
     with engine.begin() as conn:
-        start_incarnation(conn, tables)
-        append_package(
-            conn,
-            tables,
-            [Entry("ledger.maintenance", attributes={"reason": "X", "incarnation": 1})],
-        )
+        ledger.record_maintenance(conn, tables, CHAIN, "UPGRADE")
+        restore(conn, tables, dataclasses.replace(OLD, timeline=2))
     assert run(engine, tables).kinds() == {LedgerNote.UNEXPLAINED_INCARNATION}
 
 
-def test_an_incarnation_started_without_a_known_cause_is_malformed(
+@pytest.mark.parametrize(
+    ("attributes", "detail"),
+    [
+        pytest.param(
+            {"incarnation": 1, "reason": "UPGRADE"}, "naming incarnation 1", id="other"
+        ),
+        pytest.param({"reason": "UPGRADE"}, "attributes", id="no-incarnation"),
+        pytest.param(
+            {"incarnation": 2, "reason": "ledger.x"}, "attributes", id="reserved"
+        ),
+        pytest.param({"incarnation": 2, "reason": "1x"}, "attributes", id="pattern"),
+        pytest.param(
+            {"incarnation": 2, "reason": "UPGRADE", "note": "x"},
+            "attributes",
+            id="extra",
+        ),
+    ],
+)
+def test_a_malformed_maintenance_entry_explains_nothing(
+    engine: Engine,
+    tables: LedgerTables,
+    heads: dict[int, Head],
+    attributes: dict[str, Any],
+    detail: str,
+) -> None:
+    with engine.begin() as conn:
+        restore(conn, tables, dataclasses.replace(OLD, timeline=2))
+        forge(conn, tables, Entry("ledger.maintenance", attributes=attributes))
+    report = run(engine, tables)
+    only(report, LedgerFailure.MALFORMED_ENTRY)
+    assert report.failures[0].seq == 23
+    assert detail in report.failures[0].detail
+    assert report.kinds() == {
+        LedgerFailure.MALFORMED_ENTRY,
+        LedgerNote.UNEXPLAINED_INCARNATION,
+    }
+
+
+def identities(old: Identity, new: Identity) -> dict[str, Any]:
+    return {"from": old.as_json(), "to": new.as_json()}
+
+
+PITR = dataclasses.replace(OLD, timeline=2)
+UPGRADE = dataclasses.replace(OLD, system_identifier=NEW_SYSTEM, server_major=18)
+
+
+@pytest.mark.parametrize(
+    ("attributes", "detail"),
+    [
+        pytest.param({"cause": "flood", **identities(OLD, PITR)}, "cause", id="flood"),
+        pytest.param(
+            {"cause": "recreated", **identities(OLD, PITR)},
+            "not what its identities show",
+            id="wrong-cause",
+        ),
+        pytest.param(
+            {"cause": "new_timeline", **identities(OLD, OLD)},
+            "not what its identities show",
+            id="no-change",
+        ),
+        pytest.param({"cause": "new_timeline"}, "identities", id="no-identities"),
+        pytest.param(
+            {
+                "cause": "new_timeline",
+                "from": {**OLD.as_json(), "system_identifier": OLD.system_identifier},
+                "to": PITR.as_json(),
+            },
+            "identities",
+            id="number-system-identifier",
+        ),
+        pytest.param(
+            {
+                "cause": "new_timeline",
+                "from": {**OLD.as_json(), "system_identifier": "07"},
+                "to": PITR.as_json(),
+            },
+            "identities",
+            id="leading-zero",
+        ),
+        pytest.param(
+            {
+                "cause": "new_timeline",
+                "from": {k: v for k, v in OLD.as_json().items() if k != "timeline"},
+                "to": PITR.as_json(),
+            },
+            "identities",
+            id="missing-member",
+        ),
+    ],
+)
+def test_a_malformed_incarnation_start(
+    engine: Engine,
+    tables: LedgerTables,
+    heads: dict[int, Head],
+    attributes: dict[str, Any],
+    detail: str,
+) -> None:
+    with engine.begin() as conn:
+        forge(
+            conn,
+            tables,
+            Entry("ledger.incarnation_started", attributes=attributes),
+            incarnation=2,
+        )
+    report = run(engine, tables)
+    only(report, LedgerFailure.MALFORMED_ENTRY)
+    assert detail in report.failures[0].detail
+
+
+@pytest.mark.parametrize(
+    ("changes", "detail"),
+    [
+        pytest.param({"actor": "u1"}, "has an actor", id="actor"),
+        pytest.param({"payload": {"name": "x"}}, "commits to payload", id="payload"),
+        pytest.param({"type_version": 2}, "type_version", id="version"),
+    ],
+)
+def test_a_package_entry_written_otherwise_is_malformed(
+    engine: Engine,
+    tables: LedgerTables,
+    heads: dict[int, Head],
+    changes: dict[str, Any],
+    detail: str,
+) -> None:
+    entry = Entry(
+        "ledger.incarnation_started",
+        attributes={"cause": "new_timeline", **identities(OLD, PITR)},
+        **changes,
+    )
+    with engine.begin() as conn:
+        forge(conn, tables, entry, incarnation=2)
+    report = run(engine, tables)
+    only(report, LedgerFailure.MALFORMED_ENTRY)
+    assert detail in report.failures[0].detail
+
+
+def test_a_package_entry_declared_after_its_append_time_is_malformed(
     engine: Engine, tables: LedgerTables, heads: dict[int, Head]
 ) -> None:
     with engine.begin() as conn:
-        start_incarnation(conn, tables, "flood")
         append_package(
-            conn, tables, [Entry("ledger.maintenance", attributes={"reason": "X"})]
+            conn,
+            tables,
+            [
+                Entry(
+                    "ledger.maintenance",
+                    attributes={"incarnation": 1, "reason": "X"},
+                    declared_at=datetime.now(UTC) + timedelta(days=1),
+                )
+            ],
         )
-    only(run(engine, tables), LedgerFailure.MALFORMED_ENTRY)
+    report = run(engine, tables)
+    only(report, LedgerFailure.MALFORMED_ENTRY)
+    assert "declared after its append time" in report.failures[0].detail
 
 
 def test_an_incarnation_started_in_the_same_incarnation_fails(
     engine: Engine, tables: LedgerTables, heads: dict[int, Head]
 ) -> None:
     with engine.begin() as conn:
-        append_package(
+        forge(
             conn,
             tables,
-            [Entry("ledger.incarnation_started", attributes={"cause": "recreated"})],
+            Entry(
+                "ledger.incarnation_started",
+                attributes={"cause": "new_timeline", **identities(OLD, PITR)},
+            ),
         )
     only(run(engine, tables), LedgerFailure.INCARNATION_MISMATCH)
 
@@ -1032,20 +1288,40 @@ def test_a_cluster_change_and_an_unknown_package_type_are_noted(
     engine: Engine, tables: LedgerTables, heads: dict[int, Head]
 ) -> None:
     with engine.begin() as conn:
-        append_package(
-            conn,
-            tables,
-            [
-                Entry("ledger.cluster_changed", attributes={"old": {}, "new": {}}),
-                Entry("ledger.from_the_future"),
-            ],
-        )
+        (note,) = restore(conn, tables, UPGRADE)
+        append_package(conn, tables, [Entry("ledger.from_the_future")])
+        assert entry_at(conn, tables, 21).type == "ledger.cluster_changed"
+    assert (note.seq, note.incarnation) == (22, 1)
     report = run(engine, tables)
     assert report.status is Status.VALID_WITH_NOTES, report.failures
     assert [(n.kind, n.seq) for n in report.notes] == [
         (LedgerNote.CLUSTER_CHANGED, 21),
-        (LedgerNote.UNKNOWN_TYPE, 22),
+        (LedgerNote.UNKNOWN_TYPE, 23),
     ]
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        pytest.param(identities(OLD, PITR), id="not-an-upgrade"),
+        pytest.param({"old": {}, "new": {}}, id="other-members"),
+        pytest.param({"cause": "new_cluster", **identities(OLD, UPGRADE)}, id="cause"),
+    ],
+)
+def test_a_malformed_cluster_change(
+    engine: Engine,
+    tables: LedgerTables,
+    heads: dict[int, Head],
+    attributes: dict[str, Any],
+) -> None:
+    with engine.begin() as conn:
+        forge(conn, tables, Entry("ledger.cluster_changed", attributes=attributes))
+    report = run(engine, tables)
+    only(report, LedgerFailure.MALFORMED_ENTRY)
+    assert report.kinds() == {
+        LedgerFailure.MALFORMED_ENTRY,
+        LedgerNote.CLUSTER_CHANGED,
+    }
 
 
 def test_clock_back_is_a_note(
@@ -1114,7 +1390,7 @@ def test_since_checks_the_new_entries(
     with engine.begin() as conn:
         ledger.append_many(conn, tables, CHAIN, [Entry("note.added") for _ in range(3)])
         conn.execute(update(entry).where(entry.c.seq == 22).values(actor="x"))
-        erase(conn, tables, 3, reason="NOPE")
+        forge_erase(conn, tables, 3, reason_code="NOPE")
     report = run(engine, tables, since=first)
     assert failures(report) == {
         LedgerFailure.COLUMN_MISMATCH,
@@ -1188,10 +1464,6 @@ async def test_async_forms(
         again = await ledger.averify(conn, tables, CHAIN, since=report)
         assert again.since == 7
         inclusion = await ledger.ainclusion_proof(conn, tables, CHAIN, 1, 7)
-        assert _merkle.verify_inclusion(
-            first.leaf_hash, 0, 7, list(inclusion.path), many[-1].root
-        )
+        assert inclusion.verify(many[-1].root, first.leaf_hash)
         consistency = await ledger.aconsistency_proof(conn, tables, CHAIN, 1)
-        assert _merkle.verify_consistency(
-            1, 7, first.root, many[-1].root, list(consistency.path)
-        )
+        assert consistency.verify(first.root, many[-1].root)
