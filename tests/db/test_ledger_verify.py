@@ -1429,6 +1429,54 @@ def test_a_malformed_cluster_change(
     }
 
 
+def made_up_restore() -> Entry:
+    """A ``ledger.restored`` of its form explaining incarnation 2, under a
+    made-up checkpoint, which fails it with ``RESTORE_MISMATCH``."""
+    checkpoint = ledger.LedgerCheckpoint(f"host.example/{CHAIN}/i1", 3, bytes(32))
+    return Entry(
+        "ledger.restored",
+        attributes={
+            "checkpoint": checkpoint.to_note(),
+            "incarnation": 2,
+            "journal": None,
+            "lost": None,
+            "proof": [],
+            "proven": {"root": base64.b64encode(bytes(32)).decode(), "size": 3},
+            "reapplied": 0,
+            "restored_size": 20,
+        },
+    )
+
+
+HELD = "which holds a ledger.restored entry already"
+
+
+@pytest.mark.parametrize("malformed", [False, True], ids=["read", "malformed"])
+def test_a_second_restore_fails_alike_from_the_start_and_from_between(
+    engine: Engine, tables: LedgerTables, heads: dict[int, Head], malformed: bool
+) -> None:
+    """Restore detection starts incarnation 2 at 21; ``ledger.restored`` at 23
+    takes the incarnation, also when its body is malformed, so the one at 24
+    may not explain it, in a whole run as in one from the head at 23."""
+    with engine.begin() as conn:
+        restore(conn, tables, PITR)
+        assert forge(conn, tables, made_up_restore()) == 23
+        if malformed:
+            set_body(conn, tables, 23, b"{}")
+            rebuild(conn, tables)
+    # The head at 23, as a run that took its failures for settled reports it.
+    between = dataclasses.replace(run(engine, tables), failures=[])
+    with engine.begin() as conn:
+        assert forge(conn, tables, made_up_restore()) == 24
+    for report in (run(engine, tables), run(engine, tables, since=between)):
+        (second,) = (
+            f
+            for f in report.failures
+            if f.seq == 24 and f.kind is LedgerFailure.RESTORE_MISMATCH
+        )
+        assert HELD in second.detail
+
+
 def test_clock_back_is_a_note(
     engine: Engine, tables: LedgerTables, heads: dict[int, Head]
 ) -> None:

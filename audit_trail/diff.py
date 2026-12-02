@@ -235,8 +235,19 @@ def object_type_of(obj: object) -> str:
     Returns:
         ``AuditOptions.object_type``, or the class name when it is not set.
     """
-    cls = type(obj)
-    return options_of(cls).object_type or cls.__name__
+    return object_type_for(type(obj))
+
+
+def object_type_for(model: type[Any]) -> str:
+    """Return the ``object_type`` of a model's instances.
+
+    Args:
+        model: A mapped class.
+
+    Returns:
+        ``AuditOptions.object_type``, or the class name when it is not set.
+    """
+    return options_of(model).object_type or model.__name__
 
 
 def field_policy(model: type[Any], key: str, column: Column[Any]) -> FieldPolicy | None:

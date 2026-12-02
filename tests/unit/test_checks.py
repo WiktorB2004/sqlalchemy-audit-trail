@@ -24,9 +24,11 @@ from sqlalchemy.types import TypeDecorator
 
 from audit_trail.checks import IssueCode, ModelIssue, check_models
 from audit_trail.config import AuditOptions
+from audit_trail.context import AuditContext
 from audit_trail.diff import FieldPolicyError
 from audit_trail.mixin import Audited
 from audit_trail.relations import track_relationships
+from audit_trail.visibility import UNRESTRICTED, TypeRule, by_actor_type
 
 
 class _AssociatedJSON(JSON):
@@ -433,3 +435,60 @@ def test_accepts_a_registry() -> None:
 def test_rejects_something_without_a_registry() -> None:
     with pytest.raises(TypeError, match="expected a registry"):
         check_models(object)
+
+
+def test_unknown_hidden_field_in_a_model_rule_is_an_error() -> None:
+    class Base(DeclarativeBase):
+        pass
+
+    class Employee(Base, Audited):
+        __tablename__ = "employee"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        kind: Mapped[str]
+        salary: Mapped[int]
+        note: Mapped[str] = mapped_column(info={"audit": "exclude"})
+        __mapper_args__ = {"polymorphic_on": "kind", "polymorphic_identity": "e"}  # noqa: RUF012
+
+        __audit__ = AuditOptions(
+            visibility={"user": TypeRule(hidden_fields={"salary", "salry", "note"})}
+        )
+
+    class Manager(Employee):
+        # Inherits the rule: its unknown fields are reported once, on Employee.
+        __mapper_args__ = {"polymorphic_identity": "m"}  # noqa: RUF012
+
+        __audit__ = AuditOptions(visibility={"user": TypeRule(hidden_fields={"bonus"})})
+
+    issues = check_models(Base)
+
+    assert _found(issues) == [
+        ("Employee", "note", "unknown-hidden-field"),
+        ("Employee", "salry", "unknown-hidden-field"),
+        ("Manager", "bonus", "unknown-hidden-field"),
+    ]
+    assert all(issue.level == "error" for issue in issues)
+    assert str(issues[1]) == (
+        "error: test_unknown_hidden_field_in_a_model_rule_is_an_error.<locals>."
+        "Employee.salry: test_unknown_hidden_field_in_a_model_rule_is_an_error."
+        "<locals>.Employee.__audit__.visibility['user'] hides 'salry', which is "
+        "not an attribute of test_unknown_hidden_field_in_a_model_rule_is_an_error."
+        "<locals>.Employee [unknown-hidden-field]"
+    )
+    # The same check by_actor_type runs on its first read.
+    resolve = by_actor_type({"user": UNRESTRICTED}, models=Base)
+    with pytest.raises(ValueError, match=r"hides 'note', which is excluded"):
+        resolve(AuditContext(actor_type="user"))
+
+
+def test_valid_model_rules_are_not_reported() -> None:
+    class Base(DeclarativeBase):
+        pass
+
+    class Invoice(Base, Audited):
+        __tablename__ = "invoice"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        iban: Mapped[str]
+
+        __audit__ = AuditOptions(visibility={"user": TypeRule(hidden_fields={"iban"})})
+
+    assert check_models(Base) == []

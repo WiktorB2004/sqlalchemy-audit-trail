@@ -67,6 +67,7 @@ Set the policy where the column is defined, with `mapped_column(info={"audit": .
 | `label` | callable returning the object's label, stored in `object_label` |
 | `scope` | callable returning the scope id (e.g. a tenant), stored in `scope_id` |
 | `target` | callable returning the parent object as `Target(type, id)` or a `(type, id)` tuple |
+| `visibility` | read rules per actor type, `{actor_type: TypeRule(...)}`, applied by `by_actor_type(..., models=Base)` (see [below](#visibility-rules)) |
 
 ### Labels, scope and target
 
@@ -110,6 +111,52 @@ class Post(Base, Audited):
 ```
 
 Changes are captured from the collection's append and remove events and merged to the net change, so appending and removing the same tag records nothing. Only collection relationships can be tracked, and only one side of a bidirectional relationship: tracking both sides would record every change twice, and `check_models()` reports it. See [limitations](../limitations.md#relationships) for what is not captured.
+
+### Visibility rules
+
+What some callers may not see of a model's entries can live on the model, next to its other options. `visibility` maps an actor type to a `TypeRule` (see [visibility](querying.md#visibility)):
+
+```python
+from audit_trail import (
+    UNRESTRICTED,
+    Audited,
+    AuditOptions,
+    AuditTrail,
+    TypeRule,
+    Visibility,
+    by_actor_type,
+)
+
+
+class Invoice(Base, Audited):
+    __tablename__ = "invoice"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    iban: Mapped[str]
+
+    __audit__ = AuditOptions(
+        visibility={
+            "user": TypeRule(hidden_fields={"iban"}),
+            "support": TypeRule(exclude_verbs={"entity.deleted"}),
+        },
+    )
+
+
+audit = AuditTrail(
+    engine,
+    visibility=by_actor_type(
+        {"user": Visibility(), "support": Visibility(), "admin": UNRESTRICTED},
+        models=Base,
+    ),
+)
+```
+
+`by_actor_type(..., models=Base)` adds each model's rules to that actor type's `Visibility` as `types[object_type]`, with the `object_type` the model's entries are written with. `models` also takes a registry, or a sequence of bases and registries when the models live in several. `audit.visibility_for(AuditContext(actor_type="user"))` shows the result.
+
+- **Rules are inherited.** A model's rules are those of every `__audit__` up its class hierarchy, narrowed together: a subclass that sets its own `__audit__` (say, only a `label`) keeps its bases' rules, under its own `object_type`.
+- **Rules only hide more.** A model rule also narrows an actor type mapped to `UNRESTRICTED` (in the example, an `admin` rule on `Invoice` would apply to admins). An actor type that is not in the mapping still gets `by_actor_type`'s `default`, which shows nothing.
+- **The models are read on the first read of the trail,** not when the resolver is built, so the order of imports does not matter; they are read again when a registry gains mappers.
+- **Hidden fields are checked.** Every hidden field must be an audited column or a tracked collection relationship (see [relationships](#relationships)) of the model. With `models=`, the same check applies to the mapping's (and `default`'s) `types` rules for a model's `object_type`, so a `types` rule naming a field that only a custom event of that `object_type` carries raises too. A field that fails makes the read raise a `ValueError` naming the model, the actor type and the field, until it is fixed; `check_models()` reports the model rules' fields as `unknown-hidden-field`, so CI catches them without building a resolver.
 
 ### JSON columns
 
@@ -163,6 +210,7 @@ def test_audited_models() -> None:
 | `sensitive-column` | error | a column whose name looks sensitive (`password`, `token`, `secret`, `*_key`, ...) has no explicit policy |
 | `relationship-both-sides` | error | both sides of one relationship are tracked |
 | `unknown-relationship` | error | `track_relationships` names something that is not a collection relationship |
+| `unknown-hidden-field` | error | a `visibility` rule hides a field that is not an audited column or tracked collection of the model (see [visibility rules](#visibility-rules)) |
 | `json-in-place` | warning | a JSON column is neither `Mutable` nor in `snapshot_on_load` |
 
 A column whose name only looks sensitive can be allowed with `check_models(Base, allow_names={"Invoice.token_count"})`.

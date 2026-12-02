@@ -11,8 +11,15 @@ import pytest
 
 from audit_trail.integrity._canonical import canonical
 from audit_trail.ledger import ChainConfig, Entry, LedgerFailure
-from audit_trail.ledger._entry import encode_entry
-from audit_trail.ledger._verify import ENTRY_CHECKS, config_of, read_body
+from audit_trail.ledger._entry import INCARNATION_STARTED, RESTORED, encode_entry
+from audit_trail.ledger._verify import (
+    ENTRY_CHECKS,
+    StoredEntry,
+    config_of,
+    incarnation_open,
+    is_int64,
+    read_body,
+)
 
 DIGEST = base64.b64encode(bytes(range(32))).decode()
 
@@ -136,3 +143,65 @@ def test_config_of_takes_exactly_a_config() -> None:
 
 def test_every_package_type_has_the_reserved_prefix() -> None:
     assert all(name.startswith("ledger.") for name in ENTRY_CHECKS)
+
+
+@pytest.mark.parametrize(
+    ("value", "fits"),
+    [
+        (0, True),
+        (2**63 - 1, True),
+        (-(2**63), True),
+        (2**63, False),
+        (-(2**63) - 1, False),
+        (2**64, False),
+        (True, False),
+        (1.0, False),
+    ],
+)
+def test_integers_read_fit_64_bits(value: object, fits: bool) -> None:
+    assert is_int64(value) is fits
+
+
+def stored(seq: int, incarnation: int, type_: str = "note.added") -> StoredEntry:
+    when = datetime(2026, 12, 2, tzinfo=UTC)
+    return StoredEntry(
+        seq,
+        incarnation,
+        uuid.UUID(int=seq),
+        type_,
+        1,
+        when,
+        None,
+        when,
+        {},
+        b"",
+        b"",
+        (),
+    )
+
+
+@pytest.mark.parametrize(
+    ("started", "restored", "open_"),
+    [
+        pytest.param(None, None, False, id="never-started"),
+        pytest.param(None, (4, 2), False, id="started-by-restored"),
+        pytest.param((4, 2), None, True, id="detected"),
+        pytest.param((4, 2), (5, 2), False, id="detected-and-restored"),
+        pytest.param((4, 2), (3, 1), True, id="restored-before"),
+        pytest.param((2, 1), None, False, id="detected-before"),
+        pytest.param((2, 1), (5, 2), False, id="restored-after-detected-before"),
+    ],
+)
+def test_incarnation_open(
+    started: tuple[int, int] | None, restored: tuple[int, int] | None, open_: bool
+) -> None:
+    """Whether a ledger.restored after entry 6, in incarnation 2, may explain
+    its incarnation, from the newest incarnation_started and restored."""
+    assert (
+        incarnation_open(
+            stored(6, 2),
+            None if started is None else stored(*started, INCARNATION_STARTED),
+            None if restored is None else stored(*restored, RESTORED),
+        )
+        is open_
+    )
