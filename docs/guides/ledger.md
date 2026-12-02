@@ -214,7 +214,9 @@ A head `(size, root)` commits to the first `size` entries; `(seq, leaf_hash)` is
 first = receipt  # the head of an earlier entry, kept by its writer
 with engine.connect() as conn:
     inclusion = ledger.inclusion_proof(conn, tables, "evidence", first.seq, latest.size)
-    consistency = ledger.consistency_proof(conn, tables, "evidence", first.size, latest.size)
+    consistency = ledger.consistency_proof(
+        conn, tables, "evidence", first.size, latest.size
+    )
 assert inclusion.verify(latest.root, leaf_hash=first.leaf_hash)
 assert consistency.verify(first.root, latest.root)
 ```
@@ -462,7 +464,9 @@ Without `verifier`, each recorded checkpoint is an `UNCHECKED_SIGNATURES` note. 
 
 ```python
 with engine.connect() as conn:
-    nightly = ledger.verify(conn, tables, "evidence", verifier=KEYS, key_history=HISTORY)
+    nightly = ledger.verify(
+        conn, tables, "evidence", verifier=KEYS, key_history=HISTORY
+    )
     report = ledger.verify(
         conn, tables, "evidence", since=nightly, verifier=KEYS, key_history=HISTORY
     )
