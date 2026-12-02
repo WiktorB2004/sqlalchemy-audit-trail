@@ -138,7 +138,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
 
 from audit_trail.integrity import _merkle
 from audit_trail.integrity._canonical import (
@@ -220,6 +220,13 @@ _GROUP = re.compile(_schema.GROUP_PATTERN)
 _TYPE = re.compile(_schema.TYPE_PATTERN)
 _REASON_CODE = re.compile(_schema.REASON_CODE_PATTERN)
 _DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)")
+
+
+def is_int64(value: object) -> TypeGuard[int]:
+    """Whether a parsed JSON value is an integer that fits a signed 64-bit
+    integer: the integers the ledger reads from bodies and bundle records.
+    A larger one is malformed, as other verifiers read them as 64 bits."""
+    return is_int(value) and -(2**63) <= value < 2**63
 
 
 class LedgerFailure(StrEnum):
@@ -1003,8 +1010,8 @@ class ChainVerifier:
             set(attributes) - {REAPPLIES} != RECEIPT_KEYS
             or (reapplied and _uuid(attributes[REAPPLIES]) is None)
             or target_id is None
-            or not is_int(target_seq)
-            or not is_int(target_incarnation)
+            or not is_int64(target_seq)
+            or not is_int64(target_incarnation)
             or not isinstance(reason, str)
         ):
             self.fail(
@@ -1190,8 +1197,8 @@ class ChainVerifier:
         if (
             set(attributes) != UPGRADE_KEYS
             or target_id is None
-            or not is_int(target_seq)
-            or not is_int(target_incarnation)
+            or not is_int64(target_seq)
+            or not is_int64(target_incarnation)
         ):
             self.fail(
                 LedgerFailure.MALFORMED_ENTRY,
@@ -1230,7 +1237,7 @@ class ChainVerifier:
         reason = attributes.get("reason")
         if (
             set(attributes) != {"incarnation", "reason"}
-            or not is_int(named)
+            or not is_int64(named)
             or not isinstance(reason, str)
             or not _REASON_CODE.fullmatch(reason)
             or _schema.is_reserved(reason)
@@ -1884,7 +1891,7 @@ def _identity(value: object) -> Identity | None:
     if not (
         isinstance(system, str)
         and _DECIMAL.fullmatch(system)
-        and all(is_int(n) for n in numbers)
+        and all(is_int64(n) for n in numbers)
     ):
         return None
     return (int(system), int(numbers[0]), int(numbers[1]), int(numbers[2]))
@@ -1927,13 +1934,13 @@ def _restored_checkpoint(attributes: Mapping[str, Any]) -> LedgerCheckpoint | No
     """The checkpoint of ``ledger.restored`` attributes with the right members
     and number types; ``None`` otherwise."""
     if set(attributes) != RESTORED_KEYS or not all(
-        is_int(attributes[k]) for k in ("incarnation", "reapplied", "restored_size")
+        is_int64(attributes[k]) for k in ("incarnation", "reapplied", "restored_size")
     ):
         return None
     lost = attributes["lost"]
     if attributes["reapplied"] < 0 or not (
         lost is None
-        or (isinstance(lost, list) and len(lost) == 2 and all(map(is_int, lost)))
+        or (isinstance(lost, list) and len(lost) == 2 and all(map(is_int64, lost)))
     ):
         return None
     journal = attributes["journal"]
@@ -1976,7 +1983,7 @@ def _proven_of(value: object) -> tuple[int, bytes] | None:
     if not isinstance(value, dict) or set(value) != {"root", "size"}:
         return None
     root = _digest(value["root"])
-    if root is None or not is_int(value["size"]) or value["size"] < 1:
+    if root is None or not is_int64(value["size"]) or value["size"] < 1:
         return None
     return int(value["size"]), root
 
@@ -1991,7 +1998,7 @@ def _steps_of(value: object) -> list[ProofStep] | None:
             return None
         root = _digest(item["root"])
         path = item["path"]
-        if root is None or not is_int(item["size"]) or not isinstance(path, list):
+        if root is None or not is_int64(item["size"]) or not isinstance(path, list):
             return None
         hashes = [_digest(h) for h in path]
         if any(h is None for h in hashes):

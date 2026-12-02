@@ -1,0 +1,32 @@
+{
+  "description": "RESTORE_MISMATCH, ERASED: the restored chain under an unsigned checkpoint, verified with an empty set of trusted keys: a bundle verifier is always given trusted keys, so this is as with keys",
+  "bundle": "restore-unsigned-no-keys.zip",
+  "options": {
+    "keys": [],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i2\n7\nHmf/LVzfGy7YdQVJ6CvAVk/MAiIO1ShHN5nhJi5Zrak=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 7,
+    "failures": [
+      {
+        "kind": "RESTORE_MISMATCH",
+        "seq": 5,
+        "entry_id": "00000000-0000-0000-0000-000000002005"
+      }
+    ],
+    "notes": [
+      {
+        "kind": "ERASED",
+        "seq": 2,
+        "entry_id": "00000000-0000-0000-0000-000000001002"
+      }
+    ]
+  }
+}

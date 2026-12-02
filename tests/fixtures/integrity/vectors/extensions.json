@@ -12,8 +12,9 @@
     "extensions": [
       " ",
       "example/blank: \u3164",
-      "example/private: \ue000"
+      "example/private: \ue000",
+      "SQLAlchemy-Audit-Trail/example: x"
     ],
-    "signed_note": "sqlalchemy-audit-trail/checkpoint/v1\n{\"block_hash\":\"Cbby0TJQ3opmp0Z3tYfKZISnBb9XvqKv13LsF/XZbVA=\",\"chain\":\"3f2b8c1e-6a4d-4e2f-9c1b-7d5e3a2f1b0c\",\"incarnation\":2,\"sealed_at\":\"2026-11-27T10:30:00.123456Z\",\"seq\":3,\"v\":1,\"xid_to\":4294968100}\n \nexample/blank: \u3164\nexample/private: \ue000\n\n— audit.example/sealer-2026 IoItmCM7aszNoF4tRwyK4/zpXIZT5eoxzByh+W+squq+JZTLa4lSTvKS4NsldbTsYuFFraxm+pqXQTkPbkB8iAdH3Q8=\n"
+    "signed_note": "sqlalchemy-audit-trail/checkpoint/v1\n{\"block_hash\":\"Cbby0TJQ3opmp0Z3tYfKZISnBb9XvqKv13LsF/XZbVA=\",\"chain\":\"3f2b8c1e-6a4d-4e2f-9c1b-7d5e3a2f1b0c\",\"incarnation\":2,\"sealed_at\":\"2026-11-27T10:30:00.123456Z\",\"seq\":3,\"v\":1,\"xid_to\":4294968100}\n \nexample/blank: \u3164\nexample/private: \ue000\nSQLAlchemy-Audit-Trail/example: x\n\n— audit.example/sealer-2026 IoItmA9zZL3wJHCjZw33XSnKl/D/uoOSXbKlLnFgk7w/+eMWRzNkbfScMJjz5rK8Qm21TdPr0Q/wfp43kW3RFgqrlg4=\n"
   }
 }

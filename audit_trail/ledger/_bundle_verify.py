@@ -96,6 +96,7 @@ from audit_trail.ledger._verify import (
     config_of,
     incarnation_open,
     incarnation_start,
+    is_int64,
     make_report,
     read_body,
     read_timestamp,
@@ -206,11 +207,19 @@ def run(archive: zipfile.ZipFile, options: Options) -> LedgerReport:
 # -- records ---------------------------------------------------------------------
 
 
+def _int64(record: Mapping[str, Any], key: str, where: object) -> int:
+    """An integer of a record, which must fit a signed 64-bit integer."""
+    value = _int(record, key, where)
+    if not is_int64(value):
+        raise BundleError(f"{where}: {key} does not fit a signed 64-bit integer")
+    return value
+
+
 def _entry(record: Mapping[str, Any], where: object) -> StoredEntry:
     """An entry record as the stored row it copies; the columns are read
     from the body, as the database copies them."""
-    seq = _int(record, "seq", where)
-    incarnation = _int(record, "incarnation", where)
+    seq = _int64(record, "seq", where)
+    incarnation = _int64(record, "incarnation", where)
     if seq < 1 or incarnation < 1:
         raise BundleError(f"{where}: seq or incarnation is below 1")
     # Only the exact form: the append time is in the leaf, so a reader that
@@ -429,7 +438,7 @@ def _line_proof(
         return None
     if not isinstance(value, dict) or set(value) != {"from", "path"}:
         raise BundleError(f"{where}: the proof is not null or a from and a path")
-    origin = _int(value, "from", where)
+    origin = _int64(value, "from", where)
     path = value["path"]
     if not isinstance(path, list):
         raise BundleError(f"{where}: the proof's path is not a list")
@@ -537,8 +546,8 @@ class _Run:
         scope = value.get("scope")
         if not isinstance(scope, dict):
             raise BundleError(f"{HEADER}: no scope")
-        first = _int(scope, "first", HEADER)
-        last = _int(scope, "last", HEADER)
+        first = _int64(scope, "first", HEADER)
+        last = _int64(scope, "last", HEADER)
         if first < 1 or last < first:
             raise BundleError(f"{HEADER}: the scope is not a range of entries")
         return _Header(chain, first, last)
@@ -547,8 +556,8 @@ class _Run:
         found: dict[Position, bytes] = {}
         for number, record in self.reader.lines(NODES):
             where = _Line(NODES, number)
-            level = _int(record, "level", where)
-            index = _int(record, "index", where)
+            level = _int64(record, "level", where)
+            index = _int64(record, "index", where)
             digest = _b64(record, "hash", where)
             if not 0 <= level <= _MAX_LEVEL or index < 0:
                 raise BundleError(f"{where}: not a node position")
@@ -585,7 +594,7 @@ class _Run:
             where = _Line(CHECKPOINTS, number)
             if record.get("source") not in ("given", "chain"):
                 raise BundleError(f"{where}: source is not given or chain")
-            _opt(_int, record, "seq", where)
+            _opt(_int64, record, "seq", where)
             checkpoint = _checkpoint(_text(record, "note", where))
             if checkpoint is None:
                 raise BundleError(f"{where}: not a ledger checkpoint")

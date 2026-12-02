@@ -1389,7 +1389,156 @@ def vectors() -> list[Vector]:
         bundle(entries_of(in_zip_order, hosts=two_hosts)),
         options=Options(checkpoints=[note_of(in_zip_order.checkpoint(6))]),
     )
+    add_reference_rules(add, chain, built_with, good, erased_whole, at_erased)
     return found
+
+
+def add_reference_rules(
+    add: Callable[..., None],
+    chain: Chain,
+    built_with: Callable[[bytes], tuple[Chain, Options]],
+    good: bytes,
+    erased_whole: dict[str, bytes],
+    at_erased: Options,
+) -> None:
+    """Vectors of rules where an independent verifier differed from this one."""
+    F, N = LedgerFailure, LedgerNote
+    named, options = built_with(
+        good.replace(
+            b'"commitments":{}',
+            b'"commitments":{"Name":"%s"}' % b64(bytes(32)).encode(),
+        )
+    )
+    add(
+        "commitment-not-group",
+        "MALFORMED_ENTRY: entry 6's body commits to Name, which is not a group name",
+        bundle(entries_of(named)),
+        [F.MALFORMED_ENTRY],
+        options,
+    )
+    unsigned_restore = restore_chains(signers=())
+    add(
+        "restore-unsigned-no-keys",
+        "RESTORE_MISMATCH, ERASED: the restored chain under an unsigned "
+        "checkpoint, verified with an empty set of trusted keys: a bundle "
+        "verifier is always given trusted keys, so this is as with keys",
+        bundle(entries_of(unsigned_restore, hosts={})),
+        [F.RESTORE_MISMATCH, N.ERASED],
+        Options(
+            keys=[],
+            checkpoints=[note_of(unsigned_restore.checkpoint(7, signers=()))],
+        ),
+    )
+    upgraded = Chain()
+    upgraded.add(CHAIN_STARTED, CONFIG.as_dict())
+    upgraded.add(
+        CLUSTER_CHANGED,
+        {
+            "from": {**IDENTITY, "system_identifier": "-7320000000000000001"},
+            "to": {
+                **IDENTITY,
+                "server_major": 18,
+                "system_identifier": "-7320000000000000002",
+            },
+        },
+    )
+    upgraded.add(
+        UPGRADE_CONFIRMED,
+        {"entry_id": str(upgraded.entries[1].entry_id), "incarnation": 2, "seq": 2},
+    )
+    upgraded.confirm(2)
+    add(
+        "upgrade-confirmed-after-failed",
+        "MALFORMED_ENTRY, CLUSTER_CHANGED: a pg_upgrade recorded at seq 2 "
+        "between identities with negative system identifiers; the "
+        "ledger.upgrade_confirmed entry at seq 3 names another incarnation "
+        "and fails, so the one at seq 4 still confirms it",
+        bundle(entries_of(upgraded, hosts={})),
+        [F.MALFORMED_ENTRY, N.CLUSTER_CHANGED],
+        Options(checkpoints=[note_of(upgraded.checkpoint(4))]),
+    )
+    late = Chain()
+    late.add(CHAIN_STARTED, CONFIG.as_dict())
+    late.add("note.added", {"n": 1}, {"name": "Ann"})
+    late.add("note.added", {"n": 2})
+    late.entries[1] = dataclasses.replace(late.entries[1], payload=())
+    late.add(
+        ERASED,
+        {
+            "entry_id": str(late.entries[1].entry_id),
+            "incarnation": 1,
+            "reason_code": "RETENTION",
+            "seq": 3,
+        },
+    )
+    add(
+        "out-of-scope-receipt-id",
+        "OUT_OF_SCOPE: entries 1 to 3; the receipt at seq 4, after the scope, "
+        "names entry 2 by its entry id and seq 3: a receipt after the scope "
+        "is matched by entry id alone",
+        bundle(entries_of(late, last=3, hosts={})),
+        [N.OUT_OF_SCOPE],
+        Options(checkpoints=[note_of(late.checkpoint(3))]),
+    )
+    add(
+        "context-in-scope-after-gap",
+        "SEQ_GAP, TRUNCATED: entries.jsonl lacks entry 2, which context.jsonl "
+        "holds in scope; not malformed, the run stops at the gap",
+        bundle(drop_lines(erased_whole, "entries.jsonl", {2})),
+        [F.SEQ_GAP, F.TRUNCATED],
+        at_erased,
+        Anchor.UNANCHORED,
+    )
+    blank_note = str(sign_note(chain.checkpoint(6, signers=()).text + " \n", [SEALER]))
+    blank = entries_of(chain, listed=[("given", None, chain.checkpoint(6))])
+    records = [json.loads(line) for line in blank["checkpoints.jsonl"].splitlines()]
+    records[0]["note"] = blank_note
+    add(
+        "checkpoint-blank-line",
+        "Malformed: the checkpoint in checkpoints.jsonl has an extension line "
+        "of a space only, which a writer refuses and so a ledger reader does",
+        bundle({**blank, "checkpoints.jsonl": lines(records)}),
+        malformed=True,
+    )
+    whole = entries_of(chain)
+    header = json.loads(whole["header.json"])
+    header["scope"]["last"] = 2**64
+    add(
+        "scope-beyond-64-bits",
+        "Malformed: the scope's last is 2^64, which does not fit a signed "
+        "64-bit integer",
+        bundle({**whole, "header.json": canonical(header)}),
+        malformed=True,
+    )
+    big = Chain()
+    big.add(CHAIN_STARTED, CONFIG.as_dict())
+    big.add("note.added", {"n": 1})
+    attributes = {
+        "entry_id": str(big.entries[1].entry_id),
+        "incarnation": 1,
+        "reason_code": "RETENTION",
+        "seq": 2,
+    }
+    body = canonical(
+        {
+            "actor": None,
+            "attributes": {**attributes, "seq": 2**64},
+            "commitments": {},
+            "declared_at": rfc3339(T0 + timedelta(minutes=3)),
+            "id": str(uuid.UUID(int=0x1003)),
+            "type": ERASED,
+            "type_version": 1,
+        }
+    )
+    big.add(ERASED, attributes, body=body)
+    add(
+        "receipt-seq-beyond-64-bits",
+        "MALFORMED_ENTRY: the receipt at seq 3 names seq 2^64, an integer "
+        "that does not fit a signed 64-bit integer",
+        bundle(entries_of(big, hosts={})),
+        [F.MALFORMED_ENTRY],
+        Options(checkpoints=[note_of(big.checkpoint(3))]),
+    )
 
 
 def restore_chains(

@@ -12,7 +12,7 @@ import pytest
 from audit_trail.integrity._canonical import canonical
 from audit_trail.ledger import ChainConfig, Entry, LedgerFailure
 from audit_trail.ledger._entry import encode_entry
-from audit_trail.ledger._verify import ENTRY_CHECKS, config_of, read_body
+from audit_trail.ledger._verify import ENTRY_CHECKS, config_of, is_int64, read_body
 
 DIGEST = base64.b64encode(bytes(range(32))).decode()
 
@@ -136,3 +136,20 @@ def test_config_of_takes_exactly_a_config() -> None:
 
 def test_every_package_type_has_the_reserved_prefix() -> None:
     assert all(name.startswith("ledger.") for name in ENTRY_CHECKS)
+
+
+@pytest.mark.parametrize(
+    ("value", "fits"),
+    [
+        (0, True),
+        (2**63 - 1, True),
+        (-(2**63), True),
+        (2**63, False),
+        (-(2**63) - 1, False),
+        (2**64, False),
+        (True, False),
+        (1.0, False),
+    ],
+)
+def test_integers_read_fit_64_bits(value: object, fits: bool) -> None:
+    assert is_int64(value) is fits

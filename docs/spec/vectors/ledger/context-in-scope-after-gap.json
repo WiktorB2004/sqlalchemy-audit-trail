@@ -1,0 +1,32 @@
+{
+  "description": "SEQ_GAP, TRUNCATED: entries.jsonl lacks entry 2, which context.jsonl holds in scope; not malformed, the run stops at the gap",
+  "bundle": "context-in-scope-after-gap.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i1\n7\nSNdyqvxA39acE7DYNEP7jxFwBsysx2k1bh1AVQQThV0=\n\n— audit.example/sealer Lyk2KuGoVkPQMVQAEwMQ/XbxH1guQOPwYU/JochpgzNqZD7yZSLiPcZpC1EdVEyYPlrG6weplgxyKXDFrUUTZihDQwU=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "UNANCHORED",
+    "verified_to": 1,
+    "failures": [
+      {
+        "kind": "SEQ_GAP",
+        "seq": 2
+      },
+      {
+        "kind": "TRUNCATED",
+        "seq": 7
+      }
+    ],
+    "notes": []
+  }
+}
