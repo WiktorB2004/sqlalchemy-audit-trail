@@ -8,6 +8,7 @@ change to either copy fails here. The other files exist only under
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from collections.abc import Iterator
@@ -22,12 +23,13 @@ from audit_trail.integrity._canonical import (
     canonical,
     loads_exact,
 )
+from audit_trail.integrity._journal import ErasureJournal
 
 ROOT = Path(__file__).parent.parent.parent
 PUBLISHED = ROOT / "docs" / "spec" / "vectors"
 FIXTURES = ROOT / "tests" / "fixtures" / "integrity" / "vectors"
 COPIES = ("canonical.json", "commitments.json", "leaves.json", "blocks.json")
-SPEC_ONLY = ("numbers.json", "limits.json")
+SPEC_ONLY = ("numbers.json", "limits.json", "journals.json")
 FILES = COPIES + SPEC_ONLY
 
 
@@ -136,3 +138,18 @@ def test_limits_sit_on_the_boundaries() -> None:
         assert measured == boundary[kind] + 1, case["name"]
         seen[kind].add("refuse")
     assert seen == {"digits": {"encode", "refuse"}, "depth": {"encode", "refuse"}}
+
+
+def test_journals() -> None:
+    cases = published("journals.json")["journals"]
+    assert sorted(json.loads(c["journal"])["v"] for c in cases) == [1, 2]
+    for case in cases:
+        text = case["journal"]
+        version = json.loads(text)["v"]
+        tag = f"sqlalchemy-audit-trail/erasure-journal/v{version}".encode()
+        digest = hashlib.sha256(tag + b"\x00" + text.encode()).hexdigest()
+        assert digest == case["commitment"], case["name"]
+        read = ErasureJournal.from_json(text)
+        assert read.version == version
+        assert read.to_json() == text
+        assert read.commitment.hex() == case["commitment"], case["name"]

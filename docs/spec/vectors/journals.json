@@ -1,0 +1,14 @@
+{
+  "journals": [
+    {
+      "name": "version 1, as 0.5.0 wrote it",
+      "journal": "{\"blocks\":[[1,\"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=\"],[4,\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\"]],\"chain\":\"6f1c2a4e-5b3d-4c7e-9a8b-0d1e2f3a4b5c\",\"erasures\":[{\"erased_at\":\"2026-11-30T12:00:00.000000Z\",\"reasons\":[\"legal_request\"],\"rows\":[{\"groups\":[\"actor\",\"changes\",\"label\",\"payload\"],\"id\":17,\"leaf\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"seq\":4,\"table\":\"activity\",\"xid\":640},{\"groups\":[\"actor\"],\"id\":3,\"leaf\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"seq\":4,\"table\":\"transaction\",\"xid\":640}],\"severity\":40,\"xid\":812}],\"since\":\"2026-11-01T00:00:00.000000Z\",\"v\":1}",
+      "commitment": "3d0b083724d12375ad24fe90125838935b3320aa8651c314075469d95b41d8b9"
+    },
+    {
+      "name": "version 2, with rows without commitments",
+      "journal": "{\"blocks\":[[1,\"QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=\"],[4,\"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=\"]],\"chain\":\"6f1c2a4e-5b3d-4c7e-9a8b-0d1e2f3a4b5c\",\"erasures\":[{\"erased_at\":\"2026-11-30T12:00:00.000000Z\",\"reasons\":[\"legal_request\"],\"rows\":[{\"groups\":[\"actor\",\"changes\",\"label\",\"payload\"],\"id\":17,\"leaf\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"seq\":4,\"table\":\"activity\",\"xid\":640},{\"groups\":[\"actor\"],\"id\":3,\"leaf\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"seq\":4,\"table\":\"transaction\",\"xid\":640}],\"severity\":40,\"uncommitted\":[{\"groups\":[\"changes\",\"label\",\"payload\"],\"id\":9,\"table\":\"activity\",\"xid\":512},{\"groups\":[\"actor\"],\"id\":2,\"table\":\"transaction\",\"xid\":null}],\"xid\":812},{\"erased_at\":\"2026-12-01T08:30:00.000000Z\",\"reasons\":[\"retention\"],\"rows\":[],\"severity\":20,\"uncommitted\":[{\"groups\":[\"actor\"],\"id\":5,\"table\":\"activity\",\"xid\":null}],\"xid\":900}],\"since\":\"2026-11-01T00:00:00.000000Z\",\"v\":2}",
+      "commitment": "ea6bfe61e9fa3795b051dda09a5cefd6a6b9d82f4ffbcef26b93f721bef63a99"
+    }
+  ]
+}

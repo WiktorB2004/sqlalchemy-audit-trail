@@ -1,8 +1,8 @@
 # Canonical encoding and hashes
 
-This page specifies, byte for byte, the canonical JSON encoding of the [tamper evidence](../guides/integrity.md) feature and the hashes built on it: commitments, Merkle leaves, segment roots and block hashes. With it and the [test vectors](#test-vectors), an implementation in another language can recompute every hash the package writes.
+This page specifies, byte for byte, the canonical JSON encoding of the [tamper evidence](../guides/integrity.md) feature and the hashes built on it: commitments, Merkle leaves, segment roots, block hashes and the commitment of an erasure journal. With it and the [test vectors](#test-vectors), an implementation in another language can recompute every hash the package writes.
 
-It describes format version 1, the one every release with integrity has written. It does not cover checkpoints (signed notes) or the verification algorithm.
+It describes format version 1, the one every release with integrity has written, and the erasure journal's two versions. It does not cover checkpoints (signed notes) or the verification algorithm.
 
 ## Conventions
 
@@ -117,7 +117,7 @@ A value that has no encoding has no commitment and no leaf. The writer refuses t
 
 ## Domain tags
 
-Every hash input starts with, or contains, a domain tag of the form `"sqlalchemy-audit-trail/<name>/v1"`:
+Every hash input starts with, or contains, a domain tag of the form `"sqlalchemy-audit-trail/<name>/v<n>"`:
 
 | Tag | Used in |
 |---|---|
@@ -125,6 +125,8 @@ Every hash input starts with, or contains, a domain tag of the form `"sqlalchemy
 | `sqlalchemy-audit-trail/leaf/v1` | [Leaf hashes](#leaf-hash) |
 | `sqlalchemy-audit-trail/block/v1` | [Block hashes](#block-hash) |
 | `sqlalchemy-audit-trail/retire/v1` | [The retire digest](#the-retire-digest) |
+| `sqlalchemy-audit-trail/erasure-journal/v1` | [Erasure journal](#erasure-journal), version 1 |
+| `sqlalchemy-audit-trail/erasure-journal/v2` | [Erasure journal](#erasure-journal), version 2 |
 
 A change to the canonical encoding or to any preimage below MUST get a new tag, never a change to the bytes an existing tag gives.
 
@@ -237,6 +239,32 @@ A `retire` block covers every segment of its partition in the seal blocks before
 - `rows` is the sum of their `rows`;
 - `segments_digest` is base64 of `SHA-256("sqlalchemy-audit-trail/retire/v1" || 0x00 || c1 || c2 || ...)`, where `ci` is `canonical({"seq", "stream", "rows", "root"})` of the i-th segment, with `root` in base64.
 
+## Erasure journal
+
+An [erasure journal](../guides/integrity.md#erasures-across-restores) lists the scrubs since a point, without any erased value or salt. A version 2 checkpoint statement commits to it (see the [bundle specification](bundle-v1.md#checkpoints)):
+
+```text
+commitment = SHA-256("sqlalchemy-audit-trail/erasure-journal/v<n>" || 0x00 || form)
+```
+
+where `<n>` is the journal's version, the `v` member of `form`, and `form` is the journal's canonical encoding. A reader MUST refuse a journal text that is not exactly that encoding, and MUST hash the text as it is.
+
+The form is an object with exactly these members:
+
+- `v`: the version, `1` or `2`;
+- `chain`: the chain id;
+- `since`: a timestamp as in leaf rows, or `null`;
+- `blocks`: an array of `[seq, block_hash]`, `block_hash` in base64, sorted by `seq`: the genesis block and every block a row names;
+- `erasures`: an array of objects, one per scrub transaction, sorted by `xid`, with exactly the members:
+  - `xid`: the scrub's transaction id;
+  - `erased_at`: the `created_at` of its `audit.scrubbed` record, a timestamp as in leaf rows;
+  - `severity`: that record's severity;
+  - `reasons`: the reason codes, sorted;
+  - `rows`: the rows it stamped, sorted by `table` and then `id`, each an object with exactly `table` (`activity` or `transaction`), `id`, `xid`, `groups` (sorted), `seq` (the seal block holding the row, or `null`) and `leaf` (the row's [leaf hash](#leaf-hash) in base64);
+  - `uncommitted`, in version 2 only: the rows it erased that carry no commitments, sorted by `table` and then `id`, each an object with exactly `table`, `id`, `xid` (`null` for a row older than the `xid` column) and `groups` (sorted).
+
+Version 1 is the form 0.5.0 writes; later releases write version 2 and read both. A row of `uncommitted` has no commitment and no leaf, so nothing in the chain attests it: the journal names it by `id` and `xid` only.
+
 ## Test vectors
 
 The vectors are JSON files under [`docs/spec/vectors/`](https://github.com/WiktorB2004/sqlalchemy-audit-trail/tree/main/docs/spec/vectors). `canonical.json`, `commitments.json`, `leaves.json` and `blocks.json` are copies of the package's golden test fixtures: a test fails if either copy changes without the other, and the package's tests fail if the encoder or the hashes stop matching them. The other files exist only here, and the package's tests run them from here. Hashes and salts are lowercase hex. Text fields are compared as UTF-8 bytes.
@@ -249,6 +277,7 @@ The vectors are JSON files under [`docs/spec/vectors/`](https://github.com/Wikto
 | [`commitments.json`](vectors/commitments.json) | `group`, `salt`, `value`, its `canonical` text and the `commitment` |
 | [`leaves.json`](vectors/leaves.json) | `row`, its `canonical` text and the `leaf` hash; with `table`, `row` is a stored row and the leaf row is derived from it first |
 | [`blocks.json`](vectors/blocks.json) | `merkle`: leaf hashes and their `root`. `blocks`: one chain of `prev_hash`, `body` and `block_hash`, one block of each kind but `ack` |
+| [`journals.json`](vectors/journals.json) | `journals`: an erasure `journal` text of each version and its `commitment` |
 
 Read the inputs as follows:
 
