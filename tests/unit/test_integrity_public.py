@@ -64,6 +64,7 @@ PUBLIC = {
     "Signer": _sign,
     "Status": _verify,
     "TimeRange": _bundle,
+    "UncommittedRow": _journal,
     "VerificationReport": _verify,
     "aacknowledge": _verify_db,
     "acknowledge": _verify_db,

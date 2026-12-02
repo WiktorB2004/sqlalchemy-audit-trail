@@ -4,7 +4,9 @@ These are the only updates the library ever makes to audit rows. Each one
 runs in the caller's transaction on a ``Connection`` and records itself as an
 ``audit.scrubbed`` entry in that same transaction, so the erasure and its
 record are committed together or not at all. The entry holds what was
-scrubbed and how many rows changed, never an erased value.
+scrubbed and how many rows changed, never an erased value; with integrity,
+also the ``id`` and ``xid`` of the rows it erased that carry no commitments
+(``uncommitted``), which it cannot stamp, for the erasure journal.
 """
 
 from __future__ import annotations
@@ -20,11 +22,13 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from sqlalchemy import (
     ColumnElement,
     Connection,
+    Numeric,
     Table,
     Text,
     Update,
     and_,
     case,
+    cast,
     exists,
     false,
     func,
@@ -36,7 +40,7 @@ from sqlalchemy import (
     text,
     update,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, aggregate_order_by
 
 from audit_trail.context import AuditContext, current_context
 from audit_trail.diff import ERASED
@@ -274,7 +278,6 @@ def scrub_statement(
         The statement; its rowcount is the number of rows erased.
     """
     c = tables.activity.c
-    erased = literal_column(_ERASED_DATA, JSONB)
     match = and_(c.object_type == object_type, c.object_id == object_id)
     if include_targets:
         match = or_(match, and_(c.target_type == object_type, c.target_id == object_id))
@@ -285,7 +288,7 @@ def scrub_statement(
     if in_scope is not None:
         conditions.append(in_scope)
     # Rows already erased are left alone, so a repeated scrub changes nothing.
-    conditions.append(or_(c.object_label.is_not(None), c.data.is_distinct_from(erased)))
+    conditions.append(_scrub_pending(tables.activity))
     return (
         update(tables.activity)
         .where(*conditions)
@@ -353,7 +356,7 @@ def scrub(
         scope_ids=scope_ids,
     )
     with _without_jit(connection):
-        erased, stamped = _count_stamped(connection, tables.activity, statement)
+        erased = _count_stamped(connection, tables.activity, statement)
     _write_record(
         connection,
         tables,
@@ -368,12 +371,12 @@ def scrub(
             "include_targets": include_targets,
             "since": None if since is None else since.isoformat(),
             "scope_ids": _recorded(scope_ids),
-            "activity_rows": erased,
-            **_stamped_counts(tables, activity_rows=stamped),
+            "activity_rows": erased.rows,
+            **_stamped_counts(tables, activity_rows=erased),
             **_reason(reason),
         },
     )
-    return ScrubResult(activity_rows=erased, transaction_rows=0)
+    return ScrubResult(activity_rows=erased.rows, transaction_rows=0)
 
 
 def scrub_actor(
@@ -432,26 +435,25 @@ def scrub_actor(
     in_scope = _member_of(activity.c.scope_id, scope_ids)
     tx_conditions = [
         transaction.c.actor_id == actor_id,
-        or_(*(transaction.c[name].is_not(None) for name in ACTOR_FIELDS)),
+        _transaction_actor_pending(transaction),
     ]
     activity_conditions = [activity.c.actor_id == actor_id]
     if in_scope is not None:
         tx_conditions.append(_all_entries_match(tables, in_scope))
         activity_conditions.append(in_scope)
-    keys = literal_column(_ACTOR_KEYS, ARRAY(Text))
     with _without_jit(connection):
-        cleared, cleared_stamped = _count_stamped(
+        cleared = _count_stamped(
             connection,
             transaction,
             update(transaction)
             .where(*tx_conditions)
             .values(_clear_actor_values(transaction)),
         )
-        stripped, stripped_stamped = _count_stamped(
+        stripped = _count_stamped(
             connection,
             activity,
             update(activity)
-            .where(*activity_conditions, activity.c.data["context"].has_any(keys))
+            .where(*activity_conditions, _activity_actor_pending(activity))
             .values(_strip_actor_values(activity)),
         )
 
@@ -471,17 +473,13 @@ def scrub_actor(
             "operation": "scrub_actor",
             "actor_id": actor_id,
             "scope_ids": _recorded(scope_ids),
-            "transaction_rows": cleared,
-            "activity_rows": stripped,
-            **_stamped_counts(
-                tables,
-                activity_rows=stripped_stamped,
-                transaction_rows=cleared_stamped,
-            ),
+            "transaction_rows": cleared.rows,
+            "activity_rows": stripped.rows,
+            **_stamped_counts(tables, activity_rows=stripped, transaction_rows=cleared),
             **_reason(reason),
         },
     )
-    return ScrubResult(activity_rows=stripped, transaction_rows=cleared)
+    return ScrubResult(activity_rows=stripped.rows, transaction_rows=cleared.rows)
 
 
 def reapply(
@@ -493,6 +491,7 @@ def reapply(
     transaction_ids: Collection[int],
     reapplies: dict[str, JSONValue],
     record: ScrubbedRecord,
+    uncommitted: bool = False,
 ) -> ScrubResult:
     """Erase the parts of the rows a scrub erased once more, and record it.
 
@@ -514,44 +513,59 @@ def reapply(
             clear, as ``scrub_actor`` does.
         reapplies: What the entries record about the original scrub.
         record: Builds the ``audit.scrubbed`` entries.
+        uncommitted: The rows carry no commitments, and so no stamps: only
+            those still without commitments and not in erased form yet are
+            changed, and the entries list them in ``uncommitted``, as
+            ``scrub`` lists such rows.
 
     Returns:
         The numbers of rows changed.
     """
     activity, transaction = tables.activity, tables.transaction
-    erased = erased_stamped = 0
-    stripped = cleared = stripped_stamped = cleared_stamped = 0
+    erased = stripped = cleared = _Changed()
+
+    def pending(
+        table: Table, groups: Sequence[str], not_erased: ColumnElement[bool]
+    ) -> ColumnElement[bool]:
+        if not uncommitted:
+            return _unstamped(table, groups)
+        return and_(table.c[integrity_schema.COMMITMENTS].is_(None), not_erased)
+
     with _without_jit(connection):
         if scrub_ids:
-            erased, erased_stamped = _count_stamped(
+            erased = _count_stamped(
                 connection,
                 activity,
                 update(activity)
                 .where(
                     activity.c.id.in_(sorted(scrub_ids)),
-                    _unstamped(activity, SCRUB_GROUPS),
+                    pending(activity, SCRUB_GROUPS, _scrub_pending(activity)),
                 )
                 .values(_erase_values(activity)),
             )
         if actor_ids:
-            stripped, stripped_stamped = _count_stamped(
+            stripped = _count_stamped(
                 connection,
                 activity,
                 update(activity)
                 .where(
                     activity.c.id.in_(sorted(actor_ids)),
-                    _unstamped(activity, _ACTOR_GROUPS),
+                    pending(activity, _ACTOR_GROUPS, _activity_actor_pending(activity)),
                 )
                 .values(_strip_actor_values(activity)),
             )
         if transaction_ids:
-            cleared, cleared_stamped = _count_stamped(
+            cleared = _count_stamped(
                 connection,
                 transaction,
                 update(transaction)
                 .where(
                     transaction.c.id.in_(sorted(transaction_ids)),
-                    _unstamped(transaction, _ACTOR_GROUPS),
+                    pending(
+                        transaction,
+                        _ACTOR_GROUPS,
+                        _transaction_actor_pending(transaction),
+                    ),
                 )
                 .values(_clear_actor_values(transaction)),
             )
@@ -559,7 +573,7 @@ def reapply(
         "reason": REAPPLY_REASON,
         "reapplies": reapplies,
     }
-    if erased:
+    if erased.rows:
         _write_record(
             connection,
             tables,
@@ -569,12 +583,12 @@ def reapply(
             object_id=None,
             payload={
                 "operation": "scrub",
-                "activity_rows": erased,
-                **_stamped_counts(tables, activity_rows=erased_stamped),
+                "activity_rows": erased.rows,
+                **_stamped_counts(tables, activity_rows=erased),
                 **common,
             },
         )
-    if stripped or cleared:
+    if stripped.rows or cleared.rows:
         _write_record(
             connection,
             tables,
@@ -584,17 +598,36 @@ def reapply(
             object_id=None,
             payload={
                 "operation": "scrub_actor",
-                "activity_rows": stripped,
-                "transaction_rows": cleared,
+                "activity_rows": stripped.rows,
+                "transaction_rows": cleared.rows,
                 **_stamped_counts(
-                    tables,
-                    activity_rows=stripped_stamped,
-                    transaction_rows=cleared_stamped,
+                    tables, activity_rows=stripped, transaction_rows=cleared
                 ),
                 **common,
             },
         )
-    return ScrubResult(activity_rows=erased + stripped, transaction_rows=cleared)
+    return ScrubResult(
+        activity_rows=erased.rows + stripped.rows, transaction_rows=cleared.rows
+    )
+
+
+def _scrub_pending(activity: Table) -> ColumnElement[bool]:
+    """A row ``scrub`` would still change: its label or data not erased."""
+    c = activity.c
+    erased = literal_column(_ERASED_DATA, JSONB)
+    return or_(c.object_label.is_not(None), c.data.is_distinct_from(erased))
+
+
+def _activity_actor_pending(activity: Table) -> ColumnElement[bool]:
+    """An entry ``scrub_actor`` would still change: an actor key in its context."""
+    keys = literal_column(_ACTOR_KEYS, ARRAY(Text))
+    pending: ColumnElement[bool] = activity.c.data["context"].has_any(keys)
+    return pending
+
+
+def _transaction_actor_pending(transaction: Table) -> ColumnElement[bool]:
+    """A transaction row ``scrub_actor`` would still change."""
+    return or_(*(transaction.c[name].is_not(None) for name in ACTOR_FIELDS))
 
 
 def _unstamped(table: Table, groups: Sequence[str]) -> ColumnElement[bool]:
@@ -712,36 +745,74 @@ def _without_jit(connection: Connection) -> Iterator[None]:
     )
 
 
-def _count_stamped(
-    connection: Connection, table: Table, statement: Update
-) -> tuple[int, int]:
+class _Changed(NamedTuple):
+    """What one scrub ``UPDATE`` changed.
+
+    Attributes:
+        rows: The rows it changed.
+        stamped: Those of them it stamped: the rows with commitments.
+        uncommitted: ``[id, xid]`` of the others, by ``id``; ``xid`` is
+            ``None`` for a row written before the column existed.
+    """
+
+    rows: int = 0
+    stamped: int = 0
+    uncommitted: tuple[JSONValue, ...] = ()
+
+
+def _count_stamped(connection: Connection, table: Table, statement: Update) -> _Changed:
     """Run a scrub ``UPDATE``; the rows it changed, and those it stamped.
 
-    Without the integrity columns the second number is ``0`` and the
-    statement runs as it is. With them, the rows written without integrity
-    (``NULL`` ``seal_commitments``) are changed but not stamped, so the
-    verifier needs the stamped number to compare its count of stamps with.
+    Without the integrity columns it runs as it is, and only the rows are
+    counted. With them, the rows written without integrity (``NULL``
+    ``seal_commitments``) are changed but not stamped: the verifier needs
+    the stamped number to compare its count of stamps with, and the
+    erasure journal the ``id`` and ``xid`` of the others to erase them
+    again after a restore. The list is built in the database and read back
+    as text, so the ids are exact.
     """
     if not integrity_schema.has_integrity(table):
-        return connection.execute(statement).rowcount, 0
+        return _Changed(connection.execute(statement).rowcount)
     sealed = table.c[integrity_schema.COMMITMENTS].is_not(None).label("sealed")
-    changed = statement.returning(sealed).cte("changed")
+    xid = cast(cast(table.c[integrity_schema.XID], Text), Numeric).label("row_xid")
+    changed = statement.returning(sealed, table.c.id, xid).cte("changed")
+    pair = func.jsonb_build_array(changed.c.id, changed.c.row_xid, type_=JSONB)
+    listed = func.jsonb_agg(aggregate_order_by(pair, changed.c.id), type_=JSONB)
     counts = connection.execute(
-        select(func.count(), func.count().filter(changed.c.sealed))
+        select(
+            func.count(),
+            func.count().filter(changed.c.sealed),
+            cast(listed.filter(not_(changed.c.sealed)), Text),
+        )
     ).one()
-    return int(counts[0]), int(counts[1])
+    uncommitted = () if counts[2] is None else tuple(json.loads(counts[2]))
+    return _Changed(int(counts[0]), int(counts[1]), uncommitted)
 
 
-def _stamped_counts(tables: AuditTables, **counts: int) -> dict[str, JSONValue]:
-    """The ``stamped_*`` keys of an ``audit.scrubbed`` payload.
+def _stamped_counts(tables: AuditTables, **changed: _Changed) -> dict[str, JSONValue]:
+    """The integrity keys of an ``audit.scrubbed`` payload.
 
-    Only with integrity: each is the number of rows of that table the scrub
-    stamped in ``seal_erased``, which leaves out the rows written without
-    integrity that ``activity_rows`` and ``transaction_rows`` count.
+    Only with integrity: each ``stamped_*`` is the number of rows of that
+    table the scrub stamped in ``seal_erased``, which leaves out the rows
+    written without integrity that ``activity_rows`` and
+    ``transaction_rows`` count. Those rows are listed in ``uncommitted``,
+    ``{"activity": [[id, xid], ...], "transaction": [...]}``, for the
+    erasure journal: only the tables that have some, and the key only when
+    there are any.
     """
     if not integrity_schema.has_integrity(tables.activity):
         return {}
-    return {f"stamped_{name}": value for name, value in counts.items()}
+    keys: dict[str, JSONValue] = {
+        f"stamped_{name}": value.stamped for name, value in changed.items()
+    }
+    uncommitted: dict[str, JSONValue] = {
+        name.removesuffix("_rows"): list(value.uncommitted)
+        for name, value in changed.items()
+        if value.uncommitted
+    }
+    if uncommitted:
+        keys["uncommitted"] = uncommitted
+    return keys
 
 
 def _recorded(scope_ids: Collection[str] | None) -> JSONValue:
