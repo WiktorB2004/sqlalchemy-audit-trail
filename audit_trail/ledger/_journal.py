@@ -21,8 +21,11 @@ canonical form is the ``canonical`` JSON of::
 ``erasures`` is sorted by ``receipt``, the receipt's ``seq``. ``entry_id``,
 ``incarnation``, ``seq`` and ``reason_code`` are the receipt's attributes
 (the erased entry and the reason), ``receipt_id`` its own ``entry_id``. A
-receipt whose attributes are not those four (which ``verify`` fails as
-``MALFORMED_ENTRY``) is left out, the same way wherever a journal is built.
+receipt ``record_restore`` re-applied has a fifth attribute, ``reapplies``,
+which the journal does not carry: it lists that receipt as any other. A
+receipt whose attributes are not those four, and maybe ``reapplies``
+(which ``verify`` fails as ``MALFORMED_ENTRY``), is left out, the same way
+wherever a journal is built.
 
 Its commitment is::
 
@@ -46,6 +49,7 @@ from typing import TYPE_CHECKING, Any
 from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._codec import NAMESPACE, is_int
 from audit_trail.ledger import _names as _schema
+from audit_trail.ledger._entry import REAPPLIES
 
 if TYPE_CHECKING:
     from audit_trail.ledger._verify import StoredEntry
@@ -57,7 +61,7 @@ JOURNAL_CONTEXT = f"{NAMESPACE}ledger-journal/v{JOURNAL_VERSION}"
 """The domain tag of the journal commitment, and the key of the journal line."""
 
 RECEIPT_KEYS = frozenset({"entry_id", "incarnation", "reason_code", "seq"})
-"""The attributes of a ``ledger.erased`` receipt."""
+"""The attributes of a ``ledger.erased`` receipt, besides ``reapplies``."""
 
 
 @dataclass(frozen=True, order=True)
@@ -103,7 +107,9 @@ def journal_erasure(receipt: StoredEntry) -> JournalErasure | None:
     """The journal item of a stored ``ledger.erased`` entry; ``None`` when its
     attributes are not exactly a receipt's."""
     attributes = receipt.attributes
-    if not isinstance(attributes, dict) or set(attributes) != RECEIPT_KEYS:
+    if not isinstance(attributes, dict) or set(attributes) - {REAPPLIES} != (
+        RECEIPT_KEYS
+    ):
         return None
     target = attributes["entry_id"]
     try:

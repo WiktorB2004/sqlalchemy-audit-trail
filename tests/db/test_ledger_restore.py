@@ -25,7 +25,10 @@ from sqlalchemy import Connection, Engine, create_engine, make_url, select, text
 from sqlalchemy.exc import DBAPIError
 
 from audit_trail import ledger
-from audit_trail.ledger import Entry, LedgerTables
+from audit_trail.integrity._ed25519 import Ed25519Signer
+from audit_trail.integrity._history import KeyHistory, KeyWindow
+from audit_trail.integrity._keys import KeyVerifier
+from audit_trail.ledger import ChainConfig, Entry, LedgerTables
 from tests.db.test_ledger_append import check_tree
 
 SCHEMA = "evidence"
@@ -300,3 +303,139 @@ def test_pg_upgrade_from_a_promoted_cluster_keeps_the_incarnation(pair: str) -> 
         assert after["timeline"] == 1
     finally:
         container.stop()
+
+
+# --- recording a restore ----------------------------------------------------
+
+SIGNER = Ed25519Signer.from_seed("audit.example.org/officer", bytes(range(32)))
+KEYS = KeyVerifier([SIGNER.vkey])
+HISTORY = KeyHistory({SIGNER.key_id: KeyWindow()})
+
+
+def build_with_payload(engine: Engine) -> None:
+    """The ledger tables and a chain of five entries, four with payload."""
+    with engine.begin() as conn:
+        conn.execute(text(f"CREATE SCHEMA {SCHEMA}"))
+        ledger.create_ledger_tables(conn, TABLES)
+        ledger.create_chain(conn, TABLES, CHAIN, ChainConfig(("RETENTION",)))
+        ledger.append_many(
+            conn,
+            TABLES,
+            CHAIN,
+            [Entry("note.added", payload={"name": f"u{n}"}) for n in range(4)],
+        )
+
+
+def erase_and_checkpoint(engine: Engine) -> dict[str, Any]:
+    """After the backup, at size 5: erase entries 2 and 3, append one, and
+    record a checkpoint of size 8 with its journal; keep the note, the
+    journal and a consistency proof from 5, as a host would off the
+    database."""
+    entry = TABLES.entry
+    with engine.begin() as conn:
+        for seq in (2, 3):
+            target = conn.execute(
+                select(entry.c.entry_id).where(entry.c.seq == seq)
+            ).scalar_one()
+            ledger.erase(conn, TABLES, CHAIN, target, "RETENTION")
+        ledger.append(conn, TABLES, CHAIN, Entry("note.added"))
+    with engine.connect() as conn:
+        prepared = ledger.prepare_checkpoint(
+            conn,
+            TABLES,
+            CHAIN,
+            origin="audit.example.org/ledger",
+            verify={},
+            journal=True,
+        )
+    note = prepared.checkpoint.signed([SIGNER]).to_note()
+    with engine.begin() as conn:
+        ledger.record_checkpoint(
+            conn, TABLES, CHAIN, note, verifier=KEYS, key_history=HISTORY
+        )
+        proof = ledger.consistency_proof(conn, TABLES, CHAIN, 5, 8)
+    assert prepared.journal is not None
+    return {"note": note, "journal": prepared.journal.to_json(), "proof": proof}
+
+
+def record_and_check(engine: Engine, kept: dict[str, Any], cause: str) -> None:
+    """Append (detected), record the restore, and check what it did."""
+    payload, entry = TABLES.payload, TABLES.entry
+    with engine.connect() as conn:
+        assert set(conn.execute(select(payload.c.seq)).scalars()) == {2, 3, 4, 5}
+    with engine.begin() as conn:
+        ledger.append(conn, TABLES, CHAIN, Entry("note.added"))
+        started = conn.execute(
+            select(entry.c.attributes).where(entry.c.seq == 6)
+        ).scalar_one()
+        assert started["cause"] == cause
+    with engine.begin() as conn:
+        recorded = ledger.record_restore(
+            conn,
+            TABLES,
+            CHAIN,
+            kept["note"],
+            journal=kept["journal"],
+            verifier=KEYS,
+            key_history=HISTORY,
+            proof=kept["proof"],
+        )
+    assert (recorded.seq, recorded.incarnation, recorded.started) == (8, 2, False)
+    assert (recorded.restored_size, recorded.lost, recorded.proven_size) == (
+        5,
+        (6, 8),
+        5,
+    )
+    assert [e.seq for e in recorded.reapplied] == [2, 3]
+    with engine.connect() as conn:
+        assert set(conn.execute(select(payload.c.seq)).scalars()) == {4, 5}
+        report = ledger.verify(conn, TABLES, CHAIN, verifier=KEYS, key_history=HISTORY)
+    assert not report.failures, report.failures
+    assert {n.kind for n in report.notes} == {ledger.LedgerNote.ERASED}
+
+
+def test_record_a_dump_restore(image: str) -> None:
+    with postgres(image) as source:
+        with connected(source.get_connection_url()) as engine:
+            build_with_payload(engine)
+            run(source, "pg_dump -U test -Fc -f /tmp/full.dump test")
+            kept = erase_and_checkpoint(engine)
+        run(
+            source,
+            "psql -U test -d test -c 'CREATE DATABASE restored'\n"
+            "pg_restore -U test -d restored /tmp/full.dump",
+        )
+        with connected(url_for(source, 5432, "restored")) as engine:
+            record_and_check(engine, kept, "recreated")
+
+
+def test_record_a_promotion_that_lost_entries(image: str) -> None:
+    """A standby that missed the last transactions, promoted."""
+    standby_start = (
+        "pg_ctl -D /tmp/standby -l /tmp/standby.log "
+        "-o \"-p 5433 -c listen_addresses='*'\" start -w"
+    )
+    with postgres(image, 5433) as primary:
+        with connected(primary.get_connection_url()) as engine:
+            build_with_payload(engine)
+            run(
+                primary,
+                "pg_basebackup -h /var/run/postgresql -U test -D /tmp/standby "
+                f"-R -X stream\n{standby_start}",
+            )
+            with connected(url_for(primary, 5433, "test")) as standby:
+                wait_for(standby, f"SELECT size FROM {SCHEMA}.audit_ledger_state", 5)
+            # The standby stops before the primary goes on, and comes back
+            # cut off from it, so it never receives what follows.
+            run(primary, "pg_ctl -D /tmp/standby stop -m fast -w")
+            kept = erase_and_checkpoint(engine)
+        run(
+            primary,
+            "echo \"primary_conninfo = ''\" >> /tmp/standby/postgresql.auto.conf\n"
+            f"{standby_start}\n"
+            "psql -h /var/run/postgresql -p 5433 -U test -d test "
+            "-c 'SELECT pg_promote(true, 60)'",
+        )
+        with connected(url_for(primary, 5433, "test")) as standby:
+            wait_for(standby, "SELECT pg_is_in_recovery()", False)
+            record_and_check(standby, kept, "new_timeline")

@@ -56,6 +56,11 @@ row audit and write in the same transaction.
   of a bundle's host files, so that the log anchors them. Async forms
   ``aexport_bundle`` and ``arecord_bundle_manifest``. The format is in
   ``docs/spec/ledger-v1.md``.
+- ``record_restore`` records a database restore from the live app: it
+  appends ``ledger.restored`` with a trusted signed checkpoint, the lost
+  range and the incarnation it explains, and erases again what the
+  checkpoint's journal erased, within the prefix proven shared with it
+  (see ``audit_trail.ledger._restore``). Async form ``arecord_restore``.
 
 The entry body, the leaf input and the tree are described in
 ``audit_trail.ledger._entry``. Types and reason codes starting with
@@ -121,6 +126,7 @@ if TYPE_CHECKING:
         NEW_CLUSTER,
         NEW_TIMELINE,
         RECREATED,
+        RESTORED,
         ChainConfig,
         Entry,
         Head,
@@ -154,6 +160,12 @@ if TYPE_CHECKING:
         ainclusion_proof,
         consistency_proof,
         inclusion_proof,
+    )
+    from audit_trail.ledger._restore import (
+        RecordedRestore,
+        RestoreRefusedError,
+        arecord_restore,
+        record_restore,
     )
     from audit_trail.ledger._schema import (
         CHAIN_PATTERN,
@@ -213,7 +225,10 @@ _LAZY = {
     "PreparedCheckpoint": "_anchor",
     "REASON_CODE_PATTERN": "_schema",
     "RECREATED": "_entry",
+    "RESTORED": "_entry",
     "RecordedCheckpoint": "_anchor",
+    "RecordedRestore": "_restore",
+    "RestoreRefusedError": "_restore",
     "TYPE_PATTERN": "_schema",
     "aappend": "_append",
     "aappend_many": "_append",
@@ -231,6 +246,7 @@ _LAZY = {
     "arecord_bundle_manifest": "_bundle",
     "arecord_checkpoint": "_anchor",
     "arecord_maintenance": "_append",
+    "arecord_restore": "_restore",
     "averify": "_verify_db",
     "build_ledger_tables": "_schema",
     "change_config": "_erase",
@@ -254,6 +270,7 @@ _LAZY = {
     "record_bundle_manifest": "_bundle",
     "record_checkpoint": "_anchor",
     "record_maintenance": "_append",
+    "record_restore": "_restore",
     "verify": "_verify_db",
     "verify_bundle": "_bundle_verify",
 }
@@ -287,6 +304,7 @@ __all__ = [
     "NEW_TIMELINE",
     "REASON_CODE_PATTERN",
     "RECREATED",
+    "RESTORED",
     "TYPE_PATTERN",
     "ChainConfig",
     "CheckpointRefusedError",
@@ -310,6 +328,8 @@ __all__ = [
     "PendingHead",
     "PreparedCheckpoint",
     "RecordedCheckpoint",
+    "RecordedRestore",
+    "RestoreRefusedError",
     "aappend",
     "aappend_many",
     "achange_config",
@@ -326,6 +346,7 @@ __all__ = [
     "arecord_bundle_manifest",
     "arecord_checkpoint",
     "arecord_maintenance",
+    "arecord_restore",
     "averify",
     "build_ledger_tables",
     "change_config",
@@ -349,6 +370,7 @@ __all__ = [
     "record_bundle_manifest",
     "record_checkpoint",
     "record_maintenance",
+    "record_restore",
     "verify",
     "verify_bundle",
 ]

@@ -344,26 +344,7 @@ def record_checkpoint(
             ``AUTOCOMMIT``, or there is no such chain.
     """
     _schema.check_chain(chain)
-    if not isinstance(key_history, KeyHistory):
-        raise TypeError("key_history must be a KeyHistory")
-    checkpoint = (
-        signed_note
-        if isinstance(signed_note, LedgerCheckpoint)
-        else LedgerCheckpoint.from_note(signed_note)
-    )
-    if not checkpoint.signatures:
-        raise CheckpointRefusedError("the checkpoint is not signed; sign it first")
-    for key_id in checkpoint.verify(verifier):
-        found = key_history.check(key_id, checkpoint.size)
-        if found is not None:
-            raise CheckpointRefusedError(
-                f"the checkpoint is signed outside a key window: {found[1]}"
-            )
-    _host, named, _incarnation = split_origin(checkpoint.origin)
-    if named != chain:
-        raise CheckpointRefusedError(
-            f"the checkpoint's origin names chain {named!r}, not {chain!r}"
-        )
+    checkpoint = trusted_checkpoint(signed_note, chain, verifier, key_history)
     _pg.check_transactional(conn, "record_checkpoint")
     note = checkpoint.to_note()
     if checkpoint.journal is not None:
@@ -433,6 +414,46 @@ async def arecord_checkpoint(
             lock_timeout=lock_timeout,
         )
     )
+
+
+def trusted_checkpoint(
+    signed_note: LedgerCheckpoint | str,
+    chain: str,
+    verifier: SignatureVerifier,
+    key_history: KeyHistory,
+    refused: type[CheckpointRefusedError] = CheckpointRefusedError,
+) -> LedgerCheckpoint:
+    """The checkpoint of a note whose signatures are trusted, of ``chain``.
+
+    The note reads as a ledger checkpoint and is signed; every signature of
+    a key ``verifier`` knows verifies, at least one does, and each of those
+    keys is valid at the checkpoint's size in ``key_history``; the origin
+    names ``chain``.
+
+    Raises:
+        NoteError: Not a ledger checkpoint, a bad signature, or none of a
+            known key.
+        CheckpointRefusedError: As ``refused``: unsigned, a key outside its
+            window, or another chain.
+        TypeError: ``key_history`` is not a ``KeyHistory``.
+    """
+    if not isinstance(key_history, KeyHistory):
+        raise TypeError("key_history must be a KeyHistory")
+    checkpoint = (
+        signed_note
+        if isinstance(signed_note, LedgerCheckpoint)
+        else LedgerCheckpoint.from_note(signed_note)
+    )
+    if not checkpoint.signatures:
+        raise refused("the checkpoint is not signed; sign it first")
+    for key_id in checkpoint.verify(verifier):
+        found = key_history.check(key_id, checkpoint.size)
+        if found is not None:
+            raise refused(f"the checkpoint is signed outside a key window: {found[1]}")
+    _host, named, _incarnation = split_origin(checkpoint.origin)
+    if named != chain:
+        raise refused(f"the checkpoint's origin names chain {named!r}, not {chain!r}")
+    return checkpoint
 
 
 def _message(exc: DBAPIError) -> str:

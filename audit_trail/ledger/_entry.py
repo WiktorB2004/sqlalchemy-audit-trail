@@ -128,6 +128,29 @@ BUNDLE_MANIFEST = "ledger.bundle_manifest"
 Its attributes are ``{"sha256": <base64>}``: the digest of the host files
 of a bundle (``host_files_digest``), so that a bundle holding the entry
 anchors its host files in the log."""
+RESTORED = "ledger.restored"
+"""The type of the entry ``record_restore`` appends after a restore.
+
+Its attributes::
+
+    {"checkpoint": <signed note>, "incarnation": <int>,
+     "lost": [<first>, <last>] | null,
+     "proof": [{"path": [<b64>, ...], "root": <b64>, "size": <int>}, ...],
+     "proven": {"root": <b64>, "size": <int>} | null,
+     "reapplied": <int>, "restored_size": <int>}
+
+``checkpoint`` is the signed ledger checkpoint of the history the restore
+lost part of; ``incarnation`` the incarnation the entry explains, its own;
+``restored_size`` the chain's size the restore brought it back to; ``lost``
+the ``seq`` range above it that the checkpoint knew, ``null`` when the
+checkpoint is not above it; ``proven`` the size and root of the
+proven-shared prefix, ``null`` when nothing is proven; ``proof`` the
+consistency proofs from it to the checkpoint; ``reapplied`` how many
+re-applied receipts follow it. See ``audit_trail.ledger._restore``."""
+
+REAPPLIES = "reapplies"
+"""The attribute that marks a re-applied ``ledger.erased`` receipt: the
+``entry_id`` of the receipt it applies again, from a checkpoint's journal."""
 
 NEW_CLUSTER = "new_cluster"
 """The cause of an incarnation: the state table's OID and the system

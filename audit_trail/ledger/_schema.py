@@ -92,6 +92,13 @@ RECORD_CHECKPOINT_FUNCTION = "audit_ledger_record_checkpoint"
 RECORD_CHECKPOINT_ARGUMENTS = "text, bytea"
 """The argument types of the record-checkpoint function."""
 
+RECORD_RESTORE_FUNCTION = "audit_ledger_record_restore"
+"""The definer function that appends ``ledger.restored`` and re-applies the
+erasures of a journal."""
+
+RECORD_RESTORE_ARGUMENTS = "text, text, text, bigint, bigint, bytea, text, text"
+"""The argument types of the record-restore function."""
+
 CLUSTER_IDENTITY_ARGUMENTS = ""
 """The argument types of the identity function: none."""
 

@@ -95,7 +95,14 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 
 from audit_trail import _pg
 from audit_trail.integrity._commit import COMMIT_CONTEXT, SALT_LENGTH
-from audit_trail.ledger import _checkpoint_sql, _entry, _erase_sql, _schema
+from audit_trail.ledger import (
+    _checkpoint_sql,
+    _entry,
+    _erase_sql,
+    _journal,
+    _restore_sql,
+    _schema,
+)
 from audit_trail.ledger._schema import LedgerTables
 
 # With the "named" paramstyle a "%" in a name is not doubled.
@@ -121,6 +128,17 @@ _DECLARED_AT = (
     "T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][.][0-9]{6}Z"
 )
 _UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+# The consistency proof steps of a ledger.restored entry, in canonical JSON:
+# {"path":[<b64>,...],"root":<b64>,"size":<n>}, one or more. The brackets
+# are matched as classes, so the pattern needs no backslash.
+_B64_32 = f'"{_COMMITMENT}"'
+_PROOF_STEP = (
+    f'[{{]"path":[[](?:{_B64_32}(?:,{_B64_32})*)?[]],"root":{_B64_32},'
+    '"size":[1-9][0-9]{0,17}[}]'
+)
+PROOF_PATTERN = f"^[[]{_PROOF_STEP}(?:,{_PROOF_STEP})*[]]$"
+"""The layout of the ``proof`` the record-restore function stores."""
 
 BODY_PATTERN = (
     f'^[{{]"actor":(?:null|{_JSON_STRING}),"attributes":(.*),'
@@ -781,6 +799,10 @@ def _render(template: str, tables: LedgerTables, fn: str) -> str:
         "config_changed": _entry.CONFIG_CHANGED,
         "checkpoint": _entry.CHECKPOINT,
         "bundle_manifest": _entry.BUNDLE_MANIFEST,
+        "restored": _entry.RESTORED,
+        "journal_context": _journal.JOURNAL_CONTEXT,
+        "proof_pattern": PROOF_PATTERN,
+        "uuid_pattern": _UUID,
     }
     # One pass, so an "@" in a substituted name is never read as a marker.
     return _MARKER.sub(lambda match: values[match.group(1)], template).strip()
@@ -829,6 +851,11 @@ _FUNCTIONS = (
         _schema.RECORD_BUNDLE_MANIFEST_FUNCTION,
         _schema.RECORD_BUNDLE_MANIFEST_ARGUMENTS,
         _RECORD_BUNDLE_MANIFEST,
+    ),
+    (
+        _schema.RECORD_RESTORE_FUNCTION,
+        _schema.RECORD_RESTORE_ARGUMENTS,
+        _restore_sql.RECORD_RESTORE,
     ),
 )
 
@@ -883,6 +910,9 @@ def create_ledger_statements(tables: LedgerTables) -> list[str]:
       ``record_checkpoint`` calls;
     - ``audit_ledger_record_bundle_manifest(chain, digest, actor)``, which
       ``record_bundle_manifest`` calls.
+    - ``audit_ledger_record_restore(chain, note, journal, restored_size,
+      proven_size, proven_root, proof, actor)``, which ``record_restore``
+      calls.
 
     The role that runs them owns the tables and the functions, and the
     functions write as that role; grant the application what
@@ -947,10 +977,11 @@ def ledger_grant_statements(
     ``ledger.checkpoint`` entry naming a head of the stored tree; it cannot
     check the note's signatures, which ``record_checkpoint`` and ``verify``
     do. The bundle-manifest function appends only a
-    ``ledger.bundle_manifest`` entry holding a digest. Creating a chain, changing
-    its config or recording maintenance needs the owner of the functions, or
-    ``EXECUTE`` on ``audit_ledger_create_chain``,
-    ``audit_ledger_change_config`` or ``audit_ledger_record_maintenance``
+    ``ledger.bundle_manifest`` entry holding a digest. Creating a chain,
+    changing its config, recording maintenance or recording a restore needs
+    the owner of the functions, or ``EXECUTE`` on
+    ``audit_ledger_create_chain``, ``audit_ledger_change_config``,
+    ``audit_ledger_record_maintenance`` or ``audit_ledger_record_restore``
     granted separately.
 
     The statements also revoke ``EXECUTE`` on every other ledger function
@@ -1040,6 +1071,7 @@ def _revoke_statements(tables: LedgerTables, grantee: str) -> list[str]:
                 _schema.RECORD_MAINTENANCE_FUNCTION,
                 _schema.RECORD_MAINTENANCE_ARGUMENTS,
             ),
+            (_schema.RECORD_RESTORE_FUNCTION, _schema.RECORD_RESTORE_ARGUMENTS),
         )
     ]
 
