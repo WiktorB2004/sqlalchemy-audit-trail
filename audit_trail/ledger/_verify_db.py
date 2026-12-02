@@ -38,6 +38,7 @@ from audit_trail.ledger._entry import (
     INCARNATION_STARTED,
     RESTORED,
 )
+from audit_trail.ledger._permissions import explains_permissions
 from audit_trail.ledger._proof import frontier_positions, serve_consistency
 from audit_trail.ledger._read import (
     read_entries,
@@ -350,6 +351,7 @@ def _anchor(
     return Anchor.ANCHORED
 
 
+@explains_permissions
 def verify(
     conn: Connection,
     tables: LedgerTables,
@@ -489,6 +491,7 @@ def verify(
     return dataclasses.replace(checker.report(), anchor=anchor)
 
 
+@explains_permissions
 async def averify(
     conn: AsyncConnection,
     tables: LedgerTables,

@@ -32,7 +32,7 @@ from __future__ import annotations
 import base64
 import binascii
 import heapq
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
@@ -59,6 +59,7 @@ from sqlalchemy.exc import NoReferenceError
 
 from audit_trail._compaction import ActivityData, ActivityRow, FieldChange, compact_rows
 from audit_trail.checks import _registry_of
+from audit_trail.context import resolve_context
 from audit_trail.diff import MASKED, REDACTED, UNKNOWN, field_policy, options_of
 from audit_trail.integrity import _schema as integrity_schema
 from audit_trail.serialization import JSONValue
@@ -69,7 +70,8 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import Mapper, Session, registry
 
-    from audit_trail.visibility import Visibility
+    from audit_trail.context import AuditContext
+    from audit_trail.visibility import Visibility, VisibilityResolver
 
 __all__ = [
     "ALL_HISTORY",
@@ -385,9 +387,21 @@ class AuditQuery:
             it is not given ``severities``.
         default_window: How far back ``list_groups`` reads when it is not
             given ``since``; ``None`` reads the whole log.
+        visibility: Gives the default ``Visibility`` of every read from
+            the caller's context; ``None`` sets no default. Each read calls
+            it once, at its start (an async read before it leaves the
+            caller's task), with the context ``resolve_context`` finds for
+            the session and ``context_provider``. A read's ``visibility``
+            argument narrows the default (``Visibility.narrow``), so it can
+            only hide more; ``UNRESTRICTED`` skips the default. A result
+            that is not a ``Visibility`` raises ``TypeError``, and an
+            exception of the resolver fails the read.
+        context_provider: The host hook ``resolve_context`` checks, as
+            ``AuditTrail(context_provider=...)``.
 
     Raises:
-        TypeError: ``default_window`` is not a ``timedelta``.
+        TypeError: ``default_window`` is not a ``timedelta``, or
+            ``visibility`` is not callable.
         ValueError: ``default_window`` is not positive.
     """
 
@@ -397,10 +411,15 @@ class AuditQuery:
         severities: Iterable[int],
         *,
         default_window: timedelta | None = None,
+        visibility: VisibilityResolver | None = None,
+        context_provider: Callable[[], AuditContext | None] | None = None,
     ) -> None:
+        _check_resolver(visibility)
         self.tables = tables
         self.severities = tuple(sorted({int(severity) for severity in severities}))
         self.default_window = _check_window(default_window)
+        self.visibility = visibility
+        self.context_provider = context_provider
 
     def list_groups(
         self,
@@ -434,6 +453,14 @@ class AuditQuery:
         Collection filters take the allowed values: ``None`` means no
         restriction, an empty collection matches nothing. A ``NULL`` column
         never matches a restriction that is set.
+
+        The filters match the stored values, also of the fields that
+        ``visibility`` hides (``hidden_header_fields``): ``actor_id``,
+        ``scope_ids`` and ``correlation_id`` still find the entries of that
+        actor, scope or correlation id, while the page shows the values
+        masked. So server code can filter on its own actor, but a filter on
+        a hidden field must not take its value from a caller who may not see
+        that field, or the caller could probe for values it cannot see.
 
         Pagination counts transactions. A transaction appears whole on the
         page holding its newest matching entry and on no other, so following
@@ -470,7 +497,10 @@ class AuditQuery:
             verbs: Only entries with one of these verbs.
             scope_ids: Only entries in one of these scopes.
             correlation_id: Only entries with this correlation id.
-            visibility: What the caller may see; ``None`` shows everything.
+            visibility: What the caller may see. It narrows the default
+                visibility, if one is set (see ``AuditQuery``);
+                ``UNRESTRICTED`` skips it. ``None`` applies the default
+                alone, and without one shows everything.
             extra_predicate: Further condition on ``audit_activity`` columns
                 for selecting transactions; its performance is the host's
                 concern.
@@ -492,6 +522,48 @@ class AuditQuery:
             UnboundExecutionError: The session has neither a bind for the
                 audit tables nor a default bind.
         """
+        return self._list_groups(
+            session,
+            visibility=self._visibility(session, visibility),
+            severities=severities,
+            since=since,
+            until=until,
+            actor_id=actor_id,
+            object_type=object_type,
+            object_id=object_id,
+            target_type=target_type,
+            target_id=target_id,
+            verbs=verbs,
+            scope_ids=scope_ids,
+            correlation_id=correlation_id,
+            extra_predicate=extra_predicate,
+            cursor=cursor,
+            limit=limit,
+            compact=compact,
+        )
+
+    def _list_groups(
+        self,
+        session: Session,
+        *,
+        visibility: Visibility | None,
+        severities: Collection[int] | None,
+        since: datetime | AllHistory | None,
+        until: datetime | None,
+        actor_id: str | None,
+        object_type: str | None,
+        object_id: str | None,
+        target_type: str | None,
+        target_id: str | None,
+        verbs: Collection[str] | None,
+        scope_ids: Collection[str] | None,
+        correlation_id: UUID | None,
+        extra_predicate: ColumnElement[bool] | None,
+        cursor: Cursor | None,
+        limit: int,
+        compact: bool,
+    ) -> Page:
+        # `list_groups` with the effective visibility, resolved already.
         _check_page(since, until, cursor, limit)
         bound = self._bound(since, until, cursor, self.default_window)
         _check_collection(severities, "severities")
@@ -583,8 +655,9 @@ class AuditQuery:
             ValueError: See ``list_groups``.
             TypeError: See ``list_groups``.
         """
+        visibility = self._visibility(session, visibility)
         return await session.run_sync(
-            lambda sync_session: self.list_groups(
+            lambda sync_session: self._list_groups(
                 sync_session,
                 severities=severities,
                 since=since,
@@ -626,7 +699,10 @@ class AuditQuery:
             id: The entry's ``id``.
             created_at: The entry's ``created_at``.
             severity: The entry's severity, if known.
-            visibility: What the caller may see; ``None`` shows everything.
+            visibility: What the caller may see. It narrows the default
+                visibility, if one is set (see ``AuditQuery``);
+                ``UNRESTRICTED`` skips it. ``None`` applies the default
+                alone, and without one shows everything.
 
         Returns:
             The entry and its header, or ``None`` when there is no such entry
@@ -637,6 +713,24 @@ class AuditQuery:
         Raises:
             ValueError: ``created_at`` is not timezone-aware.
         """
+        return self._get(
+            session,
+            id,
+            created_at,
+            severity=severity,
+            visibility=self._visibility(session, visibility),
+        )
+
+    def _get(
+        self,
+        session: Session,
+        id: int,
+        created_at: datetime,
+        *,
+        severity: int | None,
+        visibility: Visibility | None,
+    ) -> ActivityDetail | None:
+        # `get` with the effective visibility, resolved already.
         _check_aware(created_at, "created_at")
         a = self.tables.activity
         t = self.tables.transaction
@@ -697,8 +791,9 @@ class AuditQuery:
         Raises:
             ValueError: See ``get``.
         """
+        visibility = self._visibility(session, visibility)
         return await session.run_sync(
-            lambda sync_session: self.get(
+            lambda sync_session: self._get(
                 sync_session,
                 id,
                 created_at,
@@ -749,7 +844,10 @@ class AuditQuery:
             include_children: Also list the entries targeting the record.
             since: Only entries with ``created_at >= since``.
             until: Only entries with ``created_at < until``.
-            visibility: What the caller may see; ``None`` shows everything.
+            visibility: What the caller may see. It narrows the default
+                visibility, if one is set (see ``AuditQuery``);
+                ``UNRESTRICTED`` skips it. ``None`` applies the default
+                alone, and without one shows everything.
             cursor: ``next_cursor`` of the previous page; ``None`` starts at
                 the newest entry.
             limit: Maximum number of groups on the page.
@@ -764,6 +862,34 @@ class AuditQuery:
             ValueError: ``limit`` is below 1, or ``since``, ``until`` or the
                 cursor's ``created_at`` is not timezone-aware.
         """
+        return self._object_history(
+            session,
+            object_type,
+            object_id,
+            include_children=include_children,
+            since=since,
+            until=until,
+            visibility=self._visibility(session, visibility),
+            cursor=cursor,
+            limit=limit,
+            compact=compact,
+        )
+
+    def _object_history(
+        self,
+        session: Session,
+        object_type: str,
+        object_id: str,
+        *,
+        include_children: bool,
+        since: datetime | None,
+        until: datetime | None,
+        visibility: Visibility | None,
+        cursor: Cursor | None,
+        limit: int,
+        compact: bool,
+    ) -> Page:
+        # `object_history` with the effective visibility, resolved already.
         _check_page(since, until, cursor, limit)
         bound = self._bound(since, until, cursor, None)
         a = self.tables.activity
@@ -823,8 +949,9 @@ class AuditQuery:
         Raises:
             ValueError: See ``object_history``.
         """
+        visibility = self._visibility(session, visibility)
         return await session.run_sync(
-            lambda sync_session: self.object_history(
+            lambda sync_session: self._object_history(
                 sync_session,
                 object_type,
                 object_id,
@@ -861,7 +988,10 @@ class AuditQuery:
             correlation_id: The correlation id.
             since: Only entries with ``created_at >= since``.
             until: Only entries with ``created_at < until``.
-            visibility: What the caller may see; ``None`` shows everything.
+            visibility: What the caller may see. It narrows the default
+                visibility, if one is set (see ``AuditQuery``);
+                ``UNRESTRICTED`` skips it. ``None`` applies the default
+                alone, and without one shows everything.
             cursor: ``next_cursor`` of the previous page; ``None`` starts at
                 the newest entry.
             limit: Maximum number of groups on the page.
@@ -876,6 +1006,30 @@ class AuditQuery:
             ValueError: ``limit`` is below 1, or ``since``, ``until`` or the
                 cursor's ``created_at`` is not timezone-aware.
         """
+        return self._related(
+            session,
+            correlation_id,
+            since=since,
+            until=until,
+            visibility=self._visibility(session, visibility),
+            cursor=cursor,
+            limit=limit,
+            compact=compact,
+        )
+
+    def _related(
+        self,
+        session: Session,
+        correlation_id: UUID,
+        *,
+        since: datetime | None,
+        until: datetime | None,
+        visibility: Visibility | None,
+        cursor: Cursor | None,
+        limit: int,
+        compact: bool,
+    ) -> Page:
+        # `related` with the effective visibility, resolved already.
         _check_page(since, until, cursor, limit)
         bound = self._bound(since, until, cursor, None)
         a = self.tables.activity
@@ -917,8 +1071,9 @@ class AuditQuery:
         Raises:
             ValueError: See ``related``.
         """
+        visibility = self._visibility(session, visibility)
         return await session.run_sync(
-            lambda sync_session: self.related(
+            lambda sync_session: self._related(
                 sync_session,
                 correlation_id,
                 since=since,
@@ -954,7 +1109,10 @@ class AuditQuery:
             verb: The verb to count, e.g. ``person.viewed``.
             since: Only entries with ``created_at >= since``.
             until: Only entries with ``created_at < until``.
-            visibility: What the caller may see; ``None`` counts everything.
+            visibility: What the caller may see. It narrows the default
+                visibility, if one is set (see ``AuditQuery``);
+                ``UNRESTRICTED`` skips it. ``None`` applies the default
+                alone, and without one counts everything.
 
         Returns:
             One count per actor, the most recent access first; a single
@@ -964,6 +1122,28 @@ class AuditQuery:
         Raises:
             ValueError: ``since`` or ``until`` is not timezone-aware.
         """
+        return self._access_summary(
+            session,
+            object_type,
+            object_id,
+            verb,
+            since=since,
+            until=until,
+            visibility=self._visibility(session, visibility),
+        )
+
+    def _access_summary(
+        self,
+        session: Session,
+        object_type: str,
+        object_id: str,
+        verb: str,
+        *,
+        since: datetime | None,
+        until: datetime | None,
+        visibility: Visibility | None,
+    ) -> list[AccessCount]:
+        # `access_summary` with the effective visibility, resolved already.
         _check_aware(since, "since")
         _check_aware(until, "until")
         a = self.tables.activity
@@ -1016,8 +1196,9 @@ class AuditQuery:
         Raises:
             ValueError: See ``access_summary``.
         """
+        visibility = self._visibility(session, visibility)
         return await session.run_sync(
-            lambda sync_session: self.access_summary(
+            lambda sync_session: self._access_summary(
                 sync_session,
                 object_type,
                 object_id,
@@ -1027,6 +1208,11 @@ class AuditQuery:
                 visibility=visibility,
             )
         )
+
+    def _visibility(
+        self, session: Session | AsyncSession, visibility: Visibility | None
+    ) -> Visibility | None:
+        return _visible(session, self.visibility, self.context_provider, visibility)
 
     def _bound(
         self,
@@ -1277,17 +1463,41 @@ class LabelResolver:
 
     Not resolved: composite foreign keys, foreign keys to columns other than
     the primary key, fields with an audit policy (``redact``, ``hash``) and
-    redacted, unknown or hidden (``"[hidden]"``) values, as well as
-    ``target_type``/``target_id``.
+    redacted, unknown or hidden (``"[hidden]"``) values, fields that the
+    effective visibility hides for the entry's object type (``hidden_fields``,
+    globally or in its ``TypeRule``), also in entries that were not masked,
+    as well as ``target_type``/``target_id``.
 
     Args:
         tables: The audit tables.
         base: The registry of the models, or a declarative base class using
             it, as for ``check_models``. Its mappers are configured.
+        visibility: Gives the default ``Visibility`` of ``resolve`` from
+            the caller's context, with the same rules as
+            ``AuditQuery(visibility=...)``; ``None`` sets no default. A
+            resolver built by hand applies no default unless it is given
+            one, not even the ``AuditTrail``'s: build it with
+            ``audit.label_resolver(base)`` to get the trail's.
+        context_provider: The host hook ``resolve_context`` checks, as
+            ``AuditTrail(context_provider=...)``.
+
+    Raises:
+        TypeError: ``base`` is neither a registry nor a declarative base
+            class, or ``visibility`` is not callable.
     """
 
-    def __init__(self, tables: AuditTables, base: registry | type[Any]) -> None:
+    def __init__(
+        self,
+        tables: AuditTables,
+        base: registry | type[Any],
+        *,
+        visibility: VisibilityResolver | None = None,
+        context_provider: Callable[[], AuditContext | None] | None = None,
+    ) -> None:
+        _check_resolver(visibility)
         self.tables = tables
+        self.visibility = visibility
+        self.context_provider = context_provider
         reg = _registry_of(base)
         reg.configure()
         mappers = list(reg.mappers)
@@ -1318,19 +1528,45 @@ class LabelResolver:
         Args:
             session: The session to query with.
             activities: The entries, e.g. those of a page's groups.
-            visibility: What the caller may see; ``None`` shows everything.
+            visibility: What the caller may see. It narrows the default
+                visibility, if one is set (see ``LabelResolver``);
+                ``UNRESTRICTED`` skips it. ``None`` applies the default
+                alone, and without one shows everything.
 
         Returns:
             By entry ``id``, then by field, the labels in the shape of the
             change: ``[old, new]`` for a column, ``RelationshipLabels`` for a
-            relationship. Entries without reference fields are left out.
+            relationship. Entries without reference fields, and fields that
+            ``visibility`` hides, are left out.
         """
+        visibility = _visible(
+            session, self.visibility, self.context_provider, visibility
+        )
+        return self._resolve(session, activities, visibility=visibility)
+
+    def _resolve(
+        self,
+        session: Session,
+        activities: Iterable[ActivityRow],
+        *,
+        visibility: Visibility | None,
+    ) -> dict[int, dict[str, FieldLabels]]:
+        # `resolve` with the effective visibility, resolved already.
+        from audit_trail.visibility import _hidden_fields
+
         found: list[_Found] = []
         wanted: set[_Reference] = set()
         for activity in activities:
             object_type = activity["object_type"]
             fields = {} if object_type is None else self._fields.get(object_type, {})
+            hidden = (
+                frozenset()
+                if visibility is None
+                else _hidden_fields(visibility, object_type)
+            )
             for key, change in activity["data"].get("changes", {}).items():
+                if key in hidden:
+                    continue
                 types = fields.get(key)
                 ids = None if types is None else _referenced_ids(change)
                 if types is None or ids is None:
@@ -1385,9 +1621,14 @@ class LabelResolver:
         Returns:
             See ``resolve``.
         """
+        visibility = _visible(
+            session, self.visibility, self.context_provider, visibility
+        )
         rows = list(activities)
         return await session.run_sync(
-            lambda sync_session: self.resolve(sync_session, rows, visibility=visibility)
+            lambda sync_session: self._resolve(
+                sync_session, rows, visibility=visibility
+            )
         )
 
     def _labels(
@@ -1652,3 +1893,28 @@ def _check_page(
 def _check_aware(value: datetime | None, name: str) -> None:
     if value is not None and value.utcoffset() is None:
         raise ValueError(f"{name} must be timezone-aware")
+
+
+def _check_resolver(resolver: object) -> None:
+    if resolver is not None and not callable(resolver):
+        raise TypeError(
+            "visibility must be a callable that takes an AuditContext and "
+            "returns a Visibility, or None"
+        )
+
+
+def _visible(
+    session: Session | AsyncSession,
+    resolver: VisibilityResolver | None,
+    context_provider: Callable[[], AuditContext | None] | None,
+    visibility: Visibility | None,
+) -> Visibility | None:
+    # The visibility a read applies, with the default resolved in the
+    # current context (see `visibility._effective`).
+    if resolver is None:
+        return visibility
+    from audit_trail.visibility import _effective
+
+    return _effective(
+        resolver, lambda: resolve_context(session, context_provider), visibility
+    )

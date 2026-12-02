@@ -215,15 +215,13 @@ for count in audit.query.access_summary(
 A change such as `{"customer_id": [3, 4]}` stores ids. `LabelResolver` turns them into labels:
 
 ```python
-from audit_trail import LabelResolver
-
-resolver = LabelResolver(audit.tables, Base)
+resolver = audit.label_resolver(Base)
 activities = [activity for group in page.groups for activity in group.activities]
 labels = resolver.resolve(session, activities, visibility=visibility)
 # {activity_id: {"customer_id": ["Acme", "Globex"]}}
 ```
 
-It finds the fields that refer to other objects from the model metadata (single-column foreign keys to a primary key, and relationships), then looks each referenced object up **in the audit trail**: the label is the newest `object_label` among the entries the caller may see. Objects without a labelled entry, and objects the caller may not see, get `#<id>`. `aresolve()` is the async variant.
+It finds the fields that refer to other objects from the model metadata (single-column foreign keys to a primary key, and relationships), then looks each referenced object up **in the audit trail**: the label is the newest `object_label` among the entries the caller may see. Objects without a labelled entry, and objects the caller may not see, get `#<id>`. `aresolve()` is the async variant. `audit.label_resolver(Base)` applies the trail's default visibility, if one is set; a `LabelResolver(audit.tables, Base)` built by hand does not.
 
 ## Exporting and tailing
 

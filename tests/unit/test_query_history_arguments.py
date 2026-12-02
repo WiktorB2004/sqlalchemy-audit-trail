@@ -75,7 +75,8 @@ def test_resolver_rejects_other_arguments() -> None:
         LabelResolver(build_tables(), object)
 
 
-# The async variants pass every argument on to the sync method.
+# The reads pass every argument on to their private sync method, which the
+# async variants call with the visibility they resolved.
 
 
 class Recorder:
@@ -98,6 +99,23 @@ PAGE_OPTIONS: dict[str, Any] = {
 }
 
 FORWARDED: list[tuple[str, tuple[object, ...], dict[str, Any]]] = [
+    (
+        "list_groups",
+        (),
+        {
+            "severities": [40],
+            "actor_id": "a",
+            "object_type": "Board",
+            "object_id": "1",
+            "target_type": "Team",
+            "target_id": "2",
+            "verbs": ["v"],
+            "scope_ids": ["s"],
+            "correlation_id": CORRELATION,
+            "extra_predicate": None,
+            **PAGE_OPTIONS,
+        },
+    ),
     ("get", (1, AWARE), {"severity": 40, "visibility": Visibility(verbs={"v"})}),
     (
         "object_history",
@@ -124,10 +142,28 @@ async def test_async_variant_forwards_every_argument(
     from sqlalchemy.ext.asyncio import AsyncSession
 
     recorder = Recorder()
-    monkeypatch.setattr(AuditQuery, name, recorder)
+    monkeypatch.setattr(AuditQuery, f"_{name}", recorder)
 
     async with AsyncSession() as session:
         result = await getattr(query, f"a{name}")(session, *args, **kwargs)
+
+    assert result == "result"
+    assert recorder.calls == [(args, kwargs)]
+
+
+@pytest.mark.parametrize(("name", "args", "kwargs"), FORWARDED)
+def test_sync_read_forwards_every_argument(
+    query: AuditQuery,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    args: tuple[object, ...],
+    kwargs: dict[str, Any],
+) -> None:
+    recorder = Recorder()
+    monkeypatch.setattr(AuditQuery, f"_{name}", recorder)
+
+    with Session() as session:
+        result = getattr(query, name)(session, *args, **kwargs)
 
     assert result == "result"
     assert recorder.calls == [(args, kwargs)]
@@ -143,7 +179,7 @@ async def test_aresolve_forwards_every_argument(
         pass
 
     recorder = Recorder()
-    monkeypatch.setattr(LabelResolver, "resolve", recorder)
+    monkeypatch.setattr(LabelResolver, "_resolve", recorder)
     resolver = LabelResolver(build_tables(), Base)
     visibility = Visibility(verbs={"v"})
 

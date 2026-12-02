@@ -118,6 +118,7 @@ from audit_trail.ledger import (
     _restore_sql,
     _schema,
 )
+from audit_trail.ledger._permissions import explains_permissions
 from audit_trail.ledger._schema import LedgerTables
 
 # With the "named" paramstyle a "%" in a name is not doubled.
@@ -1402,6 +1403,7 @@ def create_ledger_sql(tables: LedgerTables) -> str:
     return "".join(f"{statement};\n" for statement in create_ledger_statements(tables))
 
 
+@explains_permissions
 def create_ledger_tables(connection: Connection, tables: LedgerTables) -> None:
     """Execute ``create_ledger_statements`` on ``connection``.
 
@@ -1416,6 +1418,7 @@ def create_ledger_tables(connection: Connection, tables: LedgerTables) -> None:
         _pg.execute_ddl(connection, statement)
 
 
+@explains_permissions
 def drop_ledger_tables(connection: Connection, tables: LedgerTables) -> None:
     """Execute ``drop_ledger_statements`` on ``connection``.
 

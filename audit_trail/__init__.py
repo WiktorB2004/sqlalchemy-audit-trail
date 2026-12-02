@@ -37,7 +37,13 @@ if TYPE_CHECKING:
         TransactionHeader,
     )
     from audit_trail.serialization import Pseudonymized
-    from audit_trail.visibility import UNRESTRICTED, TypeRule, Visibility
+    from audit_trail.visibility import (
+        UNRESTRICTED,
+        TypeRule,
+        Visibility,
+        VisibilityResolver,
+        by_actor_type,
+    )
     from audit_trail.writer import AuditWriteError
 
 try:
@@ -80,6 +86,8 @@ _LAZY = {
     "TypeRule": "visibility",
     "UNRESTRICTED": "visibility",
     "Visibility": "visibility",
+    "VisibilityResolver": "visibility",
+    "by_actor_type": "visibility",
     "check_models": "checks",
     "event": "events",
 }
@@ -139,7 +147,9 @@ __all__ = [
     "TransactionHeader",
     "TypeRule",
     "Visibility",
+    "VisibilityResolver",
     "__version__",
+    "by_actor_type",
     "check_models",
     "event",
 ]

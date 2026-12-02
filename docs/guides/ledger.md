@@ -723,6 +723,8 @@ Every ledger call works behind transaction pooling: the chain's lock is a row lo
 
 ### Permission errors
 
+A ledger call denied a privilege raises `LedgerPermissionError`, whose message is the server's followed by the row of this table that matches it. It is both a `PermissionError` and a SQLAlchemy `ProgrammingError`, so a handler of `ProgrammingError` or `DBAPIError` still catches it; it keeps the driver error's `statement`, `params` and `orig`, and that error is its `__cause__`. Roll the transaction back, fix the grant and run the call again.
+
 | Error | Who may do it | Fix |
 |---|---|---|
 | `permission denied for function audit_ledger_append`, `audit_ledger_record_checkpoint` or `audit_ledger_record_bundle_manifest` | the application role | run `ledger_grant_statements()` for the role, as the owner |
@@ -730,7 +732,7 @@ Every ledger call works behind transaction pooling: the chain's lock is a row lo
 | `permission denied for function audit_ledger_create_chain`, `audit_ledger_change_config`, `audit_ledger_record_maintenance`, `audit_ledger_record_restore` or `audit_ledger_confirm_upgrade` | the owner only | run the call as the ledger owner |
 | `permission denied for function audit_ledger_append_entries`, `audit_ledger_detect_restore` or `audit_ledger_cluster_identity` | only the other ledger functions | call the package, not the function |
 | `permission denied for schema audit` | every role that uses the ledger | run the grant helper for the role: each grants `USAGE` |
-| `permission denied for table audit_ledger_...` on a read | the application and reader roles; the eraser reads `audit_ledger_entry` only | run `ledger_grant_statements()` or `ledger_reader_grant_statements()`; for an eraser, see [grants](#grants) |
+| `permission denied for table audit_ledger_...` on a read | the application and reader roles; the eraser reads `audit_ledger_entry` only | run `ledger_grant_statements()` or `ledger_reader_grant_statements()`; an eraser reads the other tables only through a [reader role](#grants) |
 | `permission denied for table audit_ledger_...` on a write | the owner only | write through the package's calls |
 | `permission denied for database ...` from `create_ledger_tables()` | the owner, with `CREATE` on the database | `GRANT CREATE ON DATABASE ...` to the owner |
 

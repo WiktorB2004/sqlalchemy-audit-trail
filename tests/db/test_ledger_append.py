@@ -970,7 +970,10 @@ def test_tables_another_role_created_are_refused(
         conn.execute(text(f'GRANT CREATE ON SCHEMA "{schema}" TO "{other_role}"'))
         conn.execute(text(f'SET LOCAL ROLE "{other_role}"'))
         conn.execute(text(f'CREATE TABLE "{schema}".audit_ledger_node (x integer)'))
-    with engine.connect() as conn, pytest.raises(DBAPIError, match="owned by another"):
+    with (
+        engine.connect() as conn,
+        pytest.raises(ledger.LedgerPermissionError, match="owned by another"),
+    ):
         ledger.create_ledger_tables(conn, tables)
 
 
@@ -984,7 +987,8 @@ def test_a_schema_another_role_owns_is_refused(
         with (
             engine.connect() as conn,
             pytest.raises(
-                DBAPIError, match=f"schema {schema} is owned by {other_role}"
+                ledger.LedgerPermissionError,
+                match=f"schema {schema} is owned by {other_role}",
             ),
         ):
             ledger.create_ledger_tables(conn, tables)
@@ -1004,7 +1008,9 @@ def test_a_schema_another_role_may_create_in_is_refused(
         conn.execute(text(f'GRANT USAGE, CREATE ON SCHEMA "{schema}" TO {name}'))
     with (
         engine.connect() as conn,
-        pytest.raises(DBAPIError, match=f"CREATE on schema {schema}: {name}"),
+        pytest.raises(
+            ledger.LedgerPermissionError, match=f"CREATE on schema {schema}: {name}"
+        ),
     ):
         ledger.create_ledger_tables(conn, tables)
     # USAGE alone is what the grant statements give; it is no reason to refuse.

@@ -56,6 +56,7 @@ from audit_trail.ledger._display import readable_repr
 from audit_trail.ledger._entry import CHECKPOINT, ERASED, Entry, Head
 from audit_trail.ledger._journal import LedgerJournal, journal_of
 from audit_trail.ledger._kit import RestoreKit, kit_of
+from audit_trail.ledger._permissions import explains_permissions
 from audit_trail.ledger._proof import ConsistencyProof, serve_consistency
 from audit_trail.ledger._read import (
     read_latest_of_types,
@@ -193,6 +194,7 @@ def _verify_options(
     return options
 
 
+@explains_permissions
 def prepare_checkpoint(
     conn: Connection,
     tables: LedgerTables,
@@ -327,6 +329,7 @@ def _before_incarnation(head: LedgerHead, incarnation: int) -> str:
     )
 
 
+@explains_permissions
 async def aprepare_checkpoint(
     conn: AsyncConnection,
     tables: LedgerTables,
@@ -355,6 +358,7 @@ async def aprepare_checkpoint(
     )
 
 
+@explains_permissions
 def record_checkpoint(
     conn: Connection,
     tables: LedgerTables,
@@ -480,6 +484,7 @@ def record_checkpoint(
     )
 
 
+@explains_permissions
 async def arecord_checkpoint(
     conn: AsyncConnection,
     tables: LedgerTables,
@@ -611,6 +616,7 @@ def read_journal(
     return journal_of(chain, size, receipts)
 
 
+@explains_permissions
 def erasure_journal(
     conn: Connection, tables: LedgerTables, chain: str, size: int | None = None
 ) -> LedgerJournal:
@@ -649,6 +655,7 @@ def erasure_journal(
     return read_journal(conn, tables, chain, size, own=own)
 
 
+@explains_permissions
 async def aerasure_journal(
     conn: AsyncConnection,
     tables: LedgerTables,

@@ -201,14 +201,18 @@ def test_the_reader_writes_nothing(
             calls.append(partial(_execute, statement))
     with reader.connect() as conn:
         for call in calls:
+            # The package's calls raise LedgerPermissionError, SQL the driver's.
             with (
-                pytest.raises(DBAPIError, match="permission denied"),
+                pytest.raises(
+                    (ledger.LedgerPermissionError, DBAPIError),
+                    match="permission denied",
+                ),
                 conn.begin(),
             ):
                 call(conn)
     with Session(reader) as session:
         ledger.add(session, tables, CHAIN, Entry("note.added"))
-        with pytest.raises(DBAPIError, match="permission denied"):
+        with pytest.raises(ledger.LedgerPermissionError, match="permission denied"):
             session.commit()
     with engine.connect() as conn:
         assert ledger.verify(conn, tables, CHAIN).head.size == 14
