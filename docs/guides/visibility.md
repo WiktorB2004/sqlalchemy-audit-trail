@@ -181,7 +181,7 @@ A type without a rule gets only the global rules.
 
 ## Rules on models
 
-Field and verb rules that belong to one model can live on the model, in `AuditOptions(visibility={actor_type: TypeRule(...)})`. `by_actor_type(..., models=Base)` adds them to that actor type's `types` for the model's object type:
+Field and verb rules that belong to one model can live on the model, in `AuditOptions(visibility={actor_type: TypeRule(...)})`. `by_actor_type(..., models=Base)` adds them to that actor type's `types` for the model's object type (see also [visibility rules](models.md#visibility-rules) in the models guide):
 
 ```python
 from audit_trail import Audited, AuditOptions, TypeRule, Visibility, by_actor_type

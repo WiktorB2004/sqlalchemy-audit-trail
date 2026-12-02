@@ -25,7 +25,16 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
-from audit_trail import MASKED, Audited, AuditEvent, AuditTrail, Severity, event
+from audit_trail import (
+    MASKED,
+    AuditContext,
+    Audited,
+    AuditEvent,
+    AuditTrail,
+    Severity,
+    check_models,
+    event,
+)
 from audit_trail.integrity import (
     Anchor,
     FailureKind,
@@ -302,6 +311,14 @@ async def test_visibility_fastapi(
         "entity.updated",
         "entity.updated",
     ]
+    # What the guide shows for the support role, and the model rules check.
+    support = AuditContext(actor_type="support", scope_id="acme")
+    assert repr(example.audit.visibility_for(support)) == (
+        "Visibility(scope_ids={'acme'}, "
+        "hidden_header_fields={'remote_addr', 'user_agent'}, "
+        "types={'Invoice': TypeRule(hidden_fields={'iban'})})"
+    )
+    assert check_models(example.Base) == []
 
 
 # --- roles.sql ---------------------------------------------------------------

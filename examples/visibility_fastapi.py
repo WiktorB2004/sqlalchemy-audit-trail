@@ -35,6 +35,7 @@ from audit_trail import (
     AuditOptions,
     AuditTrail,
     Group,
+    TypeRule,
     Visibility,
     by_actor_type,
 )
@@ -92,7 +93,14 @@ class Invoice(Base, Audited):
     iban: Mapped[str | None]
     internal_note: Mapped[str | None]
 
-    __audit__ = AuditOptions(label=lambda invoice: invoice.number)
+    __audit__ = AuditOptions(
+        label=lambda invoice: invoice.number,
+        # Fields some roles may not see, read by by_actor_type(models=Base).
+        visibility={
+            UserRole.SUPPORT: TypeRule(hidden_fields={"iban"}),
+            UserRole.CUSTOMER: TypeRule(hidden_fields={"iban", "internal_note"}),
+        },
+    )
 
 
 # --8<-- [end:models]
@@ -108,13 +116,11 @@ visibility = by_actor_type(
         UserRole.ADMIN: UNRESTRICTED,
         UserRole.MANAGER: Visibility(),
         UserRole.SUPPORT: Visibility(
-            hidden_fields={"iban"},
             hidden_header_fields={"remote_addr", "user_agent"},
         ),
         UserRole.CUSTOMER: Visibility(
             object_types={"Invoice"},
             exclude_verbs={"entity.deleted"},
-            hidden_fields={"iban", "internal_note"},
             hidden_header_fields={
                 "actor_id",
                 "actor_label",
@@ -126,6 +132,7 @@ visibility = by_actor_type(
     },
     same_scope=True,
     unscoped={UserRole.ADMIN},
+    models=Base,
 )
 
 engine = create_async_engine(DATABASE_URL)
