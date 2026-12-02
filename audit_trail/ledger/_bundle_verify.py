@@ -45,7 +45,7 @@ from audit_trail.integrity._bundle_verify import (
     _Reader,
     _text,
 )
-from audit_trail.integrity._codec import decode_canonical, parse_rfc3339
+from audit_trail.integrity._codec import decode_canonical, is_int, parse_rfc3339
 from audit_trail.integrity._history import KeyHistory, KeyProblem, history_from_mapping
 from audit_trail.integrity._note import NoteError, verify_note
 from audit_trail.integrity._sign import SignatureVerifier
@@ -71,6 +71,7 @@ from audit_trail.ledger._entry import (
     CONFIG_CHANGED,
     ERASED,
     INCARNATION_STARTED,
+    RESTORED,
     entry_leaf_hash,
 )
 from audit_trail.ledger._tree import Position, frontier_positions, span, tree_root
@@ -85,9 +86,12 @@ from audit_trail.ledger._verify import (
     StoredPayload,
     StoredState,
     _identity,
+    _proven_of,
     config_of,
+    incarnation_start,
     make_report,
     read_body,
+    reapplies,
 )
 
 _MAX_LEVEL = 63
@@ -427,8 +431,10 @@ class _Run:
         checker.nodes = nodes
         if start:
             self._prove_context(checker, nodes, context, frontier, header.chain)
+            self._restore_before_scope(checker, context, start)
         self._entries(checker, header, records)
         self._after_scope(checker, context, header.last)
+        self._reapplied_after_scope(checker, context, header.last)
         last = checker.previous
         checker.state = _state(
             header.last,
@@ -563,7 +569,6 @@ class _Run:
             return max(found, key=lambda e: e.seq, default=None)
 
         recorded = latest(CHAIN_STARTED, CONFIG_CHANGED)
-        started = latest(INCARNATION_STARTED)
         identity_entry = latest(INCARNATION_STARTED, CLUSTER_CHANGED)
         identity = None
         if identity_entry is not None and isinstance(identity_entry.attributes, dict):
@@ -574,10 +579,8 @@ class _Run:
             previous=previous,
             config=None if recorded is None else config_of(recorded.attributes),
             config_seq=None if recorded is None else recorded.seq,
-            incarnation_start=(
-                started.seq
-                if started is not None and started.incarnation == previous.incarnation
-                else 1
+            incarnation_start=incarnation_start(
+                previous, (latest(INCARNATION_STARTED), latest(RESTORED))
             ),
             identity=identity,
         )
@@ -609,6 +612,32 @@ class _Run:
                     f"starts from, of size {frontier.size}",
                     entry,
                 )
+
+    def _restore_before_scope(
+        self, checker: _Checker, context: dict[int, StoredEntry], start: int
+    ) -> None:
+        """A ``ledger.restored`` entry before the scope whose re-applied
+        receipts run into it: the core checks the rest as it would have,
+        from the count it announced, less the receipts before the scope."""
+        found = [e for s, e in context.items() if s <= start and e.type == RESTORED]
+        if not found:
+            return
+        restored = max(found, key=lambda e: e.seq)
+        attributes = restored.attributes
+        if not isinstance(attributes, dict):
+            return
+        announced = attributes.get("reapplied")
+        proven = _proven_of(attributes.get("proven"))
+        if not is_int(announced) or proven is None:
+            # The entry is malformed; the run did not check it.
+            return
+        seq = restored.seq
+        while seq < start and reapplies(context.get(seq + 1)):
+            seq += 1
+        if seq == start and announced > seq - restored.seq:
+            checker.reapply_left = announced - (seq - restored.seq)
+            checker.reapply_proven = proven[0]
+            checker.reapply_from = restored
 
     def _entries(
         self,
@@ -672,6 +701,27 @@ class _Run:
                 "bundle cannot check",
                 seq=target_seq,
                 entry_id=target_id,
+            )
+
+    def _reapplied_after_scope(
+        self, checker: _Checker, context: dict[int, StoredEntry], last: int
+    ) -> None:
+        """Re-applied receipts a ``ledger.restored`` entry in scope announced
+        and the scope ends before: the context carries them, outside the
+        tree the bundle shows, so they are counted and noted, not checked."""
+        if not checker.reapply_left:
+            return
+        seq = last
+        while checker.reapply_left and reapplies(context.get(seq + 1)):
+            checker.reapply_left -= 1
+            seq += 1
+        if seq > last:
+            checker.note(
+                LedgerNote.OUT_OF_SCOPE,
+                "re-applied receipts after the scope, which the restore "
+                "announced and the bundle cannot check",
+                seq=last + 1,
+                count=seq - last,
             )
 
     def _incarnation(self, seq: int, context: dict[int, StoredEntry]) -> int | None:

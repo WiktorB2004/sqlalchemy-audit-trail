@@ -15,14 +15,17 @@ the ledger's own entries, specified in ``docs/spec/ledger-v1.md``:
 ``context.jsonl``
     Entries outside the scope, or read out of order, that the checks need,
     in ``seq`` order, as entry records: before the scope, the entry before
-    it, the newest config, incarnation and identity entries, every
-    ``ledger.erased`` receipt, and the entries at the size of checkpoints
-    below the scope; the entries the receipts in scope erase; the receipts
-    after the scope that erase an entry in it.
+    it, the newest config, incarnation, ``ledger.restored`` and identity
+    entries, every ``ledger.erased`` receipt, and the entries at the size of
+    checkpoints below the scope; the entries the receipts in scope erase;
+    the receipts after the scope that erase an entry in it, and the
+    re-applied receipts a ``ledger.restored`` entry in scope announced that
+    follow the scope.
 ``nodes.jsonl``
     Stored hashes of the tree before the scope: the frontier at its start,
     and the nodes the inclusion proofs of the context entries before it and
-    the consistency proofs of the checkpoints below it need.
+    the consistency proofs of the checkpoints and proven prefixes below it
+    need.
 ``checkpoints.jsonl``
     The checkpoints given, and those recorded outside the scope that a
     verifier can use: the newest at or before the entry before the scope,
@@ -77,6 +80,8 @@ from audit_trail.ledger._entry import (
     CONFIG_CHANGED,
     ERASED,
     INCARNATION_STARTED,
+    REAPPLIES,
+    RESTORED,
     Head,
 )
 from audit_trail.ledger._proof import needed
@@ -357,7 +362,8 @@ class _Seen:
     entries: int = 0
     targets: set[int] | None = None
     # (size, seq) of each ledger.checkpoint entry naming a size before the
-    # scope: its consistency proof needs nodes the scope does not hold.
+    # scope, and of each ledger.restored entry whose proven prefix ends
+    # before it: its consistency proof needs nodes the scope does not hold.
     below: list[tuple[int, int]] | None = None
     key_ids: set[str] | None = None
 
@@ -465,6 +471,14 @@ def _see(entry: StoredEntry, start: int, seen: _Seen) -> None:
             seen.key_ids.update(s.key_id for s in checkpoint.signatures)
             if checkpoint.size < start:
                 seen.below.append((checkpoint.size, entry.seq))
+    elif entry.type == RESTORED:
+        checkpoint = _checkpoint(attributes.get("checkpoint"))
+        if checkpoint is not None:
+            seen.key_ids.update(s.key_id for s in checkpoint.signatures)
+        proven = attributes.get("proven")
+        size = proven.get("size") if isinstance(proven, dict) else None
+        if is_int(size) and 1 <= size < start:
+            seen.below.append((size, entry.seq))
 
 
 def _checkpoint(note: object) -> LedgerCheckpoint | None:
@@ -537,6 +551,7 @@ def _context(
         for types in (
             (CHAIN_STARTED, CONFIG_CHANGED),
             (INCARNATION_STARTED,),
+            (RESTORED,),
             (INCARNATION_STARTED, CLUSTER_CHANGED),
         ):
             latest = read_latest_of_types(
@@ -554,12 +569,23 @@ def _context(
             own=own,
         ):
             add(receipt)
+    # The re-applied receipts a ledger.restored entry announced, up to where
+    # they end, when that is after the scope.
+    announced = 0
+    restored = read_latest_of_types(
+        conn, tables, chain, (RESTORED,), through=last, own=own
+    )
+    if restored is not None and isinstance(restored.attributes, dict):
+        count = restored.attributes.get("reapplied")
+        announced = restored.seq + count if is_int(count) else 0
     for receipt in read_of_type_after(
         conn, tables, chain, ERASED, after=last, chunk_rows=job.chunk_rows, own=own
     ):
         attributes = receipt.attributes if isinstance(receipt.attributes, dict) else {}
         target = attributes.get("seq")
-        if is_int(target) and first <= target <= last:
+        if (is_int(target) and first <= target <= last) or (
+            receipt.seq <= announced and REAPPLIES in attributes
+        ):
             add(receipt)
     return [found[seq] for seq in sorted(found)]
 

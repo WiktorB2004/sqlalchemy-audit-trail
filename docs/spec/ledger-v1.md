@@ -52,21 +52,46 @@ A chain's **tree** is the RFC 6962 Merkle tree of its leaf hashes in `seq` order
 
 ## Package entry types
 
-Each package entry has no commitments and `type_version` 1. The entries the database functions write themselves (`ledger.incarnation_started`, `ledger.cluster_changed`, `ledger.maintenance` and `ledger.bundle_manifest`) have a `declared_at` not after their append time; the first two have a `null` actor.
+Each package entry has no commitments and `type_version` 1. The entries the database functions write themselves (`ledger.incarnation_started`, `ledger.cluster_changed`, `ledger.maintenance`, `ledger.bundle_manifest` and `ledger.restored`) have a `declared_at` not after their append time; the first two have a `null` actor.
 
 | Type | Attributes | Written by |
 |---|---|---|
 | `ledger.chain_started` | The chain's config, whole: `detect_restores` (boolean), `precondition` (text or `null`), `protected_types` (array of types), `reason_codes` (array of reason codes, none starting with `ledger.`), as `ChainConfig.as_dict()` gives it. Exactly entry 1 | `create_chain` |
 | `ledger.config_changed` | A whole config as above, with the `detect_restores` of the config before it | `change_config` |
-| `ledger.erased` | `entry_id`, `incarnation` and `seq` of the erased entry, and its `reason_code` | `erase` |
+| `ledger.erased` | `entry_id`, `incarnation` and `seq` of the erased entry, and its `reason_code`; a [re-applied receipt](#restores) has a fifth, `reapplies` | `erase`, `record_restore` |
 | `ledger.incarnation_started` | `cause` (`new_cluster`, `recreated` or `new_timeline`), `from` and `to`, two cluster identities. The first entry of an incarnation | restore detection |
 | `ledger.cluster_changed` | `from` and `to`, two cluster identities that show a `pg_upgrade` | restore detection |
 | `ledger.maintenance` | `incarnation`, the one it was appended in, and `reason`, a reason code | `record_maintenance` |
 | `ledger.checkpoint` | `note`: a signed [checkpoint](#checkpoints) of a head of the chain | `record_checkpoint` |
 | `ledger.bundle_manifest` | `sha256`: canonical base64 of the 32-byte [host-files digest](#the-host-files-digest) of a bundle | `record_bundle_manifest` |
-| `ledger.restored` | The signed checkpoint the restore goes back to, the lost range and the incarnation. Defined by `record_restore` | `record_restore` |
+| `ledger.restored` | `checkpoint`, `incarnation`, `restored_size`, `lost`, `proven`, `proof` and `reapplied`: see [restores](#restores) | `record_restore` |
 
 A cluster identity is `{"server_major": integer, "system_identifier": decimal text, "table_oid": integer, "timeline": integer}`. Restore detection compares the identity stored before with the one observed and applies the first rule that matches: the table OID changed, cause `new_cluster` when the system identifier changed too, else `recreated`; the system identifier changed and the major version is higher, `ledger.cluster_changed`; the system identifier changed, `new_cluster`; the timeline changed, `new_timeline`. A reason code matches `^[A-Za-z][A-Za-z0-9_.-]{0,63}$`.
+
+### Restores
+
+A restore brings a chain back to an earlier size, the **restored size** `R`. A signed [checkpoint](#checkpoints) kept off the database may name a larger size `C`: the entries from `R + 1` to `C` are the **lost range**, their receipts lost with them, and the restored payload rows bring back what those receipts erased. `record_restore` appends `ledger.restored` and, in the same call, one re-applied receipt per erasure it applies again, consecutive after it.
+
+`ledger.restored` has exactly these attributes:
+
+| Attribute | Value |
+|---|---|
+| `checkpoint` | The signed checkpoint note of the history the restore lost part of, of size `C` |
+| `incarnation` | The incarnation the entry explains: its own |
+| `restored_size` | `R`, an integer |
+| `lost` | `[R + 1, C]` when `C > R`, else `null` |
+| `proven` | The **proven-shared prefix**, `{"root": base64 of 32 bytes, "size": m}` with `m` at least 1, or `null` when nothing is proven |
+| `proof` | The **proof steps**, an array of `{"path": [base64 of 32 bytes, ...], "root": base64 of 32 bytes, "size": integer}` |
+| `reapplied` | The number of re-applied receipts that follow it, at least 0 |
+
+**The incarnation.** When restore detection started the current incarnation with `ledger.incarnation_started` and nothing explains it yet, `ledger.restored` explains that incarnation, and `R` is the `seq` before its first entry. Otherwise `ledger.restored` starts a new incarnation itself, as its first entry, and `R` is the size the host gives, or the chain's size before the entry.
+
+**The proven-shared prefix.** The first `m` entries are proven to be the first `m` of the checkpoint's tree:
+
+- when `C <= R`, the stored tree of size `C` has the checkpoint's root: `proven` is `{"root": the checkpoint's root, "size": C}`, `proof` is empty and `lost` is `null`;
+- when `C > R`, the nodes a consistency proof up to `C` needs were lost with the entries, so the database proves nothing by itself: `proven` is `null` and `proof` empty, unless the host gives consistency proofs taken before the restore. Then `m <= R`, `proven.root` is the stored tree's root at `m`, and the steps lead from `(m, proven.root)` to `(C, checkpoint root)`: each step's `size` is above the size before it, its `path` is an RFC 9162 consistency proof from the size and root before it to its own `size` and `root`, and the last step is the checkpoint's size and root. The roots of the steps are trusted only through the proofs: the stored root at `m` and the signed root at `C` are the anchors.
+
+**Re-applied receipts.** For each erasure of the checkpoint's [journal](#erasure-journals) whose target `seq` is in the proven prefix, and whose target still has payload and no receipt, the payload rows are deleted and a `ledger.erased` receipt appended with the erasure's `entry_id`, `incarnation`, `seq` and `reason_code`, and `reapplies`, the entry id (a UUID, lowercase and hyphenated) of the receipt it applies again. The chain's current config is not asked: the erasure was checked under the config of then.
 
 ## Checkpoints
 
@@ -95,7 +120,7 @@ The journal of size `n` lists every `ledger.erased` receipt with a `seq` up to `
 canonical({"chain": chain, "erasures": [item, ...], "size": n, "v": 1})
 ```
 
-with one item per receipt, sorted by `receipt`: `{"entry_id", "incarnation", "reason_code", "receipt", "receipt_id", "seq"}`, where `receipt` and `receipt_id` are the receipt's `seq` and entry id and the others its attributes. A receipt whose attributes are not exactly the four of a receipt is left out. The **commitment** is `SHA-256("sqlalchemy-audit-trail/ledger-journal/v1" || 0x00 || form)`.
+with one item per receipt, sorted by `receipt`: `{"entry_id", "incarnation", "reason_code", "receipt", "receipt_id", "seq"}`, where `receipt` and `receipt_id` are the receipt's `seq` and entry id and the others its attributes. A re-applied receipt is listed as any other; the item does not carry `reapplies`. A receipt whose attributes are not exactly the four of a receipt, and maybe `reapplies`, is left out. The **commitment** is `SHA-256("sqlalchemy-audit-trail/ledger-journal/v1" || 0x00 || form)`.
 
 ## Verification
 
@@ -105,20 +130,21 @@ A verifier reads the entries in `seq` order and checks, for each entry:
 
 1. **Sequence.** `seq` follows the one before (`SEQ_GAP`, with the first `seq` missing), and the entries stop at the size the run is bounded by (`SEQ_GAP`).
 2. **Body.** It parses as an object with exactly the body members, each of its type (`MALFORMED_ENTRY`), and is its own canonical encoding, with a canonical `declared_at`, `id` and commitments (`NON_CANONICAL`).
-3. **Start.** Entry 1 is `ledger.chain_started` (`CHAIN_START_MISSING`). The chain starts in incarnation 1 and the incarnation goes up by one only at a `ledger.incarnation_started` entry, which always starts one (`INCARNATION_MISMATCH`). An append time earlier than the entry before's is noted (`CLOCK_BACK`).
+3. **Start.** Entry 1 is `ledger.chain_started` (`CHAIN_START_MISSING`). The chain starts in incarnation 1 and the incarnation goes up by one only at a `ledger.incarnation_started` or `ledger.restored` entry; a `ledger.incarnation_started` always starts one (`INCARNATION_MISMATCH`). An append time earlier than the entry before's is noted (`CLOCK_BACK`).
 4. **Leaf.** The leaf hash of the leaf input is the stored leaf hash (`LEAF_MISMATCH`). The tree is built from the leaf hashes computed, not the stored ones.
 5. **Payload.** Each payload row's commitment is the body's for its group, the group is one the body commits to, the salt is 16 bytes (`COMMITMENT_MISMATCH`), and the value is canonical (`NON_CANONICAL`). A committed group without a row needs a `ledger.erased` receipt naming the entry (noted `ERASED`), or fails with `PAYLOAD_MISSING`.
 6. **Package entries**, by type:
     - every one has no commitments and `type_version` 1, and, for those the functions write, the actor and `declared_at` above (`MALFORMED_ENTRY`);
     - a config entry holds a whole config; `ledger.chain_started` is entry 1 only; `ledger.config_changed` keeps `detect_restores` (`MALFORMED_ENTRY`). It becomes the chain's config;
-    - a receipt has exactly its four attributes (`MALFORMED_ENTRY`), and names an earlier entry by its `seq`, with that entry's id and incarnation, not of a package type nor of a type the config protects, that had payload and has none left, that no earlier receipt erased, with a reason code the config allows (`RECEIPT_MISMATCH`). It explains its target's missing payload (`ERASED`);
+    - a receipt has exactly its four attributes, or those and a `reapplies` UUID (`MALFORMED_ENTRY`), and names an earlier entry by its `seq`, with that entry's id and incarnation, not of a package type nor of a type the config protects, that had payload and has none left, that no earlier receipt erased, with a reason code the config allows (`RECEIPT_MISMATCH`). It explains its target's missing payload (`ERASED`). A re-applied receipt (one with `reapplies`) is not checked against the config's protected types and reason codes, but MUST be one of the receipts the `ledger.restored` before it announced, and its target `seq` MUST be at most that entry's proven size, 0 when `proven` is `null` (`RECEIPT_MISMATCH`);
     - `ledger.incarnation_started` and `ledger.cluster_changed` have exactly their attributes and two identities; the cause, or the `pg_upgrade`, is what restore detection gives for them; their `from` is the `to` of the identity entry before (`MALFORMED_ENTRY`). `ledger.cluster_changed` is noted `CLUSTER_CHANGED`;
     - `ledger.maintenance` has exactly its attributes, its incarnation the one it was appended in (`MALFORMED_ENTRY`); it explains that incarnation;
     - `ledger.checkpoint` has exactly a `note` that reads as a checkpoint (`MALFORMED_ENTRY`); its origin names the chain and the entry's incarnation, its size is in that incarnation and below the entry's `seq`, its root is the tree's at that size, by a consistency proof to the tree read so far, and its journal line states the commitment of the journal of the receipts up to its size (`CHECKPOINT_MISMATCH`). Every signature of a known key verifies (`BAD_SIGNATURE`) inside its window (`KEY_NOT_VALID`, `KEY_COMPROMISED`); a checkpoint with no signature of a known key is noted `UNCHECKED_SIGNATURES`;
     - `ledger.bundle_manifest` has exactly `sha256`, canonical base64 of 32 bytes (`MALFORMED_ENTRY`);
+    - `ledger.restored` has exactly its attributes, each of its type: a `checkpoint` that reads as a checkpoint, integers `incarnation`, `restored_size` and `reapplied` (at least 0), a `lost` of `null` or two integers, a `proven` of `null` or a size of at least 1 and a root, and steps of a size, a root and a path (`MALFORMED_ENTRY`). Then, with `C` the size of its checkpoint and `R` its `restored_size` (`RESTORE_MISMATCH`): the checkpoint's origin names the chain and an incarnation below the entry's; `incarnation` is the entry's own; when the entry starts its incarnation, `1 <= R < seq`, else the incarnation is not 1 and `R` is the `seq` before the first entry of the incarnation; `lost` is `[R + 1, C]` when `C > R`, else `null`; when `C <= R`, `proven` is `C` and the checkpoint's root and `proof` is empty; when `C > R`, a `null` `proven` has an empty `proof`, and otherwise its size is at most `R` and the steps lead from it to the checkpoint as [restores](#restores) say; a proven root of a size below the entry's `seq` is the tree's at that size, by a consistency proof to the tree read so far; and the `reapplied` entries after it are re-applied receipts, before the run ends. Its signatures are checked as a `ledger.checkpoint`'s (`BAD_SIGNATURE`, `KEY_NOT_VALID`, `KEY_COMPROMISED`, `UNCHECKED_SIGNATURES`). It explains its incarnation;
     - a `ledger.` type the verifier does not know is noted `UNKNOWN_TYPE`.
 
-At the end, an incarnation that a `ledger.incarnation_started` started and no `ledger.maintenance` explains is noted `UNEXPLAINED_INCARNATION`. A database verifier also compares the stored nodes, the state row and the config table with what it rebuilt.
+At the end, an incarnation that a `ledger.incarnation_started` started and no `ledger.maintenance` or `ledger.restored` explains is noted `UNEXPLAINED_INCARNATION`. A database verifier also compares the stored nodes, the state row and the config table with what it rebuilt.
 
 ### Findings
 
@@ -144,15 +170,16 @@ At the end, an incarnation that a `ledger.incarnation_started` started and no `l
 | `BAD_SIGNATURE` | Failure | A signature of a known key does not verify | `seq` | Yes |
 | `KEY_NOT_VALID` | Failure | A key signed outside its window | `seq` | Yes |
 | `KEY_COMPROMISED` | Failure | A key signed at or after `compromised_from` | `seq` | Yes |
+| `RESTORE_MISMATCH` | Failure | A `ledger.restored` entry does not match the chain, its checkpoint or the re-applied receipts after it | `seq`, `entry_id` | Yes |
 | `MANIFEST_MISMATCH` | Failure | A bundle entry does not match the manifest, or the manifest is not of the hash given | none | Only |
 | `UNKNOWN_KEY` | Failure | A checkpoint given is signed only by unknown keys | `seq` | Only |
 | `CLOCK_BACK` | Note | An entry was appended earlier than the one before | `seq`, `entry_id` | Yes |
 | `ERASED` | Note | A receipt explains an entry's missing payload | `seq`, `entry_id` | Yes |
-| `UNEXPLAINED_INCARNATION` | Note | No `ledger.maintenance` explains an incarnation | `seq` | Yes |
+| `UNEXPLAINED_INCARNATION` | Note | No `ledger.maintenance` or `ledger.restored` explains an incarnation | `seq` | Yes |
 | `CLUSTER_CHANGED` | Note | A `ledger.cluster_changed` entry | `seq`, `entry_id` | Yes |
 | `UNKNOWN_TYPE` | Note | A package type this verifier does not check | `seq`, `entry_id` | Yes |
 | `UNCHECKED_SIGNATURES` | Note | A checkpoint entry has no signature of a known key | `seq`, `entry_id` | Yes |
-| `OUT_OF_SCOPE` | Note | A bundle cannot check something outside its scope | `seq`, and `entry_id` for a receipt | Only |
+| `OUT_OF_SCOPE` | Note | A bundle cannot check something outside its scope | `seq`, and `entry_id` for a receipt, `count` for re-applied receipts | Only |
 | `UNANCHORED` | Note | A host file is under a manifest that is not anchored | none | Only |
 | `UNANCHORED_TAIL` | Note | Entries come after the newest trusted checkpoint that matched | `seq`, `count` | Only |
 
@@ -204,15 +231,15 @@ The columns a database stores as copies of the body are not carried: a reader ta
 
 `context.jsonl` holds:
 
-- when the start is above 0, the entry at the start, the newest `ledger.chain_started` or `ledger.config_changed`, the newest `ledger.incarnation_started`, the newest `ledger.incarnation_started` or `ledger.cluster_changed`, and every `ledger.erased`, each up to the start; and the entry at the size of each checkpoint of `checkpoints.jsonl` below the start;
+- when the start is above 0, the entry at the start, the newest `ledger.chain_started` or `ledger.config_changed`, the newest `ledger.incarnation_started`, the newest `ledger.restored`, the newest `ledger.incarnation_started` or `ledger.cluster_changed`, and every `ledger.erased`, each up to the start; and the entry at the size of each checkpoint of `checkpoints.jsonl` below the start;
 - the entry each receipt in scope erases;
-- each receipt after `last` that erases an entry in scope.
+- each receipt after `last` that erases an entry in scope, and each re-applied receipt after `last` up to the `seq` of the newest `ledger.restored` up to `last` plus its `reapplied`.
 
 A context entry in scope MUST be byte for byte its line in `entries.jsonl`.
 
 ### `nodes.jsonl`
 
-When the start is above 0: the hashes of the tree of the start's size that the checks need, as stored, sorted by `(level, index)`, one per line, `{"level": integer, "index": integer, "hash": base64 of 32 bytes}`, each node entirely before the start. They are the frontier of the start (one node per set bit of the start, largest first), the nodes of the inclusion proof of each context entry up to the start in the tree of the start, and the nodes before the start of the consistency proofs from the size of each checkpoint below the start: to the start for those of `checkpoints.jsonl`, to the entry's `seq` for `ledger.checkpoint` entries in scope. It is empty when the start is 0.
+When the start is above 0: the hashes of the tree of the start's size that the checks need, as stored, sorted by `(level, index)`, one per line, `{"level": integer, "index": integer, "hash": base64 of 32 bytes}`, each node entirely before the start. They are the frontier of the start (one node per set bit of the start, largest first), the nodes of the inclusion proof of each context entry up to the start in the tree of the start, and the nodes before the start of the consistency proofs from the size of each checkpoint below the start: to the start for those of `checkpoints.jsonl`, to the entry's `seq` for `ledger.checkpoint` entries in scope; and, for each `ledger.restored` entry in scope whose proven size is below the start, those of the consistency proof from the proven size to the entry's `seq`. It is empty when the start is 0.
 
 ### `checkpoints.jsonl`
 
@@ -243,9 +270,9 @@ A ledger bundle is malformed, an error and not a report, when it is malformed as
 The inputs are those of an audit bundle but retention and the system severity: trusted keys, trusted checkpoints (ledger checkpoints), a key history, *require signatures* (every checkpoint used must be signed), and a manifest hash.
 
 1. Read `manifest.note`, `header.json`, `nodes.jsonl`, `context.jsonl` and `checkpoints.jsonl`.
-2. When the start is above 0, the tree starts from the frontier of the start; the entry before the scope is the context entry at the start; the config, the start of its incarnation and the last identity are those of the newest context entries above, up to the start. Each context entry up to the start MUST be in the tree of the start: an inclusion proof from `nodes.jsonl` of its leaf hash, computed from its record, against the frontier's root; otherwise fail with `CHAIN_MISMATCH` (`seq`, `entry_id`).
+2. When the start is above 0, the tree starts from the frontier of the start; the entry before the scope is the context entry at the start; the config, the start of its incarnation and the last identity are those of the newest context entries above, up to the start, the start of the incarnation being the smaller `seq` of the newest `ledger.incarnation_started` and the newest `ledger.restored` that are in the incarnation of the entry before the scope, or 1. When the newest `ledger.restored` up to the start is followed, through the start, only by re-applied receipts of `context.jsonl`, and announced more of them, the scope starts inside its receipts: the rest of the count and its proven size carry into the check of the entries in scope. Each context entry up to the start MUST be in the tree of the start: an inclusion proof from `nodes.jsonl` of its leaf hash, computed from its record, against the frontier's root; otherwise fail with `CHAIN_MISMATCH` (`seq`, `entry_id`).
 3. Check the entries of `entries.jsonl` as [above](#what-is-checked), the run bounded by `last`. An entry before the scope is read from `context.jsonl` when a receipt names it; the receipts up to the start, for journals and second receipts, are those of `context.jsonl`. A proof the checks need is built from the nodes the entries in scope close and from `nodes.jsonl`; a node that spans the start is folded from its halves.
-4. A receipt in `context.jsonl` after `last` that names an entry in scope whose payload is missing explains it with an `OUT_OF_SCOPE` note (`seq` of the entry, `entry_id`): it is outside the tree the bundle shows.
+4. A receipt in `context.jsonl` after `last` that names an entry in scope whose payload is missing explains it with an `OUT_OF_SCOPE` note (`seq` of the entry, `entry_id`): it is outside the tree the bundle shows. When a `ledger.restored` still awaits re-applied receipts after `last`, the consecutive re-applied receipts of `context.jsonl` from `last + 1` on count for it, noted once as `OUT_OF_SCOPE` (`seq`: `last + 1`, `count`: how many); those it still awaits then fail with `RESTORE_MISMATCH`.
 5. Check the trusted checkpoints: the checkpoints given, those of `checkpoints.jsonl` with a signature line of a trusted key, and the notes of `ledger.checkpoint` entries in scope with one. Findings about the last group are those of step 3; for the others, as listed:
     - a size above `last`: note `OUT_OF_SCOPE` (`seq`: the size), not used;
     - unsigned: used if given and signatures are not required, else fail with `BAD_SIGNATURE` (`seq`) and do not use it; signed: verify the note, `UNKNOWN_KEY` or `BAD_SIGNATURE` (`seq`), and each verified key in its window at the size, `KEY_NOT_VALID` or `KEY_COMPROMISED` (`seq`); a failure means it is not used;
@@ -264,7 +291,7 @@ The report has `status` (`FAILED` with any failure, else `VALID_WITH_NOTES` with
 
 - The stored columns, nodes, state row and config table: a bundle carries none of them, so it never reports `COLUMN_MISMATCH`, `NODE_MISMATCH`, `ROOT_MISMATCH`, `STATE_MISMATCH` or `CONFIG_MISMATCH`.
 - That the context entries before the scope are the newest of their types, or that every receipt before the scope is there: they are proven to be in the tree, not to be all of it. A missing receipt shows only where a journal line commits to it.
-- Receipts after the scope: they are outside the tree the bundle shows, so they explain a missing payload only as a note.
+- Receipts after the scope: they are outside the tree the bundle shows, so they explain a missing payload, or complete the re-applied receipts of a `ledger.restored` in scope, only as a note.
 - That the bundle is the real chain, without a trusted checkpoint.
 
 ## Stability
@@ -279,7 +306,7 @@ This format does not change within the 0.x minor releases after the one it ships
 
 The vectors are under [`docs/spec/vectors/ledger/`](https://github.com/WiktorB2004/sqlalchemy-audit-trail/tree/main/docs/spec/vectors/ledger), each a bundle, `<name>.zip`, and a JSON file, `<name>.json`, with `description`, `bundle`, `options` (`keys`, `checkpoints`, `key_history`, `require_signatures`, `manifest_sha256`) and `expected` (`status`, `anchor`, `verified_to`, `failures`, `notes`, each finding with its kind and its fields that are not `null`, without `detail`). A verifier passes a vector when it gives the same status, anchor and `verified_to`, and the same failures and notes in any order. Keys, entry ids, times and salts are fixed and the zip entries stored, so `tests/unit/ledger_vectors.py` (`uv run python -m tests.unit.ledger_vectors`) rebuilds the files byte for byte; a test fails when they differ, when a vector does not give its expected report, or when a kind a ledger bundle verifier reports has no vector.
 
-Most vectors are built from one chain: `ledger.chain_started`, two notes with payload, a `ledger.bundle_manifest` of the host file, a `ledger.checkpoint` of size 4 signed by a trusted key, and a note.
+Most vectors are built from one chain: `ledger.chain_started`, two notes with payload, a `ledger.bundle_manifest` of the host file, a `ledger.checkpoint` of size 4 signed by a trusted key, and a note. The restore vectors are built from a chain restored to size 4 after its history reached size 6, the receipt erasing entry 2 at 5 lost, under a signed checkpoint of size 6 with a journal line: `ledger.restored` at 5 starts incarnation 2 with the proven prefix of size 3 and a consistency proof from 3 to 6 kept before the restore, the receipt at 6 re-applies the lost erasure, and a note follows at 7.
 
 | Vector | Shows |
 |---|---|
@@ -314,3 +341,8 @@ Most vectors are built from one chain: `ledger.chain_started`, two notes with pa
 | `unknown-type` | `UNKNOWN_TYPE` |
 | `unchecked-signatures` | `UNCHECKED_SIGNATURES` |
 | `out-of-scope` | `OUT_OF_SCOPE`: a receipt after the scope, and a checkpoint given after it |
+| `restored` | `ERASED`: a restore, its proven prefix and a re-applied receipt, the whole chain |
+| `restored-range` | `ERASED`: entries 5 to 7; the proven prefix ends before the scope, its proof nodes in `nodes.jsonl` |
+| `restored-receipt-range` | `ERASED`: entries 6 and 7; the scope starts at the re-applied receipt, the `ledger.restored` entry in `context.jsonl` |
+| `restored-receipt-after-scope` | `OUT_OF_SCOPE`, `UNANCHORED_TAIL`: entries 1 to 5; the re-applied receipt follows the scope |
+| `restore-mismatch` | `RESTORE_MISMATCH`, `ERASED`: a `ledger.restored` entry with another lost range |

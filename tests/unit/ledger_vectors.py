@@ -52,6 +52,8 @@ from audit_trail.ledger._entry import (
     CLUSTER_CHANGED,
     ERASED,
     INCARNATION_STARTED,
+    REAPPLIES,
+    RESTORED,
     ChainConfig,
     entry_leaf_hash,
 )
@@ -142,6 +144,7 @@ class Chain:
         body: bytes | None = None,
         appended_at: datetime | None = None,
         incarnation: int | None = None,
+        entry_id: uuid.UUID | None = None,
     ) -> StoredEntry:
         """Append an entry; ``body`` replaces the one built."""
         seq = len(self.entries) + 1
@@ -152,7 +155,7 @@ class Chain:
             drawn = salt(seq, group)
             rows.append(StoredPayload(group, drawn, canonical(value)))
             commitments[group] = b64(commitment(group, drawn, value))
-        entry_id = uuid.UUID(int=0x1000 + seq)
+        entry_id = entry_id or uuid.UUID(int=0x1000 + seq)
         value = {
             "actor": actor,
             "attributes": dict(attributes or {}),
@@ -216,18 +219,20 @@ class Chain:
         )
         return statement.signed(list(signers)) if signers else statement
 
-    def erase(self, seq: int) -> None:
+    def erase(
+        self, seq: int, *, reapplies: uuid.UUID | None = None, **options: Any
+    ) -> None:
         target = self.entries[seq - 1]
         self.entries[seq - 1] = dataclasses.replace(target, payload=())
-        self.add(
-            ERASED,
-            {
-                "entry_id": str(target.entry_id),
-                "incarnation": target.incarnation,
-                "reason_code": "RETENTION",
-                "seq": seq,
-            },
-        )
+        attributes: dict[str, Any] = {
+            "entry_id": str(target.entry_id),
+            "incarnation": target.incarnation,
+            "reason_code": "RETENTION",
+            "seq": seq,
+        }
+        if reapplies is not None:
+            attributes[REAPPLIES] = str(reapplies)
+        self.add(ERASED, attributes, **options)
 
 
 def base(*, erase: bool = False) -> Chain:
@@ -302,18 +307,29 @@ def entries_of(
             size = LedgerCheckpoint.from_note(entry.attributes["note"]).size
             if size < start:
                 pairs.append((size, entry.seq))
+        if entry.type == RESTORED:
+            proven = entry.attributes["proven"]
+            if proven is not None and proven["size"] < start:
+                pairs.append((proven["size"], entry.seq))
     if start:
         context[start] = by_seq[start]
         before = built.entries[:start]
-        for types in ((CHAIN_STARTED,), (INCARNATION_STARTED,)):
+        for types in ((CHAIN_STARTED,), (INCARNATION_STARTED,), (RESTORED,)):
             newest = [e for e in before if e.type in types]
             if newest:
                 context[newest[-1].seq] = newest[-1]
         for e in before:
             if e.type == ERASED:
                 context[e.seq] = e
+    restores = [e for e in built.entries[:last] if e.type == RESTORED]
+    announced = (
+        restores[-1].seq + restores[-1].attributes["reapplied"] if restores else 0
+    )
     for e in built.entries[last:]:
-        if e.type == ERASED and first <= e.attributes["seq"] <= last:
+        if e.type == ERASED and (
+            first <= e.attributes["seq"] <= last
+            or (e.seq <= announced and REAPPLIES in e.attributes)
+        ):
             context[e.seq] = e
     below = {c.size for _s, _q, c in listed if c.size < start}
     for size in below:
@@ -332,8 +348,10 @@ def entries_of(
         | {
             s.key_id
             for e in scope
-            if e.type == CHECKPOINT
-            for s in LedgerCheckpoint.from_note(e.attributes["note"]).signatures
+            if e.type in (CHECKPOINT, RESTORED)
+            for s in LedgerCheckpoint.from_note(
+                e.attributes["note" if e.type == CHECKPOINT else "checkpoint"]
+            ).signatures
         }
     )
     found = {
@@ -923,7 +941,105 @@ def vectors() -> list[Vector]:
             ]
         ),
     )
+
+    # Restores.
+    restored_chain = restore_chains()
+    at_restored = Options(checkpoints=[note_of(restored_chain.checkpoint(7))])
+    add(
+        "restored",
+        "ERASED: a restore to size 4 lost entries 5 and 6; ledger.restored at "
+        "seq 5 starts incarnation 2 with the signed checkpoint of size 6, the "
+        "prefix of size 3 proven shared by a consistency proof kept before the "
+        "restore, and the receipt at seq 6 re-applies the lost erasure of "
+        "entry 2",
+        bundle(entries_of(restored_chain, hosts={})),
+        [N.ERASED],
+        at_restored,
+    )
+    add(
+        "restored-range",
+        "ERASED: entries 5 to 7 of the restored chain; the proven prefix, of "
+        "size 3, ends before the scope, so nodes.jsonl holds the nodes of its "
+        "consistency proof",
+        bundle(entries_of(restored_chain, first=5, hosts={})),
+        [N.ERASED],
+        at_restored,
+    )
+    add(
+        "restored-receipt-range",
+        "ERASED: entries 6 and 7 of the restored chain; the scope starts at "
+        "the re-applied receipt, so context.jsonl carries the ledger.restored "
+        "entry that announced it",
+        bundle(entries_of(restored_chain, first=6, hosts={})),
+        [N.ERASED],
+        at_restored,
+    )
+    add(
+        "restored-receipt-after-scope",
+        "OUT_OF_SCOPE, UNANCHORED_TAIL: entries 1 to 5 of the restored chain; "
+        "the re-applied receipt at seq 6 follows the scope, in context.jsonl, "
+        "counted for the ledger.restored entry but not checked",
+        bundle(entries_of(restored_chain, last=5, hosts={})),
+        [N.OUT_OF_SCOPE, N.UNANCHORED_TAIL],
+        Options(checkpoints=[note_of(restored_chain.checkpoint(4))]),
+    )
+    mismatched = restore_chains(lost_range=[6, 6])
+    add(
+        "restore-mismatch",
+        "RESTORE_MISMATCH, ERASED: the ledger.restored entry at seq 5 names "
+        "the lost range 6 to 6; a restore to size 4 under a checkpoint of "
+        "size 6 lost 5 to 6",
+        bundle(entries_of(mismatched, hosts={})),
+        [F.RESTORE_MISMATCH, N.ERASED],
+        Options(checkpoints=[note_of(mismatched.checkpoint(7))]),
+    )
     return found
+
+
+def restore_chains(*, lost_range: list[int] | None = None) -> Chain:
+    """A chain after a restore, with ``ledger.restored``.
+
+    Before the restore: a config, two notes with payload, a note, the
+    receipt erasing entry 2 at seq 5 and a note at seq 6, under a signed
+    checkpoint of size 6 that commits to the journal. The restore brings the
+    chain back to size 4; ``ledger.restored`` starts incarnation 2 with the
+    consistency proof from size 3 to 6 the host kept, and the receipt after
+    it erases entry 2 again.
+    """
+
+    def opening(built: Chain) -> Chain:
+        built.add(CHAIN_STARTED, CONFIG.as_dict())
+        built.add("note.added", {"n": 1}, {"name": "Ann"})
+        built.add("note.added", {"n": 2}, {"name": "Bob"})
+        built.add("note.added", {"n": 3})
+        return built
+
+    lost = opening(Chain())
+    lost.erase(2)
+    lost.add("note.added", {"n": 4})
+    signed = lost.checkpoint(6, journal=True)
+    proof = _merkle.consistency_proof(3, 6, lost.get)
+    after = opening(Chain())
+    after.incarnation = 2
+    after.add(
+        RESTORED,
+        {
+            "checkpoint": signed.to_note(),
+            "incarnation": 2,
+            "lost": [5, 6] if lost_range is None else lost_range,
+            "proof": [
+                {"path": [b64(h) for h in proof], "root": b64(signed.root), "size": 6}
+            ],
+            "proven": {"root": b64(after.root(3)), "size": 3},
+            "reapplied": 1,
+            "restored_size": 4,
+        },
+        actor="ops",
+        entry_id=uuid.UUID(int=0x2005),
+    )
+    after.erase(2, reapplies=lost.entries[4].entry_id, entry_id=uuid.UUID(int=0x2006))
+    after.add("note.added", {"n": 5}, entry_id=uuid.UUID(int=0x2007))
+    return after
 
 
 def build() -> dict[str, bytes]:

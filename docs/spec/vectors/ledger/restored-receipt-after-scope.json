@@ -1,0 +1,39 @@
+{
+  "description": "OUT_OF_SCOPE, UNANCHORED_TAIL: entries 1 to 5 of the restored chain; the re-applied receipt at seq 6 follows the scope, in context.jsonl, counted for the ledger.restored entry but not checked",
+  "bundle": "restored-receipt-after-scope.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i1\n4\ng1Mwuz0o1xnA6nAr553diK8VIAE5j5V7q5kXXmq1HDY=\n\n— audit.example/sealer Lyk2KmyYR84wd/W29QDfnGzhd10dfSH+eQQPN86SRM5EQX6ARnQCR/8FUxzBD3RcbSW8wY4u0A4OTGShNBQLTdUpIA8=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "VALID_WITH_NOTES",
+    "anchor": "ANCHORED",
+    "verified_to": 5,
+    "failures": [],
+    "notes": [
+      {
+        "kind": "OUT_OF_SCOPE",
+        "seq": 2,
+        "entry_id": "00000000-0000-0000-0000-000000001002"
+      },
+      {
+        "kind": "OUT_OF_SCOPE",
+        "seq": 6,
+        "count": 1
+      },
+      {
+        "kind": "UNANCHORED_TAIL",
+        "seq": 5,
+        "count": 1
+      }
+    ]
+  }
+}

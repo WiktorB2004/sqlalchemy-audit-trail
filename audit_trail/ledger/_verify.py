@@ -671,11 +671,7 @@ class ChainVerifier:
             )
             self.tree_broken = True
         self.next_seq = entry.seq + 1
-        if self.reapply_left and not (
-            entry.type == ERASED
-            and isinstance(entry.attributes, dict)
-            and REAPPLIES in entry.attributes
-        ):
+        if self.reapply_left and not reapplies(entry):
             self._short_of_receipts()
         body, problems = read_body(entry.body)
         for kind, detail in problems:
@@ -1417,6 +1413,34 @@ ENTRY_CHECKS: dict[str, EntryCheck] = {
 }
 """The checks of the package's own entry types, by type. A ``ledger.`` type
 missing here is an ``UNKNOWN_TYPE`` note."""
+
+
+def incarnation_start(
+    previous: StoredEntry, starters: Iterable[StoredEntry | None]
+) -> int:
+    """The ``seq`` of the first entry of ``previous``'s incarnation, from the
+    newest ``ledger.incarnation_started`` and ``ledger.restored`` entries at
+    or before it: an incarnation starts with one of them, and holds at most
+    one ``ledger.restored`` entry, which follows its start when it does not
+    start it. 1 when neither is in that incarnation."""
+    return min(
+        (
+            entry.seq
+            for entry in starters
+            if entry is not None and entry.incarnation == previous.incarnation
+        ),
+        default=1,
+    )
+
+
+def reapplies(entry: StoredEntry | None) -> bool:
+    """Whether an entry is a re-applied ``ledger.erased`` receipt."""
+    return (
+        entry is not None
+        and entry.type == ERASED
+        and isinstance(entry.attributes, dict)
+        and REAPPLIES in entry.attributes
+    )
 
 
 def make_report(

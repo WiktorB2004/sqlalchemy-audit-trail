@@ -17,6 +17,7 @@ and recorded at 19; then the backup is restored.
 from __future__ import annotations
 
 import dataclasses
+import io
 import uuid
 from dataclasses import dataclass, replace
 from typing import Any
@@ -579,6 +580,82 @@ def test_verify_counts_the_re_applied_receipts(
     assert [(f.kind, f.seq) for f in report.failures] == [
         (LedgerFailure.RECEIPT_MISMATCH, 20)
     ]
+
+
+# --- bundles ----------------------------------------------------------------
+
+
+def bundle_report(
+    engine: Engine, tables: LedgerTables, scope: ledger.EntryRange | None = None
+) -> LedgerReport:
+    out = io.BytesIO()
+    ledger.export_bundle(engine, tables, CHAIN, out, scope=scope)
+    return ledger.verify_bundle(
+        io.BytesIO(out.getvalue()), verifier=KEYS, key_history=HISTORY
+    )
+
+
+@pytest.mark.parametrize("detected", [True, False], ids=["detected", "undetected"])
+def test_a_restored_chain_checks_offline_in_any_range(
+    engine: Engine, tables: LedgerTables, history: History, detected: bool
+) -> None:
+    """``ledger.restored`` and its receipts check in a bundle as in the
+    database, whether the scope cuts before, inside or after them."""
+    restore(engine, tables, history, detected=detected)
+    recorded = record_restore(engine, tables, history, proof=history.steps)
+    assert recorded.proven_size == 12
+    receipts = [recorded.seq + 1, recorded.seq + 2]
+    with engine.begin() as conn:
+        ledger.append(conn, tables, CHAIN, Entry("note.added"))
+    last = size(engine, tables)
+    database = run(engine, tables)
+    assert clean(database), (database.failures, database.notes)
+    whole = bundle_report(engine, tables)
+    assert sorted((str(f.kind), f.seq) for f in whole.notes) == sorted(
+        (str(f.kind), f.seq) for f in database.notes
+    )
+    assert not whole.failures
+    scopes = [
+        (13, last),  # the proven prefix, of size 12, ends before the scope
+        (recorded.seq, last),
+        (receipts[0], last),  # starts at the first re-applied receipt
+        (receipts[1], last),
+        (1, recorded.seq),  # ends before the receipts
+        (1, receipts[0]),
+        (recorded.seq, receipts[0]),
+    ]
+    for first, through in scopes:
+        report = bundle_report(engine, tables, ledger.EntryRange(first, through))
+        assert not report.failures, (first, through, report.failures)
+        out = [n for n in report.notes if n.kind is LedgerNote.OUT_OF_SCOPE]
+        if recorded.seq <= through < receipts[1]:
+            assert any(n.seq == through + 1 for n in out), (first, through)
+
+
+def test_a_bundle_finds_a_restored_entry_that_does_not_match(
+    engine: Engine, tables: LedgerTables, history: History
+) -> None:
+    restore(engine, tables, history)
+    recorded = record_restore(engine, tables, history, proof=())
+    with engine.connect() as conn:
+        attributes = dict(entry_at(conn, tables, recorded.seq).attributes)
+    with engine.begin() as conn:
+        forge(
+            conn,
+            tables,
+            Entry(
+                ledger.RESTORED,
+                attributes={**attributes, "incarnation": 3, "lost": [15, 17]},
+            ),
+            incarnation=3,
+        )
+    found = run(engine, tables)
+    whole = bundle_report(engine, tables)
+    ranged = bundle_report(
+        engine, tables, ledger.EntryRange(recorded.seq + 1, size(engine, tables))
+    )
+    for report in (found, whole, ranged):
+        assert [f.kind for f in report.failures] == [LedgerFailure.RESTORE_MISMATCH]
 
 
 # --- async ------------------------------------------------------------------
