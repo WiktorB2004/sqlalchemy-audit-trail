@@ -762,6 +762,33 @@ def test_the_key_history_json_form_round_trips() -> None:
             history_from_mapping(bad)
 
 
+def test_a_key_history_reads_back_from_its_json() -> None:
+    from audit_trail.integrity import KeyHistory, KeyWindow
+
+    for history in (
+        KeyHistory({}),
+        KeyHistory({"a": KeyWindow(), "b": KeyWindow(2, 5, 4)}),
+    ):
+        assert KeyHistory.from_json(history.to_json()) == history
+    # Text written by hand need not be canonical, and may leave out fields.
+    text = '{ "b": {"valid_from": 3}, "a": {} }'
+    assert KeyHistory.from_json(text) == KeyHistory(
+        {"a": KeyWindow(), "b": KeyWindow(3)}
+    )
+    for bad in ("[]", '{"a": []}', '{"a": {"x": 1}}', '{"a": {"valid_from": 0}}'):
+        with pytest.raises(ValueError, match=r"window|key history|seq"):
+            KeyHistory.from_json(bad)
+
+
+@pytest.mark.parametrize("text", ["", "{", "{'a': {}}", "[" * 100_000])
+def test_a_key_history_that_is_not_json_is_refused(text: str) -> None:
+    from audit_trail.integrity import KeyHistory
+
+    with pytest.raises(ValueError, match="a key history is JSON text") as caught:
+        KeyHistory.from_json(text)
+    assert isinstance(caught.value.__cause__, ValueError | RecursionError)
+
+
 def test_the_key_history_to_json_is_what_the_cli_and_a_bundle_read(
     files: dict[str, Path],
 ) -> None:
@@ -784,12 +811,14 @@ def test_the_key_history_to_json_is_what_the_cli_and_a_bundle_read(
     text = rotated.to_json()
     assert json.loads(text) == history_to_mapping(rotated)
     assert history_from_mapping(json.loads(text)) == rotated
+    assert KeyHistory.from_json(text) == rotated
     # The bundle writes the same text as the history in keys.json.
     written = canonical(_keys({SEALER.key_id}, rotated))
     assert f'"history":{text}'.encode() in written
     path = files["history"]
     path.write_text(rotated.to_json())
     assert _history(str(path)) == rotated
+    assert KeyHistory.from_json(path.read_text()) == rotated
     history = KeyHistory.from_vkeys([SEALER.vkey, ARCHIVE.vkey])
     path.write_text(history.to_json())
     assert (

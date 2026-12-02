@@ -26,7 +26,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 import audit_trail
 from audit_trail import (
@@ -40,6 +40,7 @@ from audit_trail import (
     migrations,
     privacy,
 )
+from audit_trail.diff import MASKED
 from audit_trail.integrity import _read, _seal, _verify_db
 from audit_trail.integrity._block import (
     SealedSegment,
@@ -64,6 +65,7 @@ from audit_trail.integrity._verify_db import (
     averify,
     verify,
 )
+from audit_trail.visibility import Visibility
 from tests.db.listener_support import Env, make_env, record_statements
 from tests.db.replication_support import Subscriber, subscribed, wait_for_rows
 from tests.db.replication_support import write as write_replica
@@ -285,6 +287,28 @@ def test_scrubs_verify_clean(env: Env) -> None:
     report = run(env)
     assert report.failures == []
     assert noted(report) == {NoteKind.ERASED}
+
+
+def test_masked_reads_verify_clean(env: Env) -> None:
+    visibility = Visibility(
+        hidden_fields={"title", "n"},
+        hidden_header_fields={"actor_id", "remote_addr", "meta"},
+    )
+    with Session(env.engine) as session:
+        page = env.trail.query.list_groups(session, visibility=visibility)
+        rows = [row for group in page.groups for row in group.activities]
+        details = [
+            env.trail.query.get(
+                session, row["id"], row["created_at"], visibility=visibility
+            )
+            for row in rows
+        ]
+        session.commit()
+
+    assert rows
+    assert {row["actor_id"] for row in rows} == {MASKED}
+    assert all(detail is not None for detail in details)
+    assert_valid(env)
 
 
 def test_rows_before_genesis_and_after_the_last_seal_are_noted(
