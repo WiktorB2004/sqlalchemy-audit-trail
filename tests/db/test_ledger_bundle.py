@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, delete, select, update
+from sqlalchemy import Engine, delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from audit_trail import ledger
@@ -37,8 +37,11 @@ from audit_trail.ledger import (
     LedgerNote,
     LedgerReport,
     LedgerTables,
+    _migrations,
+    _schema,
 )
 from audit_trail.ledger._bundle_verify import kinds_not_reported
+from audit_trail.ledger._entry import encode_entry
 from tests.db.test_ledger_incarnations import OLD, observe
 from tests.db.test_ledger_verify import entry_at, erase, forge, rebuild
 
@@ -325,6 +328,56 @@ def test_a_given_checkpoint_of_another_root_fails(
     other = ledger.LedgerCheckpoint(f"{ORIGIN}/box-2/i1", 12, bytes(32))
     report = check(data, checkpoints=[other.signed([OTHER]).to_note()])
     assert LedgerFailure.UNKNOWN_KEY in kinds(report)
+
+
+def record_unsigned(engine: Engine, tables: LedgerTables) -> int:
+    """Record an unsigned checkpoint of the head, as the application role
+    can: the function checks no signature."""
+    with engine.connect() as conn:
+        prepared = ledger.prepare_checkpoint(
+            conn, tables, CHAIN, origin=ORIGIN, verify={}
+        )
+    body = encode_entry(
+        Entry(ledger.CHECKPOINT, attributes={"note": prepared.checkpoint.to_note()}),
+        package=True,
+    ).body
+    function = _migrations.function_name(tables, _schema.RECORD_CHECKPOINT_FUNCTION)
+    with engine.begin() as conn:
+        return int(
+            conn.execute(
+                text(
+                    f"SELECT seq FROM {function}(CAST(:chain AS text), "
+                    "CAST(:body AS bytea))"
+                ),
+                {"chain": CHAIN, "body": body},
+            ).scalar_one()
+        )
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [{}, {"key_history": HISTORY}, {"verifier": KEYS, "key_history": HISTORY}],
+    ids=["signed", "history", "verifier"],
+)
+def test_unsigned_checkpoints_do_not_push_the_signed_one_out_of_a_range(
+    engine: Engine, tables: LedgerTables, chain: None, keys: dict[str, Any]
+) -> None:
+    """The signed checkpoint recorded at 19 stays in ``checkpoints.jsonl``
+    of a range after unsigned ones recorded later, and anchors it."""
+    recorded = []
+    for _ in range(2):
+        with engine.begin() as conn:
+            ledger.append(conn, tables, CHAIN, Entry("note.added"))
+        recorded.append(record_unsigned(engine, tables))
+    with engine.begin() as conn:
+        last = ledger.append(conn, tables, CHAIN, Entry("note.added")).seq
+    data = export(engine, tables, scope=EntryRange(last, last), **keys)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        lines = archive.read("checkpoints.jsonl").decode().splitlines()
+    assert [json.loads(line)["seq"] for line in lines] == [19, recorded[-1]]
+    report = check(data)
+    assert report.anchor is Anchor.ANCHORED
+    assert not report.failures
 
 
 def test_the_checkpoints_listed_carry_the_proofs_between_them(

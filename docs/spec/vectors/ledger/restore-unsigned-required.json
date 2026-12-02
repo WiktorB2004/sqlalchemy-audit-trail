@@ -1,0 +1,35 @@
+{
+  "description": "RESTORE_MISMATCH, ERASED: the same bundle verified with signatures required and no key history",
+  "bundle": "restore-unsigned-required.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i2\n7\nHmf/LVzfGy7YdQVJ6CvAVk/MAiIO1ShHN5nhJi5Zrak=\n\n— audit.example/sealer Lyk2KkWFeGfX7X6u5rRddrqeuWJGy17nqCAkrLAOzHQ2v0gO5xpcQ2m8qBRAHfwk/rhI7yknV8CWN29j2t0qImWIGAA=\n"
+    ],
+    "key_history": null,
+    "require_signatures": true,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 7,
+    "failures": [
+      {
+        "kind": "RESTORE_MISMATCH",
+        "seq": 5,
+        "entry_id": "00000000-0000-0000-0000-000000002005"
+      }
+    ],
+    "notes": [
+      {
+        "kind": "ERASED",
+        "seq": 2,
+        "entry_id": "00000000-0000-0000-0000-000000001002"
+      }
+    ]
+  }
+}

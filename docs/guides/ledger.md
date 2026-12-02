@@ -417,12 +417,14 @@ Without a kit, pass `checkpoint_note=` and `journal=` (the journal, or `None` to
 
 It appends `ledger.restored`, which holds the checkpoint, the incarnation it explains, the restored size, the lost range, and what was proven, then erases again what the journal says was erased, in the same transaction. Appends may run between the restore and this call.
 
-**The incarnation.** When restore detection started the current incarnation and nothing explains it yet, the entry explains that one, and the restored size is the `seq` before it started. Otherwise (detection off, or a restore it cannot see, such as a snapshot rollback) the entry starts a new incarnation itself, and the restored size is the chain's size before it. If entries were appended after such a restore and before this call, pass `restored_size=` with the size the backup held, so that the lost range is not understated.
+**The incarnation.** When restore detection started the current incarnation and nothing explains it yet, the entry explains that one, and the restored size is the `seq` before it started. Otherwise (detection off, or a restore it cannot see, such as a snapshot rollback) the entry starts a new incarnation itself, and the restored size is the chain's size before it. If entries were appended after such a restore and before this call, pass `restored_size=` with the size the backup held, so that the lost range is not understated. Without it, once the appends reach the checkpoint's size, the call takes the checkpoint as one the chain holds and refuses it, saying to pass `restored_size`.
 
 **What can be erased again: the proven prefix.** Erasing again is safe only for an entry known to be the one the journal names: the same entry at the same position of the tree the checkpoint signed. In plain words:
 
 - When the checkpoint's size is at or below the restored size, the restored database still holds the whole of it: its stored tree must have the checkpoint's root, and then every entry up to the checkpoint's size is proven.
 - When the checkpoint's size is above the restored size, the hashes needed to link the restored entries to the checkpoint's root were lost with the newer entries. The database alone then proves **nothing**: it cannot tell a real earlier state of the chain from a forged one. A consistency proof kept from before the restore fills the gap: the kit's own proof, from the checkpoint before it, or a chain of them through older checkpoints, from a size the restored chain still holds up to the checkpoint's size. When the restore went below where the kit's proof starts, also pass an older kit's steps, `proof=older_kit.proof` (several kits' steps chained, oldest first): they go before the kit's own. The entries up to the start of that proof, which must be at or below the restored size, are then proven.
+
+When the checkpoint is at or below the restored size, the chain still holds the receipts it covers, so its journal line must commit to their journal, or the call is refused: nothing is erased again there that the chain does not show erased already. When it is above, `ledger.restored` carries the journal, so that `verify()` can check each re-applied receipt against it.
 
 Of the journal's erasures, each whose entry is in the proven prefix, still has payload and has no receipt is erased again, with a receipt that carries the original reason code and `reapplies`, the id of the receipt it re-applies. The chain's current config and precondition are not asked again: the erasure was checked when it was made. A journal erasure inside the proven prefix that names another entry than the one stored there refuses the whole call.
 
@@ -430,7 +432,7 @@ Erasures outside the proven prefix are returned in `restored.unproven` and left 
 
 It refuses with `RestoreRefusedError`, changing nothing, when the checkpoint is unsigned, signed outside a key window or of another chain, the journal is not the one its journal line commits to, a proof step does not lead to it, or the checkpoint is not of the chain's history. The same note recorded again in the incarnation it explained returns the entry holding it, with `created` false.
 
-**It runs as the owner.** The record-restore function deletes payload, and SQL cannot check the note's signatures, which the Python side does. So only the ledger owner may call it, unless you grant `EXECUTE` on `audit_ledger_record_restore` separately; do not grant it to the application role.
+**It runs as the owner.** The record-restore function deletes payload, and SQL cannot check the note's signatures, which the Python side does. So only the ledger owner may call it, unless you grant `EXECUTE` on `audit_ledger_record_restore` separately; do not grant it to the application role. A role that can call it can record a restore under a checkpoint nobody signed, and erase what its journal names in the proven prefix: `verify()` given `verifier` and `key_history` fails such an entry with `RESTORE_MISMATCH`, and each re-applied receipt that is not in the journal the checkpoint commits to with `RECEIPT_MISMATCH`.
 
 ## Verifying
 
@@ -450,7 +452,7 @@ It reads the state row first and checks the chain up to the size it names, so it
 
 The `LedgerReport` has a `status` (`VALID`, `VALID_WITH_NOTES` or `FAILED`), the `head` (`chain`, `incarnation`, `size`, `root`), and `failures` and `notes`, each a `LedgerFinding` with a `kind`, a `detail` sentence, and the `seq` and `entry_id` it concerns. A finding never holds a stored value or a salt. The kinds and when each is raised are listed in the [spec's findings table](../spec/ledger-v1.md#findings).
 
-Without `verifier`, each recorded checkpoint is an `UNCHECKED_SIGNATURES` note. With one, a signature of a known key must verify, inside its window.
+Without `verifier`, each recorded checkpoint is an `UNCHECKED_SIGNATURES` note. With one, a signature of a known key must verify, inside its window. The checkpoint of a `ledger.restored` entry is what its re-applied erasures are trusted through: given both `verifier` and `key_history`, one that no known key signed fails with `RESTORE_MISMATCH`; `verify_bundle(require_signatures=True)` and `--require-signatures` fail it too.
 
 **Catching up.** `verify(since=report)` takes an earlier report without failures and reads only the entries after its head, after checking that the head is still a head of the stored tree (`TRUNCATED` or `CHAIN_MISMATCH` otherwise). Keep running full verifications on a schedule, and catch up between them:
 
@@ -510,7 +512,7 @@ print(result.first, result.last, result.entries, result.manifest_sha256)
 
 - `scope=EntryRange(first, last)` picks entries by `seq`; the whole chain, up to the size the state row names, by default. The bundle also carries the entries and hashes before the scope that its checks need.
 - It reads as `verify()` does, without a lock, and writes entries as it reads them. It does not verify: run `verify()` first, or let the reader find what is wrong.
-- `checkpoints=` are included as given; checkpoints recorded in the chain that can anchor the scope are included as well.
+- `checkpoints=` are included as given; checkpoints recorded in the chain that can anchor the scope are included as well. Before the scope, that is the newest one, and the newest trusted one when the newest is not: the application role can record unsigned checkpoints, which must not push your signed one out. Pass `verifier=` so that trusted means signatures that verify; with only `key_history=`, a signature line of a key it names is taken on its word.
 - `host_files=` are your own files under `host/`, covered by the manifest. `manifest_signer=` signs the manifest. `aexport_bundle()` takes an `AsyncEngine`.
 - A bundle holds the payload still stored, personal data among it: keep it as you keep the ledger.
 

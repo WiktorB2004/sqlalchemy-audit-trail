@@ -72,7 +72,12 @@ Erasing again
 Only a checkpoint whose signatures are trusted (as ``record_checkpoint``
 checks them: a known key, valid at the checkpoint's size) and a journal
 whose commitment its journal line states are used; a checkpoint without a
-journal line erases nothing again. Of the journal's erasures, those whose
+journal line erases nothing again. At or below the restored size, the
+chain still holds the receipts up to the checkpoint's size, so the journal
+line must commit to their journal, which the function builds and checks:
+nothing is erased again there that the chain does not show erased already.
+Above it, ``ledger.restored`` carries the journal, so that ``verify`` can
+check each re-applied receipt against it. Of the journal's erasures, those whose
 target ``seq`` is in the proven-shared prefix must name the entry stored
 there (id and incarnation), or the call is refused; each whose target still
 has payload and no receipt names it is erased: its payload rows are deleted
@@ -132,6 +137,11 @@ if TYPE_CHECKING:
 
 _NO_DATA_FOUND = "P0002"
 _INVALID_PARAMETER_VALUE = "22023"
+
+_OLDER_KITS = (
+    "if the restore went below the size the proof starts at, pass the proof "
+    "steps of older kits through proof=, ahead of this one's"
+)
 
 
 class _Unset(enum.Enum):
@@ -225,6 +235,12 @@ def record_restore(
       established, the first from the stored tree's root at its old size,
       and the last ends at the checkpoint's root.
 
+    A role granted ``EXECUTE`` on the function can call it with any note;
+    ``verify`` fails a ``ledger.restored`` entry whose checkpoint is not
+    signed by a trusted key, given ``verifier`` and ``key_history``, and
+    each re-applied receipt that is not in the journal the checkpoint
+    commits to.
+
     Then ``audit_ledger_record_restore``, a ``SECURITY DEFINER`` function,
     takes the chain's lock (after restore detection, as an append does),
     works out the incarnation, the restored size and the proven prefix,
@@ -257,8 +273,10 @@ def record_restore(
             kit's, when the restore went below where the kit's proof
             starts.
         restored_size: The size the restore brought the chain back to, when
-            restore detection did not see it and appends followed it. When
-            detection started the incarnation, it must be the size before.
+            restore detection did not see it and appends followed it: without
+            it, the chain's size is taken, and a checkpoint at or below that
+            size is refused as not the chain's. When detection started the
+            incarnation, it must be the size before.
         actor: The ``actor`` of the entries appended.
         lock_timeout: The ``lock_timeout`` for the call; ``None`` keeps the
             transaction's.
@@ -478,7 +496,9 @@ def _proven(
         return 0, None, None
     size = steps[0].old_size
     if size > read_state(conn, tables, chain).size:
-        raise RestoreRefusedError(f"the proof starts at size {size}, above the chain's")
+        raise RestoreRefusedError(
+            f"the proof starts at size {size}, above the chain's; {_OLDER_KITS}"
+        )
     positions = frontier_positions(size)
     stored = read_positions(conn, tables, chain, positions)
     if len(stored) != len(positions):
@@ -493,7 +513,7 @@ def _proven(
         if not step.verify(root, new_root):
             raise RestoreRefusedError(
                 f"the proof does not lead from the chain's tree of size {size} to "
-                "the checkpoint's root"
+                f"the checkpoint's root; {_OLDER_KITS}"
             )
         out.append(
             {
