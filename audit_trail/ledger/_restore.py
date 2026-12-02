@@ -148,6 +148,7 @@ from audit_trail.ledger._display import readable_repr
 from audit_trail.ledger._entry import ERASED, REAPPLIES, Head
 from audit_trail.ledger._journal import JournalErasure, LedgerJournal
 from audit_trail.ledger._kit import RestoreKit
+from audit_trail.ledger._permissions import explains_permissions
 from audit_trail.ledger._proof import ConsistencyProof
 from audit_trail.ledger._read import read_positions, read_state
 from audit_trail.ledger._schema import LedgerTables
@@ -227,6 +228,7 @@ class RecordedRestore:
         return readable_repr(self)
 
 
+@explains_permissions
 def record_restore(
     conn: Connection,
     tables: LedgerTables,
@@ -376,6 +378,7 @@ def record_restore(
     return _recorded(conn, tables, chain, checkpoint, kept, rows)
 
 
+@explains_permissions
 async def arecord_restore(
     conn: AsyncConnection,
     tables: LedgerTables,

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import Connection
 
 from audit_trail.integrity import _merkle
+from audit_trail.ledger._permissions import explains_permissions
 from audit_trail.ledger._read import Position, read_positions, read_state, reading
 from audit_trail.ledger._schema import LedgerTables
 from audit_trail.ledger._tree import ConsistencyProof as ConsistencyProof
@@ -104,6 +105,7 @@ def serve_consistency(
     return ConsistencyProof(chain, old_size, new_size, old_root, new_root, tuple(path))
 
 
+@explains_permissions
 def inclusion_proof(
     conn: Connection,
     tables: LedgerTables,
@@ -141,6 +143,7 @@ def inclusion_proof(
         return serve_inclusion(conn, tables, chain, seq, size)
 
 
+@explains_permissions
 def consistency_proof(
     conn: Connection,
     tables: LedgerTables,
@@ -178,6 +181,7 @@ def consistency_proof(
         return serve_consistency(conn, tables, chain, old_size, new_size)
 
 
+@explains_permissions
 async def ainclusion_proof(
     conn: AsyncConnection,
     tables: LedgerTables,
@@ -191,6 +195,7 @@ async def ainclusion_proof(
     )
 
 
+@explains_permissions
 async def aconsistency_proof(
     conn: AsyncConnection,
     tables: LedgerTables,

@@ -93,6 +93,7 @@ from audit_trail.ledger._entry import (
     UPGRADE_CONFIRMED,
     Head,
 )
+from audit_trail.ledger._permissions import explains_permissions
 from audit_trail.ledger._proof import needed
 from audit_trail.ledger._read import (
     read_entries,
@@ -186,6 +187,7 @@ class _Job:
     chunk_rows: int
 
 
+@explains_permissions
 def export_bundle(
     engine_or_conn: Engine | Connection,
     tables: LedgerTables,
@@ -282,6 +284,7 @@ def export_bundle(
         return _write(conn, job, destination)
 
 
+@explains_permissions
 async def aexport_bundle(
     engine_or_conn: AsyncEngine | AsyncConnection,
     tables: LedgerTables,
@@ -787,6 +790,7 @@ def _listing(
         yield HOST_PREFIX + name, digest.digest(), size
 
 
+@explains_permissions
 def record_bundle_manifest(
     connection: Connection,
     tables: LedgerTables,
@@ -855,6 +859,7 @@ def record_bundle_manifest(
     return _head(rows[0])
 
 
+@explains_permissions
 async def arecord_bundle_manifest(
     connection: AsyncConnection,
     tables: LedgerTables,
