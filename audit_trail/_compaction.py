@@ -17,7 +17,7 @@ from typing import TypeAlias, TypedDict, assert_never
 from uuid import UUID
 
 from audit_trail.context import ContextSnapshot
-from audit_trail.diff import ERASED, REDACTED, UNKNOWN
+from audit_trail.diff import ERASED, MASKED, REDACTED, UNKNOWN
 from audit_trail.events import Crud
 from audit_trail.relations import RelationshipChange
 from audit_trail.serialization import JSONValue
@@ -110,9 +110,9 @@ def compact_rows(
     dropped; ``entity.created`` and ``entity.deleted`` keep every column, as a
     replay needs the full state. Equality is on the canonical JSON form of the
     stored values (typed comparison already happened when they were written),
-    so ``true`` and ``1`` differ. A ``"***"``, ``"<unknown>"`` or ``"[erased]"``
-    marker on either side is never treated as equal: it hides whether the
-    value changed.
+    so ``true`` and ``1`` differ. A ``"***"``, ``"<unknown>"``, ``"[erased]"``
+    or ``"[hidden]"`` marker on either side is never treated as equal: it
+    hides whether the value changed.
     Relationship changes merge net: an id added and then removed disappears,
     and the other way round. An ``"[erased]"`` id never cancels or merges with
     another: each side keeps one per occurrence, after the real ids. A
@@ -126,8 +126,9 @@ def compact_rows(
     in either direction stays sorted.
 
     A group is returned as is when its rows have different ``actor_id``
-    values, when its verbs are not a possible sequence (e.g. an update after a
-    delete), or when it re-inserts a deleted id and has relationship changes
+    values or a hidden one (``"[hidden]"``: the actors are not known), when
+    its verbs are not a possible sequence (e.g. an update after a delete), or
+    when it re-inserts a deleted id and has relationship changes
     (the collection before the delete is not known). Single-row groups and
     rows with other verbs are returned as the same objects. The input is never
     modified; merged rows may share nested values with it. Compacting a
@@ -165,7 +166,8 @@ def compact_rows(
 
 
 def _can_compact(group: Sequence[ActivityRow]) -> bool:
-    if len({row["actor_id"] for row in group}) > 1:
+    actors = {row["actor_id"] for row in group}
+    if len(actors) > 1 or MASKED in actors:
         return False
     verbs = [_CRUD_BY_VERB[row["verb"]] for row in group]
     pairs = list(pairwise(verbs))
@@ -289,7 +291,7 @@ def _unchanged(old: JSONValue, new: JSONValue) -> bool:
 
 
 def _is_marker(value: JSONValue) -> bool:
-    return value in (REDACTED, UNKNOWN, ERASED)
+    return value in (REDACTED, UNKNOWN, ERASED, MASKED)
 
 
 def _canonical(value: JSONValue) -> str:

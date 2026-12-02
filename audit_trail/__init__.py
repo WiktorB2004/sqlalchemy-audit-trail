@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from audit_trail.checks import ModelIssue, check_models
     from audit_trail.config import AuditOptions, AuditTrail, Target
     from audit_trail.context import Actor, AuditContext
-    from audit_trail.diff import AuditOptionError, FieldPolicyError
+    from audit_trail.diff import MASKED, AuditOptionError, FieldPolicyError
     from audit_trail.events import AuditEvent, Severity, event
     from audit_trail.integrity import Integrity
     from audit_trail.listener import AsyncLoadError
@@ -47,6 +47,7 @@ except PackageNotFoundError:  # pragma: no cover - running from a source tree
 
 _LAZY = {
     "ALL_HISTORY": "query",
+    "MASKED": "diff",
     "AccessCount": "query",
     "ActivityData": "query",
     "ActivityDetail": "query",
@@ -105,6 +106,7 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "ALL_HISTORY",
+    "MASKED",
     "UNRESTRICTED",
     "AccessCount",
     "ActivityData",
