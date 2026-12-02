@@ -792,6 +792,10 @@ class ChainVerifier:
         body, problems = read_body(entry.body)
         for kind, detail in problems:
             self.fail(kind, detail, entry)
+        if body is None and entry.type == RESTORED:
+            # Its incarnation holds a ledger.restored now, as a run from a
+            # later head reads it, though the body cannot say what it explains.
+            self.incarnation_open = False
         if entry.seq == 1 and entry.type != CHAIN_STARTED:
             self.fail(
                 LedgerFailure.CHAIN_START_MISSING,

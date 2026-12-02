@@ -216,7 +216,11 @@ func (v *verifier) resume() {
 	}
 }
 
+// takeIdentity takes the to identity of an identity entry before the
+// scope; the last identity is the newest entry's, none when its to is not an
+// identity.
 func (v *verifier) takeIdentity(e *Entry) {
+	v.identity = nil
 	if to := e.Attrs.Get("to"); isIdentity(to) {
 		v.identity = to
 	}
@@ -600,14 +604,16 @@ func detect(from, to *Value) string {
 func (v *verifier) checkIdentityEntry(e *Entry) {
 	a := e.Attrs
 	from, to := a.Get("from"), a.Get("to")
-	var ok bool
+	var ok, read bool
 	if e.Type == "ledger.incarnation_started" {
 		cause := a.Get("cause")
-		ok = a.HasExactly("cause", "from", "to") && isIdentity(from) && isIdentity(to) && cause.IsString() &&
+		read = a.HasExactly("cause", "from", "to") && isIdentity(from) && isIdentity(to)
+		ok = read && cause.IsString() &&
 			(cause.Str == "new_cluster" || cause.Str == "recreated" || cause.Str == "new_timeline") &&
 			detect(from, to) == cause.Str
 	} else {
-		ok = a.HasExactly("from", "to") && isIdentity(from) && isIdentity(to) && detect(from, to) == "cluster_changed"
+		read = a.HasExactly("from", "to") && isIdentity(from) && isIdentity(to)
+		ok = read && detect(from, to) == "cluster_changed"
 		v.rep.add(Finding{Kind: ClusterChanged, Seq: i64(e.Seq()), EntryID: e.ID, Detail: "a pg_upgrade"})
 		v.changes = append(v.changes, e)
 	}
@@ -617,7 +623,9 @@ func (v *verifier) checkIdentityEntry(e *Entry) {
 	if !ok {
 		v.fail(MalformedEntry, e, "not the identities restore detection writes")
 	}
-	if isIdentity(to) {
+	// The next from is compared with this to only when the entry has
+	// exactly its attributes and two identities.
+	if read {
 		v.identity = to
 	}
 }

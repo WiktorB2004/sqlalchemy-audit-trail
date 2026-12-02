@@ -1,0 +1,29 @@
+{
+  "description": "RESTORE_MISMATCH: entry 6 alone of the restored-twice chain; the ledger.restored at 5, in context.jsonl, explains incarnation 2 already, so the one at 6 may not",
+  "bundle": "restored-twice-range.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i2\n6\nCZlSBo9XhXSbLHp5ADF1yMD81NZes2a9FtGATJA7D/0=\n\n— audit.example/sealer Lyk2KiKuduxJvqHgp0xqDhedIMOEsi7OTj5i2vmysIzforzBFmfO4uWEm/wC550ZC7744RXWT4UmV8pqPxqvtz0NTQ8=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 6,
+    "failures": [
+      {
+        "kind": "RESTORE_MISMATCH",
+        "seq": 6,
+        "entry_id": "00000000-0000-0000-0000-000000002006"
+      }
+    ],
+    "notes": []
+  }
+}

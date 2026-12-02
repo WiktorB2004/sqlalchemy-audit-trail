@@ -1390,6 +1390,7 @@ def vectors() -> list[Vector]:
         options=Options(checkpoints=[note_of(in_zip_order.checkpoint(6))]),
     )
     add_reference_rules(add, chain, built_with, good, erased_whole, at_erased)
+    add_settled_rules(add)
     return found
 
 
@@ -1541,6 +1542,82 @@ def add_reference_rules(
     )
 
 
+def add_settled_rules(add: Callable[..., None]) -> None:
+    """Vectors of rules settled after an independent verifier was written."""
+    F, N = LedgerFailure, LedgerNote
+    braced = Chain()
+    braced.add(CHAIN_STARTED, CONFIG.as_dict())
+    braced.add("note.added", {"n": 1}, {"name": "Ann"})
+    braced.add("note.added", {"n": 2})
+    braced.entries[1] = dataclasses.replace(braced.entries[1], payload=())
+    braced.add(
+        ERASED,
+        {
+            "entry_id": "{" + str(braced.entries[1].entry_id) + "}",
+            "incarnation": 1,
+            "reason_code": "RETENTION",
+            "seq": 2,
+        },
+    )
+    add(
+        "out-of-scope-receipt-braced-id",
+        "PAYLOAD_MISSING: entries 1 to 3; the receipt at seq 4, after the "
+        "scope, names entry 2 by its entry id in braces, which is not a UUID "
+        "as the spec writes one, so it explains nothing",
+        bundle(entries_of(braced, last=3, hosts={})),
+        [F.PAYLOAD_MISSING],
+        Options(checkpoints=[note_of(braced.checkpoint(3))]),
+    )
+    twice = restored_twice()
+    add(
+        "restored-twice-range",
+        "RESTORE_MISMATCH: entry 6 alone of the restored-twice chain; the "
+        "ledger.restored at 5, in context.jsonl, explains incarnation 2 "
+        "already, so the one at 6 may not",
+        bundle(entries_of(twice, first=6, hosts={})),
+        [F.RESTORE_MISMATCH],
+        Options(checkpoints=[note_of(twice.checkpoint(6))]),
+    )
+    started = restored_twice(detected=False)
+    add(
+        "restored-after-restored-start",
+        "RESTORE_MISMATCH: ledger.restored at 4 starts incarnation 2 itself, "
+        "and a second ledger.restored at 5 explains it, which only an "
+        "incarnation restore detection started allows",
+        bundle(entries_of(started, hosts={})),
+        [F.RESTORE_MISMATCH],
+        Options(checkpoints=[note_of(started.checkpoint(5))]),
+    )
+    upgraded = {**IDENTITY, "server_major": 18}
+    moved = Chain()
+    moved.add(CHAIN_STARTED, CONFIG.as_dict())
+    moved.add(
+        CLUSTER_CHANGED,
+        {
+            "from": IDENTITY,
+            "to": {**upgraded, "system_identifier": "7320000000000000001"},
+            "via": "pg_upgrade",
+        },
+    )
+    moved.add(
+        CLUSTER_CHANGED,
+        {
+            "from": IDENTITY,
+            "to": {**upgraded, "system_identifier": "7320000000000000002"},
+        },
+    )
+    add(
+        "identity-after-malformed",
+        "MALFORMED_ENTRY, CLUSTER_CHANGED, UNCONFIRMED_UPGRADE: the "
+        "ledger.cluster_changed at seq 2 has an attribute too many and fails; "
+        "the one at 3, from the identity seq 2 names as its from, is not "
+        "compared with the to of seq 2",
+        bundle(entries_of(moved, hosts={})),
+        [F.MALFORMED_ENTRY, N.CLUSTER_CHANGED, N.UNCONFIRMED_UPGRADE],
+        Options(checkpoints=[note_of(moved.checkpoint(3))]),
+    )
+
+
 def restore_chains(
     *,
     lost_range: list[int] | None = None,
@@ -1642,14 +1719,18 @@ def forged_restore() -> Chain:
     return built
 
 
-def restored_twice() -> Chain:
-    """Two ``ledger.restored`` entries explaining one incarnation.
+def restored_twice(*, detected: bool = True) -> Chain:
+    """Two ``ledger.restored`` entries in one incarnation.
 
     A config and two notes, under a signed checkpoint of size 3 with a
     journal line; ``ledger.incarnation_started`` at 4 starts incarnation 2,
     and ``ledger.restored`` at 5 and at 6 each name the checkpoint, a
     restored size of 3 and nothing lost. The first explains the
     incarnation; the second may not, as it holds one already.
+
+    Not ``detected``: no ``ledger.incarnation_started``; the first
+    ``ledger.restored``, at 4, starts incarnation 2 itself, and the second,
+    at 5, may not explain it.
     """
     built = Chain()
     built.add(CHAIN_STARTED, CONFIG.as_dict())
@@ -1657,15 +1738,16 @@ def restored_twice() -> Chain:
     built.add("note.added", {"n": 2})
     checkpoint = built.checkpoint(3, journal=True)
     built.incarnation = 2
-    built.add(
-        INCARNATION_STARTED,
-        {
-            "cause": "new_timeline",
-            "from": IDENTITY,
-            "to": {**IDENTITY, "timeline": 2},
-        },
-    )
-    for seq in (5, 6):
+    if detected:
+        built.add(
+            INCARNATION_STARTED,
+            {
+                "cause": "new_timeline",
+                "from": IDENTITY,
+                "to": {**IDENTITY, "timeline": 2},
+            },
+        )
+    for seq in (5, 6) if detected else (4, 5):
         built.add(
             RESTORED,
             {

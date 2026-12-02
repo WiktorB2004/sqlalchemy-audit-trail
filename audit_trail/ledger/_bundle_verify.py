@@ -79,6 +79,7 @@ from audit_trail.ledger._entry import (
 )
 from audit_trail.ledger._tree import Position, frontier_positions, span, tree_root
 from audit_trail.ledger._verify import (
+    _HYPHENATED_UUID,
     ChainVerifier,
     LedgerFailure,
     LedgerHead,
@@ -797,11 +798,13 @@ class _Run:
             attributes = receipt.attributes
             if not isinstance(attributes, dict):
                 continue
+            # A UUID in either case, hyphenated, as the spec writes one.
             target = attributes.get("entry_id")
-            try:
-                target_id = uuid.UUID(target) if isinstance(target, str) else None
-            except ValueError:
-                target_id = None
+            target_id = (
+                uuid.UUID(target)
+                if isinstance(target, str) and _HYPHENATED_UUID.fullmatch(target)
+                else None
+            )
             if target_id is None or target_id not in checker.unerased:
                 continue
             target_seq, groups = checker.unerased.pop(target_id)
