@@ -217,7 +217,7 @@ def test_the_functions_run_as_definer_with_a_fixed_search_path() -> None:
     tables = ledger.build_ledger_tables(schema="ev")
     statements = ledger.create_ledger_statements(tables)
     functions = [s for s in statements if s.startswith("CREATE OR REPLACE FUNCTION")]
-    assert len(functions) == 10
+    assert len(functions) == 11
     for function in functions:
         assert "SECURITY DEFINER" in function
         assert "SET search_path = pg_catalog, pg_temp" in function
@@ -243,6 +243,8 @@ def test_the_functions_run_as_definer_with_a_fixed_search_path() -> None:
         "text) FROM PUBLIC",
         "REVOKE ALL ON FUNCTION ev.audit_ledger_record_checkpoint(text, bytea) "
         "FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION ev.audit_ledger_record_bundle_manifest(text, "
+        "bytea, text) FROM PUBLIC",
         "REVOKE ALL ON FUNCTION ev.audit_ledger_record_restore(text, text, text, "
         "bigint, bigint, bytea, text, text) FROM PUBLIC",
     ]
@@ -273,6 +275,8 @@ GRANTS = [
     'integer[], text[], bytea[], bytea[]) TO "app user"',
     "GRANT EXECUTE ON FUNCTION ev.audit_ledger_record_checkpoint(text, bytea) "
     'TO "app user"',
+    "GRANT EXECUTE ON FUNCTION ev.audit_ledger_record_bundle_manifest(text, "
+    'bytea, text) TO "app user"',
 ]
 ERASE = 'ON FUNCTION ev.audit_ledger_erase(text, uuid, text, bytea) {} "app user"'
 
@@ -295,6 +299,8 @@ def test_grants() -> None:
         'integer[], text[], bytea[], bytea[]) FROM "app user"',
         "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_record_checkpoint(text, "
         'bytea) FROM "app user"',
+        "REVOKE EXECUTE ON FUNCTION ev.audit_ledger_record_bundle_manifest("
+        'text, bytea, text) FROM "app user"',
         'GRANT USAGE ON SCHEMA ev TO "app user"',
         'GRANT SELECT ON ev.audit_ledger_entry TO "app user"',
         "GRANT EXECUTE " + ERASE.format("TO"),

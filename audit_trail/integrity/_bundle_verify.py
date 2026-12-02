@@ -24,7 +24,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, BinaryIO, TypeVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar, cast
 
 from audit_trail.integrity._block import TRANSACTION_STREAM, activity_stream
 from audit_trail.integrity._bundle_format import (
@@ -70,6 +70,10 @@ from audit_trail.integrity._verify import (
     stream_retention,
 )
 
+if TYPE_CHECKING:
+    from audit_trail.ledger._checkpoint import LedgerCheckpoint
+    from audit_trail.ledger._verify import LedgerReport
+
 MAX_LINE = 64 << 20
 """Most bytes of one line of a ``.jsonl`` entry, or of a ``.json`` or note
 entry; a longer one is refused as malformed."""
@@ -97,14 +101,22 @@ def verify_bundle(
     *,
     verifier: SignatureVerifier,
     key_history: KeyHistory | None = None,
-    checkpoints: Iterable[Checkpoint | str] = (),
+    checkpoints: Iterable[Checkpoint | LedgerCheckpoint | str] = (),
     retention: Mapping[int, timedelta | None] | None = None,
     transaction_retention: timedelta | None = None,
     system_severity: int | None = None,
     require_signatures: bool = False,
     manifest_sha256: str | None = None,
-) -> VerificationReport:
+) -> VerificationReport | LedgerReport:
     """Check a bundle written by ``export_bundle``, without the database.
+
+    It reads the bundle's ``stream_type`` first. A ledger bundle (``"ledger"``,
+    written by ``audit_trail.ledger.export_bundle``) is checked as
+    ``audit_trail.ledger.verify_bundle`` checks it, and gives a
+    ``LedgerReport``: its ``checkpoints`` are ledger checkpoints, and
+    ``retention``, ``transaction_retention`` and ``system_severity`` do not
+    apply to it. The rest of this describes an audit bundle (``"audit"``),
+    which gives a ``VerificationReport``.
 
     The blocks of the bundle are checked as ``verify`` checks the chain,
     from the block before the scope on, and its rows against the seal blocks
@@ -168,10 +180,72 @@ def verify_bundle(
     Raises:
         BundleError: The bundle cannot be read as one.
         ValueError: A checkpoint text is not a checkpoint (a ``NoteError``),
-            ``manifest_sha256`` is not 64 hex digits, or
-            ``transaction_retention`` is ``KEEP``.
+            ``manifest_sha256`` is not 64 hex digits,
+            ``transaction_retention`` is ``KEEP``, or an option that does
+            not apply to a ledger bundle is given for one.
     """
-    given = [Checkpoint.from_note(c) if isinstance(c, str) else c for c in checkpoints]
+    # The ledger's verifier imports this module.
+    from audit_trail.ledger import _bundle_verify as _ledger
+    from audit_trail.ledger._bundle_format import STREAM_TYPE as LEDGER
+
+    checkpoints = list(checkpoints)
+    with _archive(bundle) as archive:
+        header = _ledger.peek_header(archive)
+        if header is not None:
+            version = header.get("bundle_version")
+            if version != BUNDLE_VERSION:
+                raise BundleError(f"bundle version {version!r} is not supported")
+            if header.get("stream_type") not in (STREAM_TYPE, LEDGER):
+                raise BundleError(
+                    f"{HEADER}: stream_type is not {STREAM_TYPE!r} or {LEDGER!r}"
+                )
+        if header is not None and header.get("stream_type") == LEDGER:
+            if (
+                retention is not None
+                or transaction_retention is not None
+                or system_severity is not None
+            ):
+                raise ValueError(
+                    "retention, transaction_retention and system_severity "
+                    "apply to audit bundles, not to a ledger bundle"
+                )
+            options = _ledger.options_of(
+                verifier, key_history, checkpoints, require_signatures, manifest_sha256
+            )
+            return _ledger.run(archive, options)
+        return _verify_audit(
+            archive,
+            verifier=verifier,
+            key_history=key_history,
+            checkpoints=checkpoints,
+            retention=retention,
+            transaction_retention=transaction_retention,
+            system_severity=system_severity,
+            require_signatures=require_signatures,
+            manifest_sha256=manifest_sha256,
+        )
+
+
+def _verify_audit(
+    archive: zipfile.ZipFile,
+    *,
+    verifier: SignatureVerifier,
+    key_history: KeyHistory | None,
+    checkpoints: list[Checkpoint | LedgerCheckpoint | str],
+    retention: Mapping[int, timedelta | None] | None,
+    transaction_retention: timedelta | None,
+    system_severity: int | None,
+    require_signatures: bool,
+    manifest_sha256: str | None,
+) -> VerificationReport:
+    given: list[Checkpoint] = []
+    for checkpoint in checkpoints:
+        if isinstance(checkpoint, str):
+            given.append(Checkpoint.from_note(checkpoint))
+        elif isinstance(checkpoint, Checkpoint):
+            given.append(checkpoint)
+        else:
+            raise ValueError("an audit bundle takes integrity checkpoints")
     wanted_manifest = None
     if manifest_sha256 is not None:
         try:
@@ -203,11 +277,10 @@ def verify_bundle(
         require_signatures,
         wanted_manifest,
     )
-    with _archive(bundle) as archive:
-        try:
-            return _Run(_Reader(archive), options).run()
-        except (zipfile.BadZipFile, zlib.error, EOFError, OSError) as exc:
-            raise BundleError(f"the bundle cannot be read: {exc}") from None
+    try:
+        return _Run(_Reader(archive), options).run()
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError) as exc:
+        raise BundleError(f"the bundle cannot be read: {exc}") from None
 
 
 @dataclass(frozen=True)
@@ -237,7 +310,9 @@ def _archive(bundle: str | os.PathLike[str] | BinaryIO) -> Iterator[zipfile.ZipF
 class _Reader:
     """The entries of a bundle, each hashed as it is read."""
 
-    def __init__(self, archive: zipfile.ZipFile) -> None:
+    def __init__(
+        self, archive: zipfile.ZipFile, entries: tuple[str, ...] = ENTRIES
+    ) -> None:
         self._archive = archive
         for info in archive.infolist():
             # zipfile raises other errors than BadZipFile for these.
@@ -251,13 +326,13 @@ class _Reader:
         names = [info.filename for info in archive.infolist()]
         if len(set(names)) != len(names):
             raise BundleError("the bundle holds an entry twice")
-        if names[: len(ENTRIES)] != list(ENTRIES) or names[-1:] != [MANIFEST]:
+        if names[: len(entries)] != list(entries) or names[-1:] != [MANIFEST]:
             raise BundleError(
                 "the bundle's entries are not "
-                + ", ".join((*ENTRIES, "host/...", MANIFEST))
+                + ", ".join((*entries, "host/...", MANIFEST))
                 + ", in that order"
             )
-        self.hosts = names[len(ENTRIES) : -1]
+        self.hosts = names[len(entries) : -1]
         for name in self.hosts:
             if not name.startswith(HOST_PREFIX) or name.endswith("/"):
                 raise BundleError(f"the bundle holds an unknown entry {name!r}")

@@ -1,0 +1,29 @@
+{
+  "description": "UNKNOWN_KEY: a checkpoint given signed only by a key the verifier does not trust",
+  "bundle": "unknown-key.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i1\n6\nQq1lVaKdos88FPBnTrCI+v2ybksqu32jnDP6i38WZKA=\n\n— audit.example/other 4p6B9Zcq6XYpA2EKVal9PqEetEb7rX0XcXppg4lPE82JIfIjftaKcCjbJqgkS39IGUZYm81xMs7khPtPRFWyPicnyQU=\n",
+      "audit.example/ledger/box-1/i1\n6\nQq1lVaKdos88FPBnTrCI+v2ybksqu32jnDP6i38WZKA=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 6,
+    "failures": [
+      {
+        "kind": "UNKNOWN_KEY",
+        "seq": 6
+      }
+    ],
+    "notes": []
+  }
+}

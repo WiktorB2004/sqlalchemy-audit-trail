@@ -63,6 +63,8 @@ What it checks, per entry:
   ``KEY_COMPROMISED``). A checkpoint whose signatures were not checked,
   for want of a verifier or of a signature by a key it knows, is an
   ``UNCHECKED_SIGNATURES`` note.
+  ``ledger.bundle_manifest`` has exactly a ``sha256``, canonical base64 of
+  32 bytes (``MALFORMED_ENTRY``).
   ``ledger.restored`` has exactly the members ``_entry.RESTORED`` lists,
   and a ``checkpoint`` that reads as a ledger checkpoint
   (``MALFORMED_ENTRY``). It explains the incarnation it is in, which it
@@ -118,16 +120,23 @@ from audit_trail.integrity._canonical import (
     canonical,
     loads_exact,
 )
-from audit_trail.integrity._codec import b64, is_int, parse_rfc3339, rfc3339
+from audit_trail.integrity._codec import (
+    b64,
+    decode_canonical,
+    is_int,
+    parse_rfc3339,
+    rfc3339,
+)
 from audit_trail.integrity._commit import COMMIT_CONTEXT, SALT_LENGTH
 from audit_trail.integrity._history import KeyHistory, KeyProblem
 from audit_trail.integrity._note import NoteError
 from audit_trail.integrity._sign import SignatureVerifier
-from audit_trail.integrity._verify import Status
-from audit_trail.ledger import _schema
+from audit_trail.integrity._verify import Anchor, Status
+from audit_trail.ledger import _names as _schema
 from audit_trail.ledger._checkpoint import LedgerCheckpoint, split_origin
 from audit_trail.ledger._entry import (
     BODY_KEYS,
+    BUNDLE_MANIFEST,
     CHAIN_STARTED,
     CHECKPOINT,
     CLUSTER_CHANGED,
@@ -154,7 +163,7 @@ CAUSES: frozenset[str] = frozenset({NEW_CLUSTER, RECREATED, NEW_TIMELINE})
 """The causes a ``ledger.incarnation_started`` may give."""
 
 WRITTEN_IN_SQL: frozenset[str] = frozenset(
-    {INCARNATION_STARTED, CLUSTER_CHANGED, MAINTENANCE, RESTORED}
+    {INCARNATION_STARTED, CLUSTER_CHANGED, MAINTENANCE, BUNDLE_MANIFEST, RESTORED}
 )
 """The package types the functions write themselves: their ``declared_at``
 is the time the function read just before the append read its own, so
@@ -198,6 +207,8 @@ class LedgerFailure(StrEnum):
     BAD_SIGNATURE = "BAD_SIGNATURE"
     KEY_NOT_VALID = "KEY_NOT_VALID"
     KEY_COMPROMISED = "KEY_COMPROMISED"
+    MANIFEST_MISMATCH = "MANIFEST_MISMATCH"
+    UNKNOWN_KEY = "UNKNOWN_KEY"
     RESTORE_MISMATCH = "RESTORE_MISMATCH"
 
 
@@ -210,6 +221,9 @@ class LedgerNote(StrEnum):
     CLUSTER_CHANGED = "CLUSTER_CHANGED"
     UNKNOWN_TYPE = "UNKNOWN_TYPE"
     UNCHECKED_SIGNATURES = "UNCHECKED_SIGNATURES"
+    OUT_OF_SCOPE = "OUT_OF_SCOPE"
+    UNANCHORED = "UNANCHORED"
+    UNANCHORED_TAIL = "UNANCHORED_TAIL"
 
 
 @dataclass(frozen=True)
@@ -224,6 +238,7 @@ class LedgerFinding:
         group: The payload group.
         level: For a node, its level.
         index: For a node, its index.
+        count: How many entries it concerns, where it says.
     """
 
     kind: LedgerFailure | LedgerNote
@@ -233,6 +248,7 @@ class LedgerFinding:
     group: str | None = None
     level: int | None = None
     index: int | None = None
+    count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -268,6 +284,8 @@ class LedgerReport:
             only the entries after it (``verify(since=...)``); ``None`` for a
             full run.
         entries: How many entries this run read.
+        anchor: For a bundle, ``ANCHORED`` when a trusted checkpoint
+            matched a head of its entries; ``None`` for a database run.
     """
 
     status: Status
@@ -277,6 +295,12 @@ class LedgerReport:
     notes: list[LedgerFinding]
     since: int | None = None
     entries: int = 0
+    anchor: Anchor | None = None
+
+    @property
+    def verified_to(self) -> int:
+        """The ``seq`` of the last entry verified: the head's size."""
+        return self.head.size
 
     def kinds(self) -> set[LedgerFailure | LedgerNote]:
         """The kinds of every failure and note."""
@@ -647,11 +671,7 @@ class ChainVerifier:
             )
             self.tree_broken = True
         self.next_seq = entry.seq + 1
-        if self.reapply_left and not (
-            entry.type == ERASED
-            and isinstance(entry.attributes, dict)
-            and REAPPLIES in entry.attributes
-        ):
+        if self.reapply_left and not reapplies(entry):
             self._short_of_receipts()
         body, problems = read_body(entry.body)
         for kind, detail in problems:
@@ -734,6 +754,7 @@ class ChainVerifier:
             self.tree_broken = True
             return
         self.frontier, closed = _merkle.append(self.frontier, leaf)
+        self.closed(closed)
         if self.tree_broken:
             return
         for node in closed[1:]:
@@ -750,6 +771,10 @@ class ChainVerifier:
                 level=node.level,
                 index=node.index,
             )
+
+    def closed(self, nodes: list[_merkle.Node]) -> None:
+        """Called with the nodes each leaf closes, the leaf first, before
+        they are compared with the stored ones; a bundle run keeps them."""
 
     def _columns(self, entry: StoredEntry, body: Body) -> None:
         value = body.value
@@ -1137,6 +1162,21 @@ class ChainVerifier:
             )
         self._signatures(entry, checkpoint)
 
+    def check_bundle_manifest(self, entry: StoredEntry, body: Body) -> None:
+        attributes = body.value["attributes"]
+        digest = attributes.get("sha256")
+        if (
+            set(attributes) != {"sha256"}
+            or not isinstance(digest, str)
+            or len(decode_canonical(digest) or b"") != _merkle.HASH_SIZE
+        ):
+            self.fail(
+                LedgerFailure.MALFORMED_ENTRY,
+                f"a {BUNDLE_MANIFEST} entry whose attributes are not a SHA-256 "
+                "digest in base64",
+                entry,
+            )
+
     def check_restored(self, entry: StoredEntry, body: Body) -> None:
         attributes = body.value["attributes"]
         checkpoint = _restored_checkpoint(attributes)
@@ -1368,10 +1408,39 @@ ENTRY_CHECKS: dict[str, EntryCheck] = {
     CLUSTER_CHANGED: ChainVerifier.check_cluster_changed,
     MAINTENANCE: ChainVerifier.check_maintenance,
     CHECKPOINT: ChainVerifier.check_checkpoint,
+    BUNDLE_MANIFEST: ChainVerifier.check_bundle_manifest,
     RESTORED: ChainVerifier.check_restored,
 }
 """The checks of the package's own entry types, by type. A ``ledger.`` type
 missing here is an ``UNKNOWN_TYPE`` note."""
+
+
+def incarnation_start(
+    previous: StoredEntry, starters: Iterable[StoredEntry | None]
+) -> int:
+    """The ``seq`` of the first entry of ``previous``'s incarnation, from the
+    newest ``ledger.incarnation_started`` and ``ledger.restored`` entries at
+    or before it: an incarnation starts with one of them, and holds at most
+    one ``ledger.restored`` entry, which follows its start when it does not
+    start it. 1 when neither is in that incarnation."""
+    return min(
+        (
+            entry.seq
+            for entry in starters
+            if entry is not None and entry.incarnation == previous.incarnation
+        ),
+        default=1,
+    )
+
+
+def reapplies(entry: StoredEntry | None) -> bool:
+    """Whether an entry is a re-applied ``ledger.erased`` receipt."""
+    return (
+        entry is not None
+        and entry.type == ERASED
+        and isinstance(entry.attributes, dict)
+        and REAPPLIES in entry.attributes
+    )
 
 
 def make_report(

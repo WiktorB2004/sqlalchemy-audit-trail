@@ -119,13 +119,10 @@ from audit_trail.ledger._append import LedgerBusyError, _head, _lock_timeout
 from audit_trail.ledger._checkpoint import LedgerCheckpoint
 from audit_trail.ledger._entry import ERASED, REAPPLIES, Head
 from audit_trail.ledger._journal import JournalErasure, LedgerJournal
-from audit_trail.ledger._proof import (
-    ConsistencyProof,
-    frontier_positions,
-    tree_root,
-)
+from audit_trail.ledger._proof import ConsistencyProof
 from audit_trail.ledger._read import read_positions, read_state
 from audit_trail.ledger._schema import LedgerTables
+from audit_trail.ledger._tree import frontier_positions, tree_root
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncConnection

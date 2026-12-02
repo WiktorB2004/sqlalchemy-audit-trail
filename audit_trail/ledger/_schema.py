@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 
 from sqlalchemy import (
@@ -23,6 +22,24 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, BYTEA, JSONB, UUID
+
+from audit_trail.ledger import _names
+
+# The names live in _names, which the offline verifier imports without
+# SQLAlchemy; here for the modules that read them as _schema.<name>.
+CHAIN_PATTERN = _names.CHAIN_PATTERN
+FIRST_INCARNATION = _names.FIRST_INCARNATION
+GROUP_PATTERN = _names.GROUP_PATTERN
+PRECONDITION_PATTERN = _names.PRECONDITION_PATTERN
+REASON_CODE_PATTERN = _names.REASON_CODE_PATTERN
+RESERVED_PREFIX = _names.RESERVED_PREFIX
+TYPE_PATTERN = _names.TYPE_PATTERN
+check_chain = _names.check_chain
+check_group = _names.check_group
+check_precondition = _names.check_precondition
+check_reason_code = _names.check_reason_code
+check_type = _names.check_type
+is_reserved = _names.is_reserved
 
 ENTRY_TABLE = "audit_ledger_entry"
 STATE_TABLE = "audit_ledger_state"
@@ -91,107 +108,11 @@ DETECT_RESTORE_ARGUMENTS = "text"
 RECORD_MAINTENANCE_ARGUMENTS = "text, text, text"
 """The argument types of the maintenance function."""
 
-FIRST_INCARNATION = 1
-"""The incarnation a new chain starts in."""
+RECORD_BUNDLE_MANIFEST_FUNCTION = "audit_ledger_record_bundle_manifest"
+"""The definer function that appends ``ledger.bundle_manifest``."""
 
-CHAIN_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
-"""A chain name: 1 to 64 ASCII letters, digits, ``.``, ``_`` and ``-``,
-starting with a letter or digit. It is a line of the leaf input and part of
-a checkpoint origin, so it holds no space, line break or ``/``."""
-
-TYPE_PATTERN = "^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
-"""An entry type: 1 to 128 ASCII letters, digits, ``_``, ``.`` and ``-``,
-starting with a letter."""
-
-REASON_CODE_PATTERN = "^[A-Za-z][A-Za-z0-9_.-]{0,63}$"
-"""A reason code of a chain's config: as a type, at most 64 characters."""
-
-GROUP_PATTERN = "^[a-z][a-z0-9_]{0,63}$"
-"""A payload group name: lowercase ASCII letters, digits and ``_``."""
-
-PRECONDITION_PATTERN = r"^[A-Za-z_][A-Za-z0-9_]{0,62}(\.[A-Za-z_][A-Za-z0-9_]{0,62})?$"
-"""The name of a precondition function, optionally schema-qualified."""
-
-RESERVED_PREFIX = "ledger."
-"""The prefix of the package's own entry types and reason codes, in any case."""
-
-_CHAIN = re.compile(CHAIN_PATTERN)
-_TYPE = re.compile(TYPE_PATTERN)
-_REASON_CODE = re.compile(REASON_CODE_PATTERN)
-_GROUP = re.compile(GROUP_PATTERN)
-_PRECONDITION = re.compile(PRECONDITION_PATTERN)
-
-
-def check_chain(chain: str) -> None:
-    """Refuse a chain name that does not match ``CHAIN_PATTERN``.
-
-    Raises:
-        ValueError: It does not.
-    """
-    if not isinstance(chain, str) or not _CHAIN.fullmatch(chain):
-        raise ValueError(f"a chain name must match {CHAIN_PATTERN}")
-
-
-def check_type(value: str, *, package: bool = False) -> None:
-    """Refuse an entry type that does not match ``TYPE_PATTERN``.
-
-    Args:
-        value: The type.
-        package: The package's own type, which must have the reserved
-            prefix; otherwise it must not.
-
-    Raises:
-        ValueError: It does not match, or has the wrong prefix.
-    """
-    if not isinstance(value, str) or not _TYPE.fullmatch(value):
-        raise ValueError(f"an entry type must match {TYPE_PATTERN}")
-    if is_reserved(value) != package:
-        raise ValueError(
-            f"entry types starting with {RESERVED_PREFIX!r} (in any case) are the "
-            "package's own"
-        )
-
-
-def check_reason_code(value: str) -> None:
-    """Refuse a host reason code: a bad pattern or the reserved prefix.
-
-    Raises:
-        ValueError: It is refused.
-    """
-    if not isinstance(value, str) or not _REASON_CODE.fullmatch(value):
-        raise ValueError(f"a reason code must match {REASON_CODE_PATTERN}")
-    if is_reserved(value):
-        raise ValueError(
-            f"reason codes starting with {RESERVED_PREFIX!r} (in any case) are the "
-            "package's own"
-        )
-
-
-def check_group(value: str) -> None:
-    """Refuse a payload group name that does not match ``GROUP_PATTERN``.
-
-    Raises:
-        ValueError: It does not.
-    """
-    if not isinstance(value, str) or not _GROUP.fullmatch(value):
-        raise ValueError(f"a payload group name must match {GROUP_PATTERN}")
-
-
-def check_precondition(value: str) -> None:
-    """Refuse a precondition function name not matching ``PRECONDITION_PATTERN``.
-
-    Raises:
-        ValueError: It does not.
-    """
-    if not isinstance(value, str) or not _PRECONDITION.fullmatch(value):
-        raise ValueError(
-            f"a precondition function name must match {PRECONDITION_PATTERN}"
-        )
-
-
-def is_reserved(value: str) -> bool:
-    """Tell whether a type or code has the package's reserved prefix."""
-    return value[: len(RESERVED_PREFIX)].lower() == RESERVED_PREFIX
+RECORD_BUNDLE_MANIFEST_ARGUMENTS = "text, bytea, text"
+"""The argument types of the bundle-manifest function."""
 
 
 @dataclass(frozen=True)

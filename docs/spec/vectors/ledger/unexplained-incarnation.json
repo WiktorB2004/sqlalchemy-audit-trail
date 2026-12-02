@@ -1,0 +1,28 @@
+{
+  "description": "UNEXPLAINED_INCARNATION: incarnation 2 starts at seq 3, a new timeline, and no ledger.maintenance entry explains it",
+  "bundle": "unexplained-incarnation.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i2\n3\n2QmB5KDjSWUhBRQRGktUj45lMarIP5XSoxvg/vDPYvw=\n\n— audit.example/sealer Lyk2KhRl7rET6yAq9rOH92mK7nuW9Tg2qntPo+lttjcpeTJlf5qH2CLxaXXP1nMPYra65s93CIrHNBulkTqTh8PZ9gE=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "VALID_WITH_NOTES",
+    "anchor": "ANCHORED",
+    "verified_to": 3,
+    "failures": [],
+    "notes": [
+      {
+        "kind": "UNEXPLAINED_INCARNATION",
+        "seq": 3
+      }
+    ]
+  }
+}

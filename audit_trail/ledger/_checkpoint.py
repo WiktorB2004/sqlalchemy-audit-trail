@@ -54,7 +54,7 @@ from audit_trail.integrity._note import (
     verify_note,
 )
 from audit_trail.integrity._sign import SignatureVerifier, Signer
-from audit_trail.ledger import _schema
+from audit_trail.ledger import _names as _schema
 from audit_trail.ledger._journal import JOURNAL_CONTEXT
 
 MAX_ORIGIN_LENGTH = 200

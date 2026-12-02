@@ -48,6 +48,14 @@ row audit and write in the same transaction.
   checkpoint may commit to the erasure journal of its size
   (``LedgerJournal``, ``erasure_journal``). Async forms
   ``aprepare_checkpoint``, ``arecord_checkpoint`` and ``aerasure_journal``.
+- ``export_bundle`` writes a range of a chain to a bundle of stream type
+  ``"ledger"``, which ``audit_trail.integrity.verify_bundle`` and the
+  command line check without the database, with ``verify``'s findings;
+  ``verify_bundle`` here is the same check, typed for a ledger bundle.
+  ``record_bundle_manifest`` appends ``ledger.bundle_manifest``, the digest
+  of a bundle's host files, so that the log anchors them. Async forms
+  ``aexport_bundle`` and ``arecord_bundle_manifest``. The format is in
+  ``docs/spec/ledger-v1.md``.
 - ``record_restore`` records a database restore from the live app: it
   appends ``ledger.restored`` with a trusted signed checkpoint, the lost
   range and the incarnation it explains, and erases again what the
@@ -61,97 +69,228 @@ The entry body, the leaf input and the tree are described in
 
 from __future__ import annotations
 
-from audit_trail.ledger._anchor import (
-    CheckpointRefusedError,
-    PreparedCheckpoint,
-    RecordedCheckpoint,
-    aerasure_journal,
-    aprepare_checkpoint,
-    arecord_checkpoint,
-    erasure_journal,
-    prepare_checkpoint,
-    record_checkpoint,
-)
-from audit_trail.ledger._append import (
-    LedgerBusyError,
-    aappend,
-    aappend_many,
-    acreate_chain,
-    append,
-    append_many,
-    arecord_maintenance,
-    create_chain,
-    record_maintenance,
-)
-from audit_trail.ledger._buffer import PendingHead, add
-from audit_trail.ledger._checkpoint import LedgerCheckpoint, checkpoint_origin
-from audit_trail.ledger._entry import (
-    CHAIN_STARTED,
-    CHECKPOINT,
-    CLUSTER_CHANGED,
-    CONFIG_CHANGED,
-    ERASED,
-    INCARNATION_STARTED,
-    MAINTENANCE,
-    NEW_CLUSTER,
-    NEW_TIMELINE,
-    RECREATED,
-    RESTORED,
-    ChainConfig,
-    Entry,
-    Head,
-    entry_leaf_hash,
-    leaf_input,
-)
-from audit_trail.ledger._erase import (
-    ErasureRefusedError,
-    achange_config,
-    aerase,
-    change_config,
-    erase,
-)
-from audit_trail.ledger._journal import JournalErasure, LedgerJournal
-from audit_trail.ledger._migrations import (
-    create_ledger_sql,
-    create_ledger_statements,
-    create_ledger_tables,
-    drop_ledger_statements,
-    drop_ledger_tables,
-    ledger_eraser_grant_statements,
-    ledger_grant_statements,
-)
-from audit_trail.ledger._proof import (
-    ConsistencyProof,
-    InclusionProof,
-    aconsistency_proof,
-    ainclusion_proof,
-    consistency_proof,
-    inclusion_proof,
-)
-from audit_trail.ledger._restore import (
-    RecordedRestore,
-    RestoreRefusedError,
-    arecord_restore,
-    record_restore,
-)
-from audit_trail.ledger._schema import (
-    CHAIN_PATTERN,
-    GROUP_PATTERN,
-    REASON_CODE_PATTERN,
-    TYPE_PATTERN,
-    LedgerTables,
-    build_ledger_tables,
-)
-from audit_trail.ledger._verify import (
-    LedgerFailure,
-    LedgerFinding,
-    LedgerHead,
-    LedgerNote,
-    LedgerReport,
-)
-from audit_trail.ledger._verify_db import averify, verify
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from audit_trail.ledger._anchor import (
+        CheckpointRefusedError,
+        PreparedCheckpoint,
+        RecordedCheckpoint,
+        aerasure_journal,
+        aprepare_checkpoint,
+        arecord_checkpoint,
+        erasure_journal,
+        prepare_checkpoint,
+        record_checkpoint,
+    )
+    from audit_trail.ledger._append import (
+        LedgerBusyError,
+        aappend,
+        aappend_many,
+        acreate_chain,
+        append,
+        append_many,
+        arecord_maintenance,
+        create_chain,
+        record_maintenance,
+    )
+    from audit_trail.ledger._buffer import (
+        PendingHead,
+        add,
+    )
+    from audit_trail.ledger._bundle import (
+        EntryRange,
+        LedgerBundleResult,
+        aexport_bundle,
+        arecord_bundle_manifest,
+        export_bundle,
+        record_bundle_manifest,
+    )
+    from audit_trail.ledger._bundle_verify import (
+        verify_bundle,
+    )
+    from audit_trail.ledger._checkpoint import (
+        LedgerCheckpoint,
+        checkpoint_origin,
+    )
+    from audit_trail.ledger._entry import (
+        BUNDLE_MANIFEST,
+        CHAIN_STARTED,
+        CHECKPOINT,
+        CLUSTER_CHANGED,
+        CONFIG_CHANGED,
+        ERASED,
+        INCARNATION_STARTED,
+        MAINTENANCE,
+        NEW_CLUSTER,
+        NEW_TIMELINE,
+        RECREATED,
+        RESTORED,
+        ChainConfig,
+        Entry,
+        Head,
+        entry_leaf_hash,
+        leaf_input,
+    )
+    from audit_trail.ledger._erase import (
+        ErasureRefusedError,
+        achange_config,
+        aerase,
+        change_config,
+        erase,
+    )
+    from audit_trail.ledger._journal import (
+        JournalErasure,
+        LedgerJournal,
+    )
+    from audit_trail.ledger._migrations import (
+        create_ledger_sql,
+        create_ledger_statements,
+        create_ledger_tables,
+        drop_ledger_statements,
+        drop_ledger_tables,
+        ledger_eraser_grant_statements,
+        ledger_grant_statements,
+    )
+    from audit_trail.ledger._proof import (
+        ConsistencyProof,
+        InclusionProof,
+        aconsistency_proof,
+        ainclusion_proof,
+        consistency_proof,
+        inclusion_proof,
+    )
+    from audit_trail.ledger._restore import (
+        RecordedRestore,
+        RestoreRefusedError,
+        arecord_restore,
+        record_restore,
+    )
+    from audit_trail.ledger._schema import (
+        CHAIN_PATTERN,
+        GROUP_PATTERN,
+        REASON_CODE_PATTERN,
+        TYPE_PATTERN,
+        LedgerTables,
+        build_ledger_tables,
+    )
+    from audit_trail.ledger._verify import (
+        LedgerFailure,
+        LedgerFinding,
+        LedgerHead,
+        LedgerNote,
+        LedgerReport,
+    )
+    from audit_trail.ledger._verify_db import (
+        averify,
+        verify,
+    )
+
+# The names load on first use, so that the offline bundle verifier reads a
+# ledger bundle without SQLAlchemy installed.
+_LAZY = {
+    "BUNDLE_MANIFEST": "_entry",
+    "CHAIN_PATTERN": "_schema",
+    "CHAIN_STARTED": "_entry",
+    "CHECKPOINT": "_entry",
+    "CLUSTER_CHANGED": "_entry",
+    "CONFIG_CHANGED": "_entry",
+    "ChainConfig": "_entry",
+    "CheckpointRefusedError": "_anchor",
+    "ConsistencyProof": "_proof",
+    "ERASED": "_entry",
+    "Entry": "_entry",
+    "EntryRange": "_bundle",
+    "ErasureRefusedError": "_erase",
+    "GROUP_PATTERN": "_schema",
+    "Head": "_entry",
+    "INCARNATION_STARTED": "_entry",
+    "InclusionProof": "_proof",
+    "JournalErasure": "_journal",
+    "LedgerBundleResult": "_bundle",
+    "LedgerBusyError": "_append",
+    "LedgerCheckpoint": "_checkpoint",
+    "LedgerFailure": "_verify",
+    "LedgerFinding": "_verify",
+    "LedgerHead": "_verify",
+    "LedgerJournal": "_journal",
+    "LedgerNote": "_verify",
+    "LedgerReport": "_verify",
+    "LedgerTables": "_schema",
+    "MAINTENANCE": "_entry",
+    "NEW_CLUSTER": "_entry",
+    "NEW_TIMELINE": "_entry",
+    "PendingHead": "_buffer",
+    "PreparedCheckpoint": "_anchor",
+    "REASON_CODE_PATTERN": "_schema",
+    "RECREATED": "_entry",
+    "RESTORED": "_entry",
+    "RecordedCheckpoint": "_anchor",
+    "RecordedRestore": "_restore",
+    "RestoreRefusedError": "_restore",
+    "TYPE_PATTERN": "_schema",
+    "aappend": "_append",
+    "aappend_many": "_append",
+    "achange_config": "_erase",
+    "aconsistency_proof": "_proof",
+    "acreate_chain": "_append",
+    "add": "_buffer",
+    "aerase": "_erase",
+    "aerasure_journal": "_anchor",
+    "aexport_bundle": "_bundle",
+    "ainclusion_proof": "_proof",
+    "append": "_append",
+    "append_many": "_append",
+    "aprepare_checkpoint": "_anchor",
+    "arecord_bundle_manifest": "_bundle",
+    "arecord_checkpoint": "_anchor",
+    "arecord_maintenance": "_append",
+    "arecord_restore": "_restore",
+    "averify": "_verify_db",
+    "build_ledger_tables": "_schema",
+    "change_config": "_erase",
+    "checkpoint_origin": "_checkpoint",
+    "consistency_proof": "_proof",
+    "create_chain": "_append",
+    "create_ledger_sql": "_migrations",
+    "create_ledger_statements": "_migrations",
+    "create_ledger_tables": "_migrations",
+    "drop_ledger_statements": "_migrations",
+    "drop_ledger_tables": "_migrations",
+    "entry_leaf_hash": "_entry",
+    "erase": "_erase",
+    "erasure_journal": "_anchor",
+    "export_bundle": "_bundle",
+    "inclusion_proof": "_proof",
+    "leaf_input": "_entry",
+    "ledger_eraser_grant_statements": "_migrations",
+    "ledger_grant_statements": "_migrations",
+    "prepare_checkpoint": "_anchor",
+    "record_bundle_manifest": "_bundle",
+    "record_checkpoint": "_anchor",
+    "record_maintenance": "_append",
+    "record_restore": "_restore",
+    "verify": "_verify_db",
+    "verify_bundle": "_bundle_verify",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module = _LAZY.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(f"{__name__}.{module}"), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_LAZY})
+
 
 __all__ = [
+    "BUNDLE_MANIFEST",
     "CHAIN_PATTERN",
     "CHAIN_STARTED",
     "CHECKPOINT",
@@ -171,10 +310,12 @@ __all__ = [
     "CheckpointRefusedError",
     "ConsistencyProof",
     "Entry",
+    "EntryRange",
     "ErasureRefusedError",
     "Head",
     "InclusionProof",
     "JournalErasure",
+    "LedgerBundleResult",
     "LedgerBusyError",
     "LedgerCheckpoint",
     "LedgerFailure",
@@ -197,10 +338,12 @@ __all__ = [
     "add",
     "aerase",
     "aerasure_journal",
+    "aexport_bundle",
     "ainclusion_proof",
     "append",
     "append_many",
     "aprepare_checkpoint",
+    "arecord_bundle_manifest",
     "arecord_checkpoint",
     "arecord_maintenance",
     "arecord_restore",
@@ -218,13 +361,16 @@ __all__ = [
     "entry_leaf_hash",
     "erase",
     "erasure_journal",
+    "export_bundle",
     "inclusion_proof",
     "leaf_input",
     "ledger_eraser_grant_statements",
     "ledger_grant_statements",
     "prepare_checkpoint",
+    "record_bundle_manifest",
     "record_checkpoint",
     "record_maintenance",
     "record_restore",
     "verify",
+    "verify_bundle",
 ]

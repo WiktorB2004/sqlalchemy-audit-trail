@@ -53,7 +53,7 @@ A line, a `.json` entry and `manifest.note` are at most 64 MiB (67,108,864 bytes
 | Field | Value |
 |---|---|
 | `bundle_version` | `1` |
-| `stream_type` | `"audit"`: the rows are rows of the audit tables. Another kind of rows gets another value, not another bundle version |
+| `stream_type` | `"audit"`: the rows are rows of the audit tables. Another kind of rows gets another value, not another bundle version: `"ledger"` is a ledger chain, laid out as the [ledger format spec](ledger-v1.md#bundles-of-stream-type-ledger) says |
 | `chain` | The chain id, the `chain` of every block body |
 | `scope` | An object: `first` and `last`, the `seq` of the first and last block in scope; `previous`, the `seq` of the block before them, `null` when `first` is 1; `time`, `{"start": timestamp, "end": timestamp}` when the writer was given a time range, else `null` |
 | `tables` | The tables whose rows are included, sorted: one or both of `"activity"` and `"transaction"` |
@@ -216,7 +216,7 @@ A file that cannot be read as a bundle is an error, not a report: a verifier MUS
 
 - it is not a readable zip file, holds an entry twice, does not hold the entries of the [layout](#layout) in order, or holds an entry between `keys.json` and `manifest.note` that is not a host file;
 - a line is longer than the limit or does not end in a newline, or a line, `header.json` or `keys.json` is not a JSON object;
-- `header.json` has another `bundle_version`, another `stream_type`, no text `chain`, a scope that is not a range of blocks as above, a `time` that is not `null` or two timestamps, or `tables` that are not a non-empty list of distinct values among `transaction` and `activity`;
+- `header.json` has another `bundle_version`, a `stream_type` other than `"audit"` (or `"ledger"`, which the ledger format spec covers), no text `chain`, a scope that is not a range of blocks as above, a `time` that is not `null` or two timestamps, or `tables` that are not a non-empty list of distinct values among `transaction` and `activity`;
 - a block record has a field of the wrong type: `seq` not an integer, `kind` not text, `body`, `prev_hash` or `block_hash` not base64, `sealed_at` not a timestamp, `signature` not base64 or `null`, `key_id` or `alg` not text or `null`;
 - the first block record is not block `previous`, when `previous` is not `null`;
 - the chain has no genesis block: `previous` is `null` and the first block is not a valid genesis block, or `blocks.jsonl` is empty;

@@ -1,0 +1,35 @@
+{
+  "description": "RESTORE_MISMATCH, ERASED: the ledger.restored entry at seq 5 names the lost range 6 to 6; a restore to size 4 under a checkpoint of size 6 lost 5 to 6",
+  "bundle": "restore-mismatch.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i2\n7\nq6pKwK6vBkFIom6+9TXAzjq2830pxHSVB656j56oJLI=\n\n— audit.example/sealer Lyk2Kmc4gEIOBEnqxGDTrNmYGw+hb57r1RjwD8IZgs/XKIcyOkBtXBT1dr+1tDLCnNlOwKOKG6ADH5rCnG9cOJ+D6ws=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "ANCHORED",
+    "verified_to": 7,
+    "failures": [
+      {
+        "kind": "RESTORE_MISMATCH",
+        "seq": 5,
+        "entry_id": "00000000-0000-0000-0000-000000002005"
+      }
+    ],
+    "notes": [
+      {
+        "kind": "ERASED",
+        "seq": 2,
+        "entry_id": "00000000-0000-0000-0000-000000001002"
+      }
+    ]
+  }
+}

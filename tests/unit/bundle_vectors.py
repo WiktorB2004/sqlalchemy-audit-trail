@@ -510,7 +510,7 @@ def run(data: bytes, options: Mapping[str, Any]) -> VerificationReport:
     history = options["key_history"]
     retention = options["retention"]
     transaction_retention = options["transaction_retention"]
-    return verify_bundle(
+    report = verify_bundle(
         io.BytesIO(data),
         verifier=KeyVerifier(options["keys"]),
         key_history=None
@@ -530,6 +530,8 @@ def run(data: bytes, options: Mapping[str, Any]) -> VerificationReport:
         require_signatures=options["require_signatures"],
         manifest_sha256=options["manifest_sha256"],
     )
+    assert isinstance(report, VerificationReport)
+    return report
 
 
 def finding(item: Finding) -> dict[str, Any]:

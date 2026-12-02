@@ -127,6 +127,9 @@ Every hash input starts with, or contains, a domain tag of the form `"sqlalchemy
 | `sqlalchemy-audit-trail/retire/v1` | [The retire digest](#the-retire-digest) |
 | `sqlalchemy-audit-trail/erasure-journal/v1` | [Erasure journal](#erasure-journal), version 1 |
 | `sqlalchemy-audit-trail/erasure-journal/v2` | [Erasure journal](#erasure-journal), version 2 |
+| `sqlalchemy-audit-trail/ledger-entry/v1` | [Ledger leaf input](ledger-v1.md#the-leaf-and-the-tree) |
+| `sqlalchemy-audit-trail/ledger-journal/v1` | [Ledger erasure journal](ledger-v1.md#erasure-journals) and the journal line of a ledger checkpoint |
+| `sqlalchemy-audit-trail/ledger-host-files/v1` | [Host-files digest](ledger-v1.md#the-host-files-digest) of a ledger bundle |
 
 A change to the canonical encoding or to any preimage below MUST get a new tag, never a change to the bytes an existing tag gives.
 

@@ -1,0 +1,29 @@
+{
+  "description": "UNCHECKED_SIGNATURES: the checkpoint recorded at seq 2 is signed only by a key the verifier does not know",
+  "bundle": "unchecked-signatures.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [
+      "audit.example/ledger/box-1/i1\n2\nUwvF91iAbYlHqlvDf2YpFsl3hh30RaeEZFQY77RAEgg=\n\n— audit.example/sealer Lyk2KqjoPJsXDDGM38A8WLuqD8pJgEN7rHqEU6/cyMW7PINTOo33UrD6zFfccHNFCEfgDQdlDZpc5Aq3NFkZz56pPgg=\n"
+    ],
+    "key_history": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "VALID_WITH_NOTES",
+    "anchor": "ANCHORED",
+    "verified_to": 2,
+    "failures": [],
+    "notes": [
+      {
+        "kind": "UNCHECKED_SIGNATURES",
+        "seq": 2,
+        "entry_id": "00000000-0000-0000-0000-000000001002"
+      }
+    ]
+  }
+}

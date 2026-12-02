@@ -33,6 +33,7 @@ from audit_trail.ledger._entry import (
     CONFIG_CHANGED,
     ERASED,
     INCARNATION_STARTED,
+    RESTORED,
 )
 from audit_trail.ledger._proof import frontier_positions, serve_consistency
 from audit_trail.ledger._read import (
@@ -57,6 +58,7 @@ from audit_trail.ledger._verify import (
     StoredState,
     _identity,
     config_of,
+    incarnation_start,
     make_report,
 )
 
@@ -247,9 +249,10 @@ def _after(
         through=old.size,
         own=own,
     )
-    started = read_latest_of_types(
-        conn, tables, chain, (INCARNATION_STARTED,), through=old.size, own=own
-    )
+    starters = [
+        read_latest_of_types(conn, tables, chain, (kind,), through=old.size, own=own)
+        for kind in (INCARNATION_STARTED, RESTORED)
+    ]
     identity_entry = read_latest_of_types(
         conn,
         tables,
@@ -267,11 +270,7 @@ def _after(
         previous=previous,
         config=None if recorded is None else config_of(recorded.attributes),
         config_seq=None if recorded is None else recorded.seq,
-        incarnation_start=(
-            started.seq
-            if started is not None and started.incarnation == previous.incarnation
-            else 1
-        ),
+        incarnation_start=incarnation_start(previous, starters),
         identity=identity,
     )
 
