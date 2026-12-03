@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterator
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import inspect, select, tuple_
+from sqlalchemy import event, inspect, select, tuple_
 from sqlalchemy.orm import aliased, mapperlib
 from sqlalchemy.orm.attributes import instance_state, set_committed_value
 
@@ -38,7 +38,13 @@ from audit_trail.mixin import Audited
 from audit_trail.relations import has_relationship_changes
 
 if TYPE_CHECKING:
-    from sqlalchemy.orm import InstanceState, InstrumentedAttribute, Mapper, Session
+    from sqlalchemy.orm import (
+        InstanceState,
+        InstrumentedAttribute,
+        Mapper,
+        Session,
+        UOWTransaction,
+    )
     from sqlalchemy.sql import ColumnElement
 
     from audit_trail.diff import ChangeKind
@@ -67,7 +73,7 @@ def records_state(model: type[Any], kind: ChangeKind) -> bool:
     return mode == "always" or (mode == "on_delete" and kind == "deleted")
 
 
-def load_for_state(session: Session) -> None:
+def load_for_state(session: Session, flush_context: UOWTransaction) -> None:
     """Load what the states of this flush's entries need.
 
     Called from ``before_flush``, where loading may still run SQL. For the
@@ -81,37 +87,84 @@ def load_for_state(session: Session) -> None:
     members, as a lazy load does. A new instance needs nothing: its
     unloaded collections are empty.
 
+    The flush finds the orphans of ``delete-orphan`` cascades only after
+    this; they are loaded the same way by the first ``before_delete`` of an
+    ``Audited`` instance in the flush, before any of its rows is deleted.
+
     Args:
         session: The session about to flush.
+        flush_context: The flush's unit of work.
     """
+    states: list[tuple[ChangeKind, InstanceState[Any]]] = []
+    for obj in list(session.dirty):
+        state = instance_state(obj)
+        if _needs_state(obj, "updated") and _may_write_update(state):
+            states.append(("updated", state))
+    deleted = {instance_state(obj) for obj in session.deleted}
+    states.extend(("deleted", state) for state in deleted)
+    _load(session, states)
+    session.info[_ORPHANS_KEY] = (flush_context, deleted)
+
+
+_ORPHANS_KEY = "audit_trail.state_orphans"
+"""``Session.info`` key: the flush's unit of work and the instances
+``load_for_state`` saw deleted, until the orphans are loaded."""
+
+
+def _load_orphans(mapper: Mapper[Any], connection: Any, target: object) -> None:
+    # Audited's before_delete: the unit of work knows every instance it
+    # deletes, orphans included, and has deleted no row yet.
+    session = instance_state(target).session
+    pending = None if session is None else session.info.pop(_ORPHANS_KEY, None)
+    if session is None or pending is None:
+        return
+    flush_context, seen = pending
+    orphans = [
+        state
+        for state, (isdelete, _listonly) in list(flush_context.states.items())
+        if isdelete and state not in seen
+    ]
+    _load(session, [("deleted", state) for state in orphans])
+
+
+def discard_orphans(session: Session) -> None:
+    """Forget what ``load_for_state`` left for a flush that deleted nothing.
+
+    Args:
+        session: The session after its flush.
+    """
+    session.info.pop(_ORPHANS_KEY, None)
+
+
+def _needs_state(obj: object, kind: ChangeKind) -> bool:
+    return isinstance(obj, Audited) and records_state(type(obj), kind)
+
+
+def _load(
+    session: Session, states: list[tuple[ChangeKind, InstanceState[Any]]]
+) -> None:
     by_mapper: dict[Mapper[Any], list[InstanceState[Any]]] = {}
-    batches: tuple[tuple[ChangeKind, Iterable[object]], ...] = (
-        ("updated", session.dirty),
-        ("deleted", session.deleted),
-    )
-    for kind, objects in batches:
-        for obj in list(objects):
-            if not isinstance(obj, Audited) or not records_state(type(obj), kind):
-                continue
-            state = instance_state(obj)
-            if state.key is None:
-                continue
-            if kind == "updated" and not _may_write_update(state):
-                continue
-            if kind == "deleted":
-                # The flush of a delete loads expired columns itself, not the
-                # ones never loaded (deferred). Replaced on every flush, so a
-                # failed one leaves nothing stale.
-                state.info[LOADED_INFO_KEY] = frozenset(
-                    _unloaded_columns(state)
-                ).difference(state.expired_attributes)
-            by_mapper.setdefault(state.mapper, []).append(state)
-    for mapper, states in by_mapper.items():
-        _load_columns(session, mapper, states)
+    for kind, state in states:
+        obj = state.obj()
+        if obj is None or state.key is None or not _needs_state(obj, kind):
+            continue
+        if kind == "deleted":
+            # The flush of a delete loads expired columns itself, not the
+            # ones never loaded (deferred). Replaced on every flush, so a
+            # failed one leaves nothing stale.
+            state.info[LOADED_INFO_KEY] = frozenset(
+                _unloaded_columns(state)
+            ).difference(state.expired_attributes)
+        by_mapper.setdefault(state.mapper, []).append(state)
+    for mapper, group in by_mapper.items():
+        _load_columns(session, mapper, group)
         for key in _tracked(mapper):
             # An unloadable one fails the entry in after_flush.
             if mapper.relationships[key].lazy not in UNLOADABLE_LAZY:
-                _load_collection(session, mapper, key, states)
+                _load_collection(session, mapper, key, group)
+
+
+event.listen(Audited, "before_delete", _load_orphans, propagate=True)
 
 
 def _may_write_update(state: InstanceState[Any]) -> bool:

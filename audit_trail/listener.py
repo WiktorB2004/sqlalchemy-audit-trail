@@ -60,6 +60,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from audit_trail._compaction import ActivityData, FieldChange
 from audit_trail._state import (
     LOADED_INFO_KEY,
+    discard_orphans,
     entity_state,
     load_for_state,
     records_state,
@@ -695,11 +696,12 @@ def _before_flush(
         session.info.pop(_FLUSH_CAPTURE_KEY, None)
     else:
         session.info[_FLUSH_CAPTURE_KEY] = {}
-        load_for_state(session)
+        load_for_state(session, flush_context)
 
 
 def _after_flush_postexec(session: Session, flush_context: UOWTransaction) -> None:
     session.info.pop(_FLUSH_CAPTURE_KEY, None)
+    discard_orphans(session)
 
 
 def _after_transaction_end(session: Session, transaction: SessionTransaction) -> None:
@@ -711,6 +713,7 @@ def _after_transaction_end(session: Session, transaction: SessionTransaction) ->
     # A nested end is a host savepoint opened inside the flush: keep it.
     if not transaction.nested:
         session.info.pop(_FLUSH_CAPTURE_KEY, None)
+        discard_orphans(session)
     if transaction.parent is None:
         session.info.pop(_CACHE_KEY, None)
 
