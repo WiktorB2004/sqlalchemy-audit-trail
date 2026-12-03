@@ -183,6 +183,19 @@ def test_related(env: Env, case: str) -> None:
 
 
 @pytest.mark.parametrize("case", CASES)
+def test_list_operations(env: Env, case: str) -> None:
+    visibility, _ = CASES[case]
+    with Session(env.engine) as session:
+        page = env.trail.query.list_operations(session, visibility=visibility)
+
+    # Every row shares the correlation id: one operation, counting the
+    # visible rows, or none when no row is visible.
+    counts = [(op.correlation_id, op.entry_count) for op in page.operations]
+    labels = visible(case)
+    assert counts == ([(CORRELATION, len(labels))] if labels else [])
+
+
+@pytest.mark.parametrize("case", CASES)
 def test_get(env: Env, case: str) -> None:
     visibility, _ = CASES[case]
     with Session(env.engine) as session:

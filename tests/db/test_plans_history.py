@@ -1,13 +1,16 @@
-"""Query plans of ``get`` and ``object_history`` on the sixth execution.
+"""Query plans of ``get``, ``object_history`` and ``related`` on the sixth
+execution.
 
 See ``plan_support`` for how the plans are captured.
 """
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 import pytest
 from sqlalchemy import Engine, text
@@ -33,7 +36,8 @@ from tests.db.plan_support import (
 
 # One transaction a minute going back from the 20th of January to April
 # 2026, each with three rows: Board 1 itself (LOW), a card targeting Board 1
-# (HIGH) and another board (LOW).
+# (HIGH) and another board (LOW). Every ten transactions of a month share a
+# correlation id.
 MONTHS = 4
 PER_MONTH = 1000
 CURSOR = Cursor(datetime(2026, 2, 20, tzinfo=UTC) - timedelta(minutes=100), 0)
@@ -42,6 +46,10 @@ LIMIT = 5
 # The Board 1 row of the transaction ten minutes before February 20th.
 ENTRY_ID = 2 * 100000 + 10
 ENTRY_AT = datetime(2026, 2, 20, tzinfo=UTC) - timedelta(minutes=10)
+
+# The operation of minutes 10 to 19 before February 20th, from its start.
+CORRELATION = UUID(hashlib.md5(b"2-1").hexdigest())
+OPERATION_AT = datetime(2026, 2, 20, tzinfo=UTC) - timedelta(minutes=19)
 
 FEBRUARY = {"audit_activity_10_p2026_02", "audit_activity_40_p2026_02"}
 UP_TO_FEBRUARY = FEBRUARY | {
@@ -82,12 +90,13 @@ def query(engine: Engine, schema: str) -> AuditQuery:
             text(
                 f'INSERT INTO "{schema}".audit_activity '
                 "(id, transaction_id, verb, severity, object_type, object_id, "
-                "target_type, target_id, created_at, data) OVERRIDING SYSTEM VALUE "
+                "target_type, target_id, correlation_id, created_at, data) "
+                "OVERRIDING SYSTEM VALUE "
                 "SELECT m.n * 100000 + g + r.offset_, m.n * 100000 + g, 'shop.x', "
                 "r.severity, r.object_type, "
                 "CASE WHEN r.object_type = 'Card' THEN g::text "
                 "WHEN r.offset_ = 0 THEN '1' ELSE (g % 50 + 2)::text END, "
-                "r.target_type, r.target_id, "
+                "r.target_type, r.target_id, md5(m.n || '-' || g / 10)::uuid, "
                 "m.ts - g * interval '1 minute', '{\"v\": 1, \"payload\": {}}' "
                 + source
                 + ", (VALUES (0, 10, 'Board', NULL, NULL), "
@@ -129,6 +138,8 @@ def kind_of(item: Explained) -> str:
     if "DISTINCT" in statement:
         return "boundary"
     if "LIMIT" in statement:
+        if "correlation_id =" in statement:
+            return "related"
         return "children" if "target_id =" in statement else "own"
     if "transaction_id IN" in statement:
         return "stage 2"
@@ -230,3 +241,60 @@ async def test_history_async(
     )
 
     check_history(notices)
+
+
+# related
+
+
+def related_page(query: AuditQuery, session: Session) -> None:
+    page = query.related(session, CORRELATION, since=OPERATION_AT, limit=LIMIT)
+    assert len(page.groups) == LIMIT
+
+
+async def arelated_page(query: AuditQuery, session: AsyncSession) -> None:
+    page = await query.arelated(session, CORRELATION, since=OPERATION_AT, limit=LIMIT)
+    assert len(page.groups) == LIMIT
+
+
+def check_related(notices: list[str]) -> None:
+    plans = plans_by_kind(notices)
+    assert set(plans) == {"related", "stage 2", "transaction"}
+    # The correlation index from the operation's first month on: the months
+    # before `since` are pruned, the later ones each read one index range.
+    # Three rows a transaction: the stream is read in batches, and the later
+    # ones stop at the month of the last row read.
+    first, *later = plans["related"]
+    assert relations(first) == {
+        f"audit_activity_{severity}_p2026_{month:02d}"
+        for severity in (10, 40)
+        for month in (2, 3, 4)
+    }
+    assert later
+    for plan in later:
+        assert relations(plan) == FEBRUARY
+    for plan in plans["related"]:
+        for node in nodes(plan):
+            assert node["Node Type"] != "Seq Scan", node
+            if "Index Name" in node:
+                assert "correlation_id" in node["Index Name"], node
+    ((stage_two,), (transaction,)) = (plans["stage 2"], plans["transaction"])
+    assert relations(stage_two) == FEBRUARY
+    assert relations(transaction) == {"audit_transaction_p2026_02"}
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_related_psycopg(query: AuditQuery, database_url: str, mode: str) -> None:
+    notices = sixth_execution(database_url, mode, lambda s: related_page(query, s))
+
+    check_related(notices)
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_related_async(
+    query: AuditQuery, plan_engine: AsyncEngine, mode: str
+) -> None:
+    notices = await asixth_execution(
+        plan_engine, mode, lambda s: arelated_page(query, s)
+    )
+
+    check_related(notices)

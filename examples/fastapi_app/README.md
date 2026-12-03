@@ -7,7 +7,7 @@ A small async FastAPI application (asyncpg) whose audit log answers the usual qu
 | [`models.py`](models.py) | Audited models with column policies (`hash`, `redact`, `exclude`), a tenant `scope`, a tracked relationship, and the domain events |
 | [`db.py`](db.py) | The application's `AuditTrail` and a separate one for maintenance and scrubbing |
 | [`auth.py`](auth.py) | Fake login, and `set_actor` once the user is known |
-| [`main.py`](main.py) | The endpoints: CRUD, a fail-closed read, the history of a customer, the tenant's activity feed, and GDPR erasure |
+| [`main.py`](main.py) | The endpoints: CRUD, a fail-closed read, the history of a customer, the tenant's activity feed, its operations, and GDPR erasure |
 | [`maintenance.py`](maintenance.py) | The daily job: partitions ahead, retention, health |
 
 The test suite runs the walkthrough below against a real database (`tests/db/test_example_app.py`).
@@ -91,7 +91,15 @@ curl -s "$API/activity?limit=2&cursor=<next_cursor from the last page>" \
     -H "Authorization: Bearer $ADA" | show
 ```
 
-**7. GDPR: Ada, as admin, erases Bob's personal context from the log, then erases the customer.**
+**7. Ada lists her tenant's operations: one row per request, with counts, then the transactions of one.**
+
+```bash
+curl -s "$API/operations?limit=2" -H "Authorization: Bearer $ADA" | show
+curl -s "$API/operations/<correlation_id>?since=<its started_at>" \
+    -H "Authorization: Bearer $ADA" | show
+```
+
+**8. GDPR: Ada, as admin, erases Bob's personal context from the log, then erases the customer.**
 
 ```bash
 curl -s -X POST $API/admin/users/u2/scrub -H "Authorization: Bearer $ADA"
@@ -99,7 +107,7 @@ curl -s -X POST $API/admin/customers/1/erase -H "Authorization: Bearer $ADA"
 curl -s $API/customers/1/history -H "Authorization: Bearer $ADA" | show
 ```
 
-**8. The raw rows**, for what the API does not show:
+**9. The raw rows**, for what the API does not show:
 
 ```bash
 docker exec audit-demo psql -U postgres -d app -c \
@@ -120,6 +128,7 @@ When you are done: `docker stop audit-demo`.
 - **The failed login survives the 401.** `auth.login_failed` is durable, written on its own connection, so the request's rollback does not remove it. Its payload holds `audit.login.v1:...` instead of the login typed, which might have been a password.
 - **Tenants are isolated by the log's own `scope_id`.** Both audit views pass `Visibility(scope_ids={tenant})`, so Eve gets a 404 for Initech's history and a feed with nothing of `acme`. Logins have no model to take a scope from; `auth.py` puts the tenant on the request's context.
 - **The feed has a window and a cursor.** It reads the last 30 days (`default_query_window`; `window_start` in the response), newest first, and `next_cursor` is an opaque token for the next page. There is no offset and no total: those would read every partition.
+- **Operations group a request's work.** `/operations` has one row per correlation id, which `AuditMiddleware` sets to the request id: who started it, the request, how many transactions and entries, the actors and the highest severity. Here each request commits once; a request that commits several times, or several requests that share a correlation id, would be one row. `/operations/{id}?since=<started_at>` expands one with `related()`, and `since` keeps that read to the months from its start.
 - **Erasure keeps the shape of the history.** After `scrub_actor`, Bob's entries still say `actor_id: u2`, but his e-mail, address and user agent are gone from the transactions and from each entry's context. After the erase, the customer's history still shows who changed which fields when, with every value `"[erased]"` and no label. Each scrub records itself as `audit.scrubbed`, with who did it and how many rows it changed.
 
 ## Demo shortcuts

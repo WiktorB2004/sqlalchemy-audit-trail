@@ -333,7 +333,7 @@ Masking runs after [compaction](querying.md#compaction), so compaction still wor
 
 ## The default and per-call visibility
 
-Every read takes a `visibility` argument: `list_groups`, `get`, `object_history`, `related`, `access_summary`, `LabelResolver.resolve` and their async variants. With a default set on `AuditTrail`:
+Every read takes a `visibility` argument: `list_groups`, `list_operations`, `get`, `object_history`, `related`, `access_summary`, `LabelResolver.resolve` and their async variants. With a default set on `AuditTrail`:
 
 | `visibility=` | The read applies |
 |---|---|
@@ -388,7 +388,7 @@ The label of an object is taken from the entries the caller may see, so an objec
 
 ## Partial groups
 
-A group shows only the entries the caller may see, so by itself it does not say that its transaction did more. With `Visibility(mark_hidden=True)`, `Group.partial` is `True` on the groups of `list_groups`, `object_history` and `related` whose transaction has entries that the row rules hide:
+A group shows only the entries the caller may see, so by itself it does not say that its transaction did more. With `Visibility(mark_hidden=True)`, `Group.partial` is `True` on the groups of `list_groups`, `object_history` and `related` whose transaction has entries that the row rules hide (and `Operation.partial` on the operations of `list_operations` that have such entries):
 
 ```python
 for group in page.groups:
@@ -421,6 +421,7 @@ def test_support_never_sees_ibans() -> None:
 
 - **The database is not restricted.** Visibility is a read filter in the library. Your database role can still read every row, and so can any code that queries the audit tables without `audit.query`. Row-level security in PostgreSQL is not part of this release.
 - **Only `audit.query` and `LabelResolver` apply it.** Exports, tamper-evidence verification, the evidence ledger, `scrub` and the `testing` helpers read every row. To never store a value at all, use the write-time policies `redact`, `hash` and `exclude`, or `global_redact` (see [audited models](models.md#column-policies)).
-- **Filters match hidden values.** The `actor_id`, `scope_ids` and `correlation_id` filters of `list_groups`, and the correlation id of `related`, match the stored values, also of header fields the visibility hides. A caller who chooses the filter value can find out which transactions match, even though the page shows the value masked. Do not take such a filter from a user who may not see that field.
+- **Filters match hidden values.** The `actor_id`, `scope_ids` and `correlation_id` filters of `list_groups`, the `actor_id` and `scope_ids` filters of `list_operations`, and the correlation id of `related`, match the stored values, also of header fields the visibility hides. A caller who chooses the filter value can find out which transactions match, even though the page shows the value masked. Do not take such a filter from a user who may not see that field.
+- **A hidden `correlation_id` still groups operations.** `list_operations` groups entries by the stored correlation id, also when the visibility hides it. The operation then shows `correlation_id` as `None`, but its `transaction_count` and `entry_count` still tell the caller that its transactions share one id, and how many there are. If that is itself sensitive, list such callers' entries with `list_groups` instead.
 - **A `LabelResolver` built by hand applies no default.** `LabelResolver(audit.tables, Base)` does not know the trail's resolver. Use `audit.label_resolver(Base)`, or pass `visibility=` yourself. Pass it rows read with the same visibility: it does not mask the rows it is given.
 - **`"[hidden]"` is a marker.** A stored value that is literally `"[hidden]"` looks the same as a masked one, and compaction treats it as a marker, as it does `"***"`.
