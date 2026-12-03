@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Changed
+
+- A stage 1 stream of `list_groups()`, `object_history()` and `related()` that a page reads more than once (transactions with many entries) is read in batches twice as large each time, up to 1000 rows, instead of `limit + 1` rows each time
+
+### Added
+
+- `audit.query.list_operations()` and `alist_operations()` list operations instead of transactions: an `Operation` is the entries that share a correlation id, over every transaction that carries it, or the entries of one transaction without a correlation id (then keyed by `transaction_id`). They return an `OperationPage(operations, next_cursor, since)`, newest first by each operation's newest matching entry, with keyset pagination: a walk reads as of its first page, so every operation that existed then appears exactly once, on the page of that entry, also when it gets new entries during the walk; new entries show up on the next walk. Their cursor is an `OperationCursor`, which records that first page's newest entry (`as_of`) and has `encode()` and `decode()`; `list_operations()` refuses a `Cursor` and the other listings an `OperationCursor` (`TypeError`), and each `decode()` the other's token (`ValueError`). They take the filters of `list_groups()` but `correlation_id` and `extra_predicate`, its default window and its `visibility`. Each `Operation` has `first_at`, `last_at`, `transaction_count`, `entry_count`, `actors` (distinct actor ids, sorted, at most ten) and `more_actors`, the highest `severity`, the `header` of its first transaction and, with `mark_hidden`, `partial`. The counts and the header cover the operation's whole history, read through the correlation index, and only the entries the visibility allows: an operation without visible entries is not listed, header fields are masked as in a group, a hidden `actor_id` shows as `["[hidden]"]` and a hidden `correlation_id` as `None`. `related(correlation_id, since=op.first_at)` expands one; it now has plan tests too. `Operation`, `OperationCursor` and `OperationPage` are exported from `audit_trail` and `audit_trail.query`. The visibility guide's limitations say that a hidden `correlation_id` still groups operations
+- The FastAPI example has `/operations`, the tenant's operations, and `/operations/{correlation_id}`, the transactions of one
+
 ## 0.7.0 - 2026-12-03
 
 ### Changed
