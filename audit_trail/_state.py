@@ -19,6 +19,10 @@ SQL earlier in the transaction, or by another transaction) cannot have a
 complete state. With ``raise_gone`` the flush fails with
 ``ObjectDeletedError``; without, the instance is marked (``GONE_INFO_KEY``)
 and its entry carries ``data.state_missing`` instead of a state.
+
+These keys belong to one flush. ``after_flush`` takes them as it writes the
+entries, and ``discard_flush_state`` drops what is left when the flush ends,
+whether it succeeded or failed, so a later flush never reads them.
 """
 
 from __future__ import annotations
@@ -141,7 +145,13 @@ def load_for_state(
             states.append(("updated", state))
     deleted = {instance_state(obj) for obj in session.deleted}
     states.extend(("deleted", state) for state in deleted)
-    _load(session, states, raise_gone)
+    try:
+        _load(session, states, raise_gone)
+    except BaseException:
+        # before_flush runs before the flush's transaction begins, so its
+        # end will not clean up after a failure here.
+        discard_flush_state(session)
+        raise
     session.info[_ORPHANS_KEY] = (flush_context, deleted, raise_gone)
 
 
@@ -149,6 +159,12 @@ _ORPHANS_KEY = "audit_trail.state_orphans"
 """``Session.info`` key: the flush's unit of work, the instances
 ``load_for_state`` saw deleted and its ``raise_gone``, until the orphans are
 loaded."""
+
+_MARKED_KEY = "audit_trail.state_marked"
+"""``Session.info`` key: the instances of the flush that ``_load`` gave
+``InstanceState.info`` keys, for ``discard_flush_state``."""
+
+_FLUSH_INFO_KEYS = (LOADED_INFO_KEY, MEMBERS_INFO_KEY, GONE_INFO_KEY)
 
 
 def _load_orphans(mapper: Mapper[Any], connection: Any, target: object) -> None:
@@ -167,13 +183,23 @@ def _load_orphans(mapper: Mapper[Any], connection: Any, target: object) -> None:
     _load(session, [("deleted", state) for state in orphans], raise_gone)
 
 
-def discard_orphans(session: Session) -> None:
-    """Forget what ``load_for_state`` left for a flush that deleted nothing.
+def discard_flush_state(session: Session) -> None:
+    """Forget what ``load_for_state`` left for the flush that just ended.
+
+    Called when the flush ends, after it succeeded or failed. ``after_flush``
+    takes the instance keys of the entries it writes; the rest (a flush that
+    failed before ``after_flush``, an instance that got no entry) would
+    otherwise stay on the instance and reach the entry of a later flush, in
+    this session or another: a ``row_gone`` marker or member ids that do not
+    belong to it.
 
     Args:
-        session: The session after its flush.
+        session: The session whose flush ended.
     """
     session.info.pop(_ORPHANS_KEY, None)
+    for state in session.info.pop(_MARKED_KEY, ()):
+        for key in _FLUSH_INFO_KEYS:
+            state.info.pop(key, None)
 
 
 def _needs_state(obj: object, kind: ChangeKind) -> bool:
@@ -186,14 +212,15 @@ def _load(
     raise_gone: bool,
 ) -> None:
     by_mapper: dict[Mapper[Any], list[InstanceState[Any]]] = {}
+    marked: list[InstanceState[Any]] = session.info.setdefault(_MARKED_KEY, [])
     for kind, state in states:
         obj = state.obj()
         if obj is None or state.key is None or not _needs_state(obj, kind):
             continue
+        marked.append(state)
         if kind == "deleted":
             # The flush of a delete loads expired columns itself, not the
-            # ones never loaded (deferred). Replaced on every flush, so a
-            # failed one leaves nothing stale.
+            # ones never loaded (deferred).
             state.info[LOADED_INFO_KEY] = frozenset(
                 _unloaded_columns(state)
             ).difference(state.expired_attributes)

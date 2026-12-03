@@ -63,7 +63,7 @@ from audit_trail._state import (
     LOADED_INFO_KEY,
     MEMBERS_INFO_KEY,
     STATE_MISSING_ROW_GONE,
-    discard_orphans,
+    discard_flush_state,
     entity_state,
     load_for_state,
     records_state,
@@ -428,10 +428,13 @@ class _Listener:
         # an "on_delete" model fails on its first write, not its first delete.
         _check_record_state(type(obj))
         # The member ids load_for_state read, kept for this entry only, and
-        # whether it found the row gone.
+        # whether it found the row gone. It loads nothing for a new instance,
+        # so anything found on one is not of this flush.
         info = inspect(obj).info
         members = info.pop(MEMBERS_INFO_KEY, {})
         row_gone = info.pop(GONE_INFO_KEY, False)
+        if kind == "created":
+            members, row_gone = {}, False
         changes: dict[str, FieldChange] = {}
         changes.update(
             entity_changes(
@@ -735,7 +738,7 @@ def _before_flush(
 
 def _after_flush_postexec(session: Session, flush_context: UOWTransaction) -> None:
     session.info.pop(_FLUSH_CAPTURE_KEY, None)
-    discard_orphans(session)
+    discard_flush_state(session)
 
 
 def _after_transaction_end(session: Session, transaction: SessionTransaction) -> None:
@@ -743,11 +746,12 @@ def _after_transaction_end(session: Session, transaction: SessionTransaction) ->
     # without commit or rollback, which fires no commit or rollback event.
     # A released savepoint or a flush's subtransaction is not the end of the
     # database transaction: the rows live on in the enclosing one.
-    # A failed flush never reaches after_flush_postexec: drop its capture.
+    # A failed flush never reaches after_flush_postexec, but its own
+    # subtransaction ends here: drop its capture and its state keys.
     # A nested end is a host savepoint opened inside the flush: keep it.
     if not transaction.nested:
         session.info.pop(_FLUSH_CAPTURE_KEY, None)
-        discard_orphans(session)
+        discard_flush_state(session)
     if transaction.parent is None:
         session.info.pop(_CACHE_KEY, None)
 

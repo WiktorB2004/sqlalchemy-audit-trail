@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import timedelta
@@ -17,19 +18,22 @@ from sqlalchemy import (
     MetaData,
     Table,
     func,
+    inspect,
     select,
 )
-from sqlalchemy.exc import SAWarning
+from sqlalchemy.exc import IntegrityError, SAWarning
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
+    make_transient,
     mapped_column,
     relationship,
 )
 from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 
 from audit_trail import Audited, AuditOptions, TypeRule, Visibility
+from audit_trail._state import GONE_INFO_KEY, LOADED_INFO_KEY, MEMBERS_INFO_KEY
 from audit_trail.checks import check_models
 from tests.db.listener_support import (
     SESSION_KINDS,
@@ -57,6 +61,8 @@ class Models:
     Parent: Any
     Kid: Any
     Pair: Any
+    Owner: Any
+    Pet: Any
 
 
 @pytest.fixture
@@ -195,6 +201,25 @@ def models(engine: Engine, schema: str) -> Iterator[Models]:
 
         __audit__ = AuditOptions(track_relationships={"tags"}, record_state="on_delete")
 
+    class Owner(Base, Audited):
+        __tablename__ = "rs_owner"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        note: Mapped[str | None] = mapped_column(deferred=True)
+        pets: Mapped[list[RsPet]] = relationship()
+
+        __audit__ = AuditOptions(
+            object_type="RsOwner",
+            track_relationships={"pets"},
+            record_state="always",
+        )
+
+    class RsPet(Base):
+        __tablename__ = "rs_pet"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        owner_id: Mapped[int | None] = mapped_column(
+            ForeignKey("rs_owner.id", ondelete="SET NULL")
+        )
+
     Base.metadata.create_all(engine)
     yield Models(
         Tag,
@@ -208,8 +233,10 @@ def models(engine: Engine, schema: str) -> Iterator[Models]:
         RsParent,
         RsKid,
         RsPair,
+        Owner,
+        RsPet,
     )
-    forget_record_state(Item, Gone, RsAnimal, RsShape, RsParent, RsKid, RsPair)
+    forget_record_state(Item, Gone, RsAnimal, RsShape, RsParent, RsKid, RsPair, Owner)
 
 
 def forget_record_state(*models: Any) -> None:
@@ -869,6 +896,191 @@ def test_an_object_expired_by_commit_fails_in_sqlalchemy(
         with pytest.raises(ObjectDeletedError) as raised:
             session.flush()
         assert "record_state" not in str(raised.value)
+        session.rollback()
+
+
+@each_session_kind
+def test_a_row_gone_before_loading_writes_no_state_in_every_session_kind(
+    env: Env, models: Models
+) -> None:
+    with env.factory() as session:
+        session.add_all(
+            [
+                models.Gone(id=1, name="g", body="b"),
+                models.Gone(id=2, name="h", body="c"),
+            ]
+        )
+        session.commit()
+    with env.factory() as session:
+        gone = session.get_one(models.Gone, 1)
+        kept = session.get_one(models.Gone, 2)
+        delete_by_sql(session, models.Gone, 1)
+        session.delete(gone)
+        session.delete(kept)
+        with warnings.catch_warnings():
+            # Whether the DELETE that matches no row warns depends on the
+            # driver's rowcount support (asyncpg has none for executemany).
+            warnings.simplefilter("ignore", SAWarning)
+            session.commit()
+
+    deleted = {
+        row["object_id"]: row["data"]
+        for row in rows_of(env, "RsGone")
+        if row["verb"] == "entity.deleted"
+    }
+    assert deleted["1"]["state_missing"] == "row_gone"
+    assert "state" not in deleted["1"]
+    assert deleted["2"]["state"] == {"id": 2, "name": "h", "body": "c", "tags": []}
+    assert "state_missing" not in deleted["2"]
+
+
+@pytest.mark.parametrize("on_error", ["log", "raise"])
+def test_an_update_of_a_tracked_collection_alone_of_a_gone_row(
+    engine: Engine, schema: str, models: Models, on_error: str
+) -> None:
+    # No UPDATE of the owner's row (the pet's foreign key is set to NULL),
+    # so SQLAlchemy does not fail the flush: the entry follows on_error, as
+    # for a delete.
+    env = make_env(engine, schema, on_error=on_error)
+    with env.factory() as session:
+        session.add(models.Owner(id=1, note="n", pets=[models.Pet(id=1)]))
+        session.commit()
+    with env.factory() as session:
+        owner = session.get_one(models.Owner, 1)
+        pet = owner.pets[0]  # the deferred note is what the state loads
+        delete_by_sql(session, models.Owner, 1)
+        owner.pets.remove(pet)
+        if on_error == "raise":
+            with pytest.raises(ObjectDeletedError, match="Owner 1: the row is gone"):
+                session.flush()
+            session.rollback()
+            assert [row["verb"] for row in rows_of(env, "RsOwner")] == [
+                "entity.created"
+            ]
+            return
+        session.commit()
+
+    _, updated = rows_of(env, "RsOwner")
+    assert updated["verb"] == "entity.updated"
+    assert updated["data"]["changes"] == {"pets": {"added": [], "removed": ["1"]}}
+    assert updated["data"]["state_missing"] == "row_gone"
+    assert "state" not in updated["data"]
+    with (
+        env.factory() as session,
+        pytest.raises(ValueError, match="state_missing='row_gone'"),
+    ):
+        env.trail.query.state_at(session, "RsOwner", "1", updated["created_at"])
+
+
+FLUSH_INFO_KEYS = (LOADED_INFO_KEY, MEMBERS_INFO_KEY, GONE_INFO_KEY)
+
+
+def flush_keys(obj: Any) -> list[str]:
+    info = inspect(obj).info
+    return [key for key in FLUSH_INFO_KEYS if key in info]
+
+
+def created_as_copy(session: Any, obj: Any, new_id: int) -> None:
+    # The same Python object, inserted again as a new row.
+    session.expunge(obj)
+    make_transient(obj)
+    obj.id = new_id
+    obj.name = "copy"
+    session.add(obj)
+    session.commit()
+
+
+@each_session_kind
+def test_a_flush_that_fails_after_marking_a_gone_row_leaves_no_marker(
+    env: Env, models: Models, caplog: pytest.LogCaptureFixture
+) -> None:
+    with env.factory() as session:
+        session.add(models.Item(id=1, name="a", body="b"))
+        session.commit()
+    with env.factory() as session:
+        item = session.get_one(models.Item, 1)
+        item.name = "x"  # body is deferred: loading it finds the row gone
+        delete_by_sql(session, models.Item, 1)
+        with pytest.raises(StaleDataError):
+            session.flush()
+        assert flush_keys(item) == []
+        session.rollback()
+        with caplog.at_level(logging.WARNING, logger="audit_trail.listener"):
+            created_as_copy(session, item, 2)
+
+    (created,) = [
+        row["data"]
+        for row in rows_of(env, "RsItem")
+        if row["verb"] == "entity.created" and row["object_id"] == "2"
+    ]
+    assert "state_missing" not in created
+    assert created["state"]["name"] == "copy"
+    assert not [r for r in caplog.records if "the row is gone" in r.getMessage()]
+
+
+@each_session_kind
+def test_a_flush_that_fails_after_loading_members_leaves_none(
+    env: Env, models: Models
+) -> None:
+    with env.factory() as session:
+        tag = models.Tag(id=1)
+        session.add_all([tag, models.Item(id=1, name="a", tags=[tag])])
+        session.add(models.Plain(id=1, name="p"))
+        session.commit()
+    with env.factory() as session:
+        item = session.get_one(models.Item, 1)
+        item.name = "x"  # the unloaded tags are read for the state
+        session.add(models.Plain(id=1, name="dup"))  # fails the flush
+        with pytest.raises(IntegrityError):
+            session.flush()
+        assert flush_keys(item) == []
+        session.rollback()
+        # A new instance's untouched collection is empty, not the stale ids.
+        created_as_copy(session, item, 2)
+
+    (created,) = [
+        row["data"]
+        for row in rows_of(env, "RsItem")
+        if row["verb"] == "entity.created" and row["object_id"] == "2"
+    ]
+    assert created["state"]["tags"] == []
+
+
+def test_a_load_that_raises_in_before_flush_leaves_no_keys(
+    engine: Engine, schema: str, models: Models
+) -> None:
+    env = make_env(engine, schema, on_error="raise")
+    with env.factory() as session:
+        session.add_all([models.Gone(id=1, name="g"), models.Gone(id=2, name="h")])
+        session.commit()
+    with env.factory() as session:
+        gone = session.get_one(models.Gone, 1)
+        kept = session.get_one(models.Gone, 2)
+        delete_by_sql(session, models.Gone, 1)
+        session.delete(gone)
+        session.delete(kept)
+        with pytest.raises(ObjectDeletedError):
+            session.flush()
+        assert flush_keys(gone) == []
+        assert flush_keys(kept) == []
+        session.rollback()
+
+
+def test_a_flush_inside_a_savepoint_that_fails_leaves_no_marker(
+    sync_env: Env, models: Models
+) -> None:
+    with sync_env.factory() as session:
+        session.add(models.Item(id=1, name="a", body="b"))
+        session.commit()
+    with sync_env.factory() as session:
+        item = session.get_one(models.Item, 1)
+        delete_by_sql(session, models.Item, 1)
+        savepoint = session.begin_nested()
+        item.name = "x"
+        with pytest.raises(StaleDataError):
+            session.flush()
+        assert flush_keys(item) == []
+        savepoint.rollback()
         session.rollback()
 
 
