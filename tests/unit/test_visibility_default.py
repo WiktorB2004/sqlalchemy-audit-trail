@@ -294,7 +294,7 @@ def test_per_call_visibility_cannot_widen_the_default() -> None:
         other = query._visibility(session, Visibility(object_types={"Note"}))
 
     assert same(widened, INVOICES)
-    assert same(other, Visibility(object_types=()))
+    assert other is Visibility.NOTHING
 
 
 # AuditTrail
@@ -478,7 +478,7 @@ def test_by_actor_type_same_scope() -> None:
     unknown = resolve(AuditContext(actor_type="bot", scope_id="t2"))
 
     assert same(scoped, Visibility(object_types={"Invoice"}, scope_ids={"t1"}))
-    assert same(without_scope, Visibility(object_types={"Invoice"}, scope_ids=()))
+    assert without_scope is Visibility.NOTHING
     assert same(unknown, Visibility(scope_ids={"t2"}))
     assert resolve(AuditContext(actor_type="admin")) is ADMIN
     assert resolve(AuditContext(actor_type="admin", scope_id="t1")) is ADMIN

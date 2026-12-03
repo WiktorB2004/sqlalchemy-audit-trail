@@ -208,6 +208,11 @@ class Visibility:
                 raise TypeError(f"types[{object_type!r}] must be a TypeRule")
 
     def __repr__(self) -> str:
+        # The two constants by name, so a role mapped to them reads as such.
+        if self is UNRESTRICTED:
+            return "UNRESTRICTED"
+        if self is Visibility.NOTHING:
+            return "Visibility.NOTHING"
         return _repr(self)
 
     def predicate(self, table: Table) -> ColumnElement[bool]:
@@ -249,7 +254,9 @@ class Visibility:
         Allowlists intersect, globally and per type; exclusions and hidden
         fields add up; ``mark_hidden`` is set when either sets it. A type
         with a rule on one side only keeps that rule. ``UNRESTRICTED`` on
-        either side returns the other side unchanged.
+        either side returns the other side unchanged. A result that allows
+        no entry (an empty ``object_types``, ``verbs`` or ``scope_ids``) is
+        ``Visibility.NOTHING`` itself, which shows the same: nothing.
 
         Args:
             other: The other ``Visibility``.
@@ -258,27 +265,29 @@ class Visibility:
             The combined ``Visibility``.
         """
         if other is UNRESTRICTED:
-            return self
+            return _or_nothing(self)
         if self is UNRESTRICTED:
-            return other
+            return _or_nothing(other)
         types = dict(self.types)
         for name, rule in other.types.items():
             mine = types.get(name)
             types[name] = rule if mine is None else _narrow_rule(mine, rule)
-        return Visibility(
-            object_types=_intersect(self.object_types, other.object_types),
-            verbs=_intersect(self.verbs, other.verbs),
-            scope_ids=_intersect(self.scope_ids, other.scope_ids),
-            exclude_object_types=_union(
-                self.exclude_object_types, other.exclude_object_types
-            ),
-            exclude_verbs=_union(self.exclude_verbs, other.exclude_verbs),
-            hidden_fields=_union(self.hidden_fields, other.hidden_fields),
-            hidden_header_fields=_union(
-                self.hidden_header_fields, other.hidden_header_fields
-            ),
-            types=types,
-            mark_hidden=self.mark_hidden or other.mark_hidden,
+        return _or_nothing(
+            Visibility(
+                object_types=_intersect(self.object_types, other.object_types),
+                verbs=_intersect(self.verbs, other.verbs),
+                scope_ids=_intersect(self.scope_ids, other.scope_ids),
+                exclude_object_types=_union(
+                    self.exclude_object_types, other.exclude_object_types
+                ),
+                exclude_verbs=_union(self.exclude_verbs, other.exclude_verbs),
+                hidden_fields=_union(self.hidden_fields, other.hidden_fields),
+                hidden_header_fields=_union(
+                    self.hidden_header_fields, other.hidden_header_fields
+                ),
+                types=types,
+                mark_hidden=self.mark_hidden or other.mark_hidden,
+            )
         )
 
 
@@ -633,6 +642,15 @@ def _effective(
             f"{type(resolved).__name__}"
         )
     return resolved if visibility is None else resolved.narrow(visibility)
+
+
+def _or_nothing(visibility: Visibility) -> Visibility:
+    # `Visibility.NOTHING` for a visibility whose allowlists let no row
+    # through: no row means nothing to mask or mark, so it shows the same.
+    allowlists = (visibility.object_types, visibility.verbs, visibility.scope_ids)
+    if any(allowed is not None and not allowed for allowed in allowlists):
+        return Visibility.NOTHING
+    return visibility
 
 
 def _narrow_rule(rule: TypeRule, other: TypeRule) -> TypeRule:

@@ -114,7 +114,7 @@ Changes are captured from the collection's append and remove events and merged t
 
 ### Visibility rules
 
-What some callers may not see of a model's entries can live on the model, next to its other options. `visibility` maps an actor type to a `TypeRule` (see [visibility](querying.md#visibility)):
+What some callers may not see of a model's entries can live on the model, next to its other options. `visibility` maps an actor type to a `TypeRule` (see [visibility](visibility.md#rules-on-models)):
 
 ```python
 from audit_trail import (

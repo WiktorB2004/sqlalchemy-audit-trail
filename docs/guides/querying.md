@@ -161,21 +161,27 @@ Rows of one object with different `actor_id`s are not merged. Pass `compact=Fals
 
 ## Visibility
 
-`Visibility` restricts what the caller may see. The library knows nothing about your permissions; you build a `Visibility` from them:
+`Visibility` restricts what the caller may see: which entries are shown, and which values in them are hidden. The library knows nothing about your permissions; you map your users or roles to a `Visibility`. Set it once as a default, and every read applies it:
 
 ```python
-from audit_trail import Visibility
+from audit_trail import AuditTrail, Visibility, by_actor_type
 
-visibility = Visibility(
-    object_types={"Invoice", "Customer"},
-    scope_ids={str(user.tenant_id)},
+audit = AuditTrail(
+    engine,
+    visibility=by_actor_type(
+        {
+            "manager": Visibility(),
+            "support": Visibility(hidden_fields={"iban"}),
+        },
+        same_scope=True,
+    ),
 )
-page = audit.query.list_groups(session, visibility=visibility)
+page = audit.query.list_groups(session)  # the caller's default applies
 ```
 
-Each field is a set of allowed values: `object_types`, `verbs` and `scope_ids`. `None` means no restriction and an empty set allows nothing. A `NULL` column never passes a restriction that is set, so with `scope_ids={"t1"}`, entries without a scope are hidden. In `list_groups` it restricts both which transactions are listed and which of their entries a group shows. `get`, `object_history`, `related`, `access_summary` and `LabelResolver.resolve` take the same `visibility` argument; pass it to every call.
+Every read also takes a `visibility` argument, which narrows the default: `list_groups`, `get`, `object_history`, `related`, `access_summary` and `LabelResolver.resolve`. In `list_groups` it restricts both which transactions are listed and which of their entries a group shows. Without a default, a read without `visibility` shows everything.
 
-A group shows only the entries the caller may see, so it does not say by itself that its transaction did more. With `Visibility(mark_hidden=True)`, `Group.partial` is `True` on the groups of `list_groups`, `object_history` and `related` whose transaction has entries that the row rules hide, so a list view can show "some changes are hidden". It costs one more query per page, over the page's partitions only. Entries that compaction merges away, or that `object_history` leaves out as not part of the record's history, do not count. Without `mark_hidden`, `partial` is always `False`.
+The [visibility guide](visibility.md) has a complete example with user roles, and covers row rules, field masking, rules per object type and on models, `UNRESTRICTED`, partial groups (`Group.partial`) and the limitations.
 
 ## One entry
 

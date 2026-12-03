@@ -25,7 +25,17 @@ from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
-from audit_trail import Audited, AuditEvent, AuditTrail, Severity, event
+from audit_trail import (
+    MASKED,
+    UNRESTRICTED,
+    AuditContext,
+    Audited,
+    AuditEvent,
+    AuditTrail,
+    Severity,
+    check_models,
+    event,
+)
 from audit_trail.integrity import (
     Anchor,
     FailureKind,
@@ -218,6 +228,142 @@ async def test_quickstart_fastapi(
     assert context["remote_addr"] == "203.0.113.9"
     assert context["auth_method"] == "header"
     assert context["channel"] == "api"
+
+
+async def test_visibility_fastapi(
+    engine: Engine,
+    database: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    example = load(
+        "visibility_fastapi", url_of(engine, database, "asyncpg"), monkeypatch
+    )
+    app = example.app
+    transport = httpx.ASGITransport(app=app, client=("203.0.113.9", 50000))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+
+        async def call(method: str, url: str, user: str, **kwargs: Any) -> Any:
+            response = await client.request(
+                method, url, headers={"X-User": user}, **kwargs
+            )
+            assert response.status_code < 300, response.text
+            return response.json()
+
+        await call(
+            "POST",
+            "/invoices",
+            "ada",
+            json={"number": "INV-1", "total": "120.00", "iban": "DE89"},
+        )
+        await call("PATCH", "/invoices/1", "bob", json={"internal_note": "late"})
+        await call("PATCH", "/invoices/1", "ada", json={"status": "sent"})
+        seen = {
+            user: await call("GET", "/invoices/1/history", user)
+            for user in ("ada", "bob", "carol", "dan", "root")
+        }
+        updates = await call("GET", "/activity?updates_only=true", "ada")
+
+    def entries(user: str) -> list[dict[str, Any]]:
+        return [entry for group in seen[user] for entry in group["entries"]]
+
+    assert entries("ada")[2] == {
+        "verb": "entity.created",
+        "actor_id": "1",
+        "changes": {
+            "id": [None, 1],
+            "iban": [None, "DE89"],
+            "total": [None, "120.00"],
+            "number": [None, "INV-1"],
+            "status": [None, "draft"],
+            "internal_note": [None, None],
+        },
+    }
+    assert seen["root"] == seen["ada"]
+    # Support: the IBAN is masked, the client's address is hidden.
+    assert entries("bob")[2]["changes"]["iban"] == [None, MASKED]
+    assert entries("bob")[1]["changes"] == {"internal_note": [None, "late"]}
+    assert {group["actor_label"] for group in seen["bob"]} == {
+        "ada@acme.test",
+        "bob@acme.test",
+    }
+    assert seen["bob"][0]["hidden"] == ["remote_addr", "user_agent"]
+    # Customer: no actor, no IBAN, no internal note; the update is still shown.
+    for group in seen["carol"]:
+        assert group["actor_id"] is None
+        assert group["actor_label"] is None
+        assert group["hidden"] == [
+            "actor_id",
+            "actor_label",
+            "remote_addr",
+            "user_agent",
+        ]
+        assert group["partial"] is False
+    assert [entry["actor_id"] for entry in entries("carol")] == [MASKED] * 3
+    assert entries("carol")[1]["changes"] == {"internal_note": [None, MASKED]}
+    assert entries("carol")[2]["changes"]["iban"] == [None, MASKED]
+    assert entries("carol")[0]["changes"] == {"status": ["draft", "sent"]}
+    # Another tenant sees nothing of it.
+    assert seen["dan"] == []
+    # The per-call visibility narrows the default to updates.
+    assert [entry["verb"] for group in updates for entry in group["entries"]] == [
+        "entity.updated",
+        "entity.updated",
+    ]
+    # What the guide shows for two roles, and the model rules check.
+    support = AuditContext(actor_type="support", scope_id="acme")
+    assert repr(example.audit.visibility_for(support)) == (
+        "Visibility(scope_ids={'acme'}, "
+        "hidden_header_fields={'remote_addr', 'user_agent'}, "
+        "types={'Invoice': TypeRule(hidden_fields={'iban'})})"
+    )
+    customer = AuditContext(actor_type="customer", scope_id="acme")
+    assert repr(example.audit.visibility_for(customer)) == (
+        "Visibility(object_types={'Invoice'}, scope_ids={'acme'}, "
+        "exclude_verbs={'entity.deleted'}, "
+        "hidden_header_fields={'actor_id', 'actor_label', 'remote_addr', "
+        "'user_agent'}, types={'Invoice': TypeRule(hidden_fields={'iban', "
+        "'internal_note'})}, mark_hidden=True)"
+    )
+    assert repr(example.audit.visibility_for(AuditContext(actor_type="admin"))) == (
+        "UNRESTRICTED"
+    )
+    for nobody in (AuditContext(actor_type="customer"), AuditContext()):
+        assert repr(example.audit.visibility_for(nobody)) == "Visibility.NOTHING"
+    assert check_models(example.Base) == []
+
+
+def test_visibility_sync(
+    engine: Engine,
+    database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    example = load("visibility_sync", url_of(engine, database, "psycopg"), monkeypatch)
+    example.main()
+
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2
+    patient_id = 1
+    doctor = example.history(example.DOCTOR, patient_id)
+    receptionist = example.history(example.RECEPTIONIST, patient_id)
+    # Newest first: the auditor's correction, then the admission.
+    assert doctor[0] == {"diagnosis": ["flu", "pneumonia"]}
+    assert doctor[1]["diagnosis"] == [None, "flu"]
+    assert receptionist[0] == {"diagnosis": [MASKED, MASKED]}
+    assert receptionist[1]["diagnosis"] == [None, MASKED]
+    assert receptionist[1]["name"] == [None, "Anna"]
+    # The auditor wrote from "hq", but the model's scope filed it under "north".
+    with example.SessionLocal() as session:
+        page = example.audit.query.list_groups(session, visibility=UNRESTRICTED)
+        scopes = {a["scope_id"] for group in page.groups for a in group.activities}
+    assert scopes == {"north"}
+    # Another clinic's doctor sees none of it.
+    other = AuditContext(actor_type="doctor", actor_id="9", scope_id="south")
+    assert example.history(other, patient_id) == []
+    assert check_models(example.Base) == []
 
 
 # --- roles.sql ---------------------------------------------------------------

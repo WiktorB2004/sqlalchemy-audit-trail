@@ -146,12 +146,7 @@ def test_an_actor_type_only_in_model_rules_gets_the_default(
     with caplog.at_level(logging.WARNING, logger="audit_trail.visibility"):
         visibility = resolve(ctx("guest"))
 
-    assert same(
-        visibility,
-        Visibility(
-            object_types=set(), types={"Invoice": TypeRule(hidden_fields={"iban"})}
-        ),
-    )
+    assert visibility is Visibility.NOTHING
     assert "no visibility for actor type 'guest'" in caplog.text
 
 
