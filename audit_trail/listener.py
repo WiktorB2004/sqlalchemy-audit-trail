@@ -323,7 +323,7 @@ class _Listener:
         if session.info.get(AUDIT_ENABLED_KEY) is False:
             return
         ctx = resolve_context(session, self.trail.context_provider)
-        entries = self._entries(session, ctx)
+        entries = self._entries(session, flush_context, ctx)
         if entries:
             write_entries(session, self.trail, entries, ctx)
 
@@ -350,13 +350,18 @@ class _Listener:
                 model.__qualname__,
             )
 
-    def _entries(self, session: Session, ctx: AuditContext) -> list[PendingEntry]:
+    def _entries(
+        self, session: Session, flush_context: UOWTransaction, ctx: AuditContext
+    ) -> list[PendingEntry]:
         trail = self.trail
         context = context_data(ctx, trail.json_encoder)
+        deleted = _flushed_deletes(session, flush_context)
+        gone = {id(obj) for obj in deleted}
         batches: tuple[tuple[ChangeKind, Iterable[object]], ...] = (
             ("created", session.new),
-            ("updated", session.dirty),
-            ("deleted", session.deleted),
+            # An orphan is still dirty: it is deleted, not updated.
+            ("updated", [obj for obj in session.dirty if id(obj) not in gone]),
+            ("deleted", deleted),
         )
         entries: list[PendingEntry] = []
         for kind, objects in batches:
@@ -413,6 +418,22 @@ class _Listener:
             "scope_id": ctx.scope_id if scope is USE_CONTEXT else scope,
             "data": {"v": ENVELOPE_VERSION, "changes": changes, "context": context},
         }
+
+
+def _flushed_deletes(session: Session, flush_context: UOWTransaction) -> list[object]:
+    # session.deleted first, then the orphans of delete-orphan cascades and
+    # what they cascade to. SQLAlchemy finds orphans only during the flush
+    # (Session._flush and the dependency processors), so they are never in
+    # session.deleted; the unit of work marks every object it deletes as
+    # isdelete in flush_context.states.
+    deleted: list[object] = list(session.deleted)
+    known = {id(obj) for obj in deleted}
+    for state, (isdelete, _listonly) in flush_context.states.items():
+        obj = state.obj()
+        if isdelete and obj is not None and id(obj) not in known:
+            known.add(id(obj))
+            deleted.append(obj)
+    return deleted
 
 
 # Private SQLAlchemy load option holding the instance of a column load (2.0
