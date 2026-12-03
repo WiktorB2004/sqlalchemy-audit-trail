@@ -441,6 +441,41 @@ def test_a_cascade_loads_in_one_select_per_mapper_and_relationship(
     assert parent_deleted["data"]["state"]["note"] == "n"
 
 
+@each_session_kind
+def test_orphans_get_a_complete_state(env: Env, models: Models) -> None:
+    with env.factory() as session:
+        tag = models.Tag(id=1)
+        kids = [models.Kid(id=1, body="b1", tags=[tag]), models.Kid(id=2, body="b2")]
+        session.add_all([tag, models.Parent(id=1, name="p", kids=kids)])
+        session.commit()
+    with env.factory() as session, record_statements(env.engine) as log:
+        parent = session.get_one(models.Parent, 1)
+        assert [kid.id for kid in parent.kids] == [1, 2]  # bodies not loaded
+        parent.kids.clear()  # delete-orphan: the flush deletes both
+        log.recording = True
+        session.commit()
+        log.recording = False
+    # The orphans' bodies in one SELECT. (The flush itself loads each
+    # orphan's tags to delete its association rows.)
+    selects = [sql for sql in log.statements if sql.lstrip().startswith("SELECT")]
+    assert len([sql for sql in selects if "rs_kid.body" in sql]) == 1
+
+    deleted = {
+        row["object_id"]: row["data"]
+        for row in rows_of(env, "RsKid")
+        if row["verb"] == "entity.deleted"
+    }
+    assert deleted["1"]["state"] == {
+        "id": 1,
+        "parent_id": 1,
+        "body": "b1",
+        "tags": ["1"],
+    }
+    assert deleted["2"]["state"]["body"] == "b2"
+    # The diff is the one of an explicit delete.
+    assert deleted["1"]["changes"]["body"] == ["<unknown>", None]
+
+
 def test_no_entry_loads_nothing(sync_env: Env, models: Models) -> None:
     with sync_env.factory() as session:
         session.add(models.Item(id=1, name="a", blob=b"x"))
