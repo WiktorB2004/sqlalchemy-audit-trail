@@ -20,6 +20,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from sqlalchemy import (
+    Boolean,
     ColumnElement,
     Connection,
     Numeric,
@@ -47,7 +48,7 @@ from audit_trail.diff import ERASED
 from audit_trail.events import AuditSystem
 from audit_trail.integrity import _schema as integrity_schema
 from audit_trail.integrity._commit import ACTOR_FIELDS as _ACTOR_FIELDS
-from audit_trail.integrity._commit import SCRUB_GROUPS
+from audit_trail.integrity._commit import OPTIONAL_SCRUB_GROUPS, SCRUB_GROUPS
 from audit_trail.query import _check_collection, _member_of
 from audit_trail.writer import (
     ENVELOPE_VERSION,
@@ -366,7 +367,7 @@ def scrub(
         scope_ids=scope_ids,
     )
     with _without_jit(connection):
-        erased = _count_stamped(connection, tables.activity, statement)
+        erased = _count_stamped(connection, tables.activity, statement, state=True)
     _write_record(
         connection,
         tables,
@@ -535,10 +536,13 @@ def reapply(
     erased = stripped = cleared = _Changed()
 
     def pending(
-        table: Table, groups: Sequence[str], not_erased: ColumnElement[bool]
+        table: Table,
+        groups: Sequence[str],
+        not_erased: ColumnElement[bool],
+        optional: Sequence[str] = (),
     ) -> ColumnElement[bool]:
         if not uncommitted:
-            return _unstamped(table, groups)
+            return _unstamped(table, groups, optional)
         return and_(table.c[integrity_schema.COMMITMENTS].is_(None), not_erased)
 
     with _without_jit(connection):
@@ -549,9 +553,15 @@ def reapply(
                 update(activity)
                 .where(
                     activity.c.id.in_(sorted(scrub_ids)),
-                    pending(activity, SCRUB_GROUPS, _scrub_pending(activity)),
+                    pending(
+                        activity,
+                        SCRUB_GROUPS,
+                        _scrub_pending(activity),
+                        OPTIONAL_SCRUB_GROUPS,
+                    ),
                 )
                 .values(_erase_values(activity)),
+                state=True,
             )
         if actor_ids:
             stripped = _count_stamped(
@@ -640,14 +650,27 @@ def _transaction_actor_pending(transaction: Table) -> ColumnElement[bool]:
     return or_(*(transaction.c[name].is_not(None) for name in ACTOR_FIELDS))
 
 
-def _unstamped(table: Table, groups: Sequence[str]) -> ColumnElement[bool]:
-    # A row with any of the groups not yet stamped; rows written without
+def _unstamped(
+    table: Table, groups: Sequence[str], optional: Sequence[str] = ()
+) -> ColumnElement[bool]:
+    # A row with any of the groups not yet stamped, or a key of data that an
+    # optional group erases without its stamp; rows written without
     # integrity have no stamps and never get here.
     stamps = table.c[integrity_schema.ERASED]
     return or_(
         stamps.is_(None),
         *(not_(stamps.has_key(group)) for group in groups),
+        *(
+            and_(_has_key(table.c.data, group), not_(_has_key(stamps, group)))
+            for group in optional
+        ),
     )
+
+
+def _has_key(column: ColumnElement[Any], key: str) -> ColumnElement[bool]:
+    """``column ? key``, the key a constant, never a bound value."""
+    name = literal_column(f"'{key}'::text", Text)
+    return column.op("?", return_type=Boolean)(name)
 
 
 def _reason(reason: str | None) -> dict[str, JSONValue]:
@@ -659,7 +682,7 @@ def _erase_values(activity: Table) -> dict[str, Any]:
     return {
         "object_label": null(),
         "data": literal_column(_ERASED_DATA, JSONB),
-        **_seal_erased(activity, SCRUB_GROUPS),
+        **_seal_erased(activity, SCRUB_GROUPS, OPTIONAL_SCRUB_GROUPS),
     }
 
 
@@ -699,7 +722,9 @@ def _all_entries_match(
     return and_(exists().where(of_row), ~exists().where(of_row, outside))
 
 
-def _seal_erased(table: Table, groups: Sequence[str]) -> dict[str, ColumnElement[Any]]:
+def _seal_erased(
+    table: Table, groups: Sequence[str], optional: Sequence[str] = ()
+) -> dict[str, ColumnElement[Any]]:
     """The integrity column updates of a scrub erasing ``groups`` of a row.
 
     Each group's salt is removed from ``seal_salts``, and ``seal_erased`` maps
@@ -709,7 +734,10 @@ def _seal_erased(table: Table, groups: Sequence[str]) -> dict[str, ColumnElement
     would lose the stamp. A row written without integrity (``NULL``
     ``seal_commitments``) has nothing to stamp and is left as it is; a row
     with commitments gets every group of the operation stamped, also one it
-    has no commitment for. Nothing on a table without the integrity columns.
+    has no commitment for. An ``optional`` group (``OPTIONAL_SCRUB_GROUPS``)
+    is stamped only on a row whose ``data`` has its key, as it was before
+    the update: a row without ``data.state`` gets the stamps it got before
+    that group existed. Nothing on a table without the integrity columns.
     """
     if not integrity_schema.has_integrity(table):
         return {}
@@ -719,9 +747,21 @@ def _seal_erased(table: Table, groups: Sequence[str]) -> dict[str, ColumnElement
     for name in names:
         salts = salts.op("-", return_type=JSONB)(name)
     xid = func.pg_current_xact_id().cast(Text)
-    stamps = func.jsonb_build_object(
+    stamps: ColumnElement[Any] = func.jsonb_build_object(
         *(item for name in names for item in (name, xid)), type_=JSONB
     )
+    for group in optional:
+        name = literal_column(f"'{group}'::text", Text)
+        salts = salts.op("-", return_type=JSONB)(name)
+        stamps = stamps.op("||", return_type=JSONB)(
+            case(
+                (
+                    _has_key(table.c.data, group),
+                    func.jsonb_build_object(name, xid, type_=JSONB),
+                ),
+                else_=literal_column("'{}'::jsonb"),
+            )
+        )
     erased = func.coalesce(
         table.c[integrity_schema.ERASED], literal_column("'{}'::jsonb"), type_=JSONB
     )
@@ -761,6 +801,8 @@ class _Changed(NamedTuple):
     Attributes:
         rows: The rows it changed.
         stamped: Those of them it stamped: the rows with commitments.
+        stamped_state: Those of them it stamped ``state`` on: the rows with
+            commitments and a ``data.state``.
         uncommitted: ``[id, xid]`` of the others, by ``id``; ``xid`` is
             ``None`` for a row written before the column existed.
     """
@@ -768,9 +810,12 @@ class _Changed(NamedTuple):
     rows: int = 0
     stamped: int = 0
     uncommitted: tuple[JSONValue, ...] = ()
+    stamped_state: int = 0
 
 
-def _count_stamped(connection: Connection, table: Table, statement: Update) -> _Changed:
+def _count_stamped(
+    connection: Connection, table: Table, statement: Update, *, state: bool = False
+) -> _Changed:
     """Run a scrub ``UPDATE``; the rows it changed, and those it stamped.
 
     Without the integrity columns it runs as it is, and only the rows are
@@ -780,12 +825,19 @@ def _count_stamped(connection: Connection, table: Table, statement: Update) -> _
     erasure journal the ``id`` and ``xid`` of the others to erase them
     again after a restore. The list is built in the database and read back
     as text, so the ids are exact.
+
+    With ``state``, for a scrub of activity rows, the rows stamped with
+    ``state`` are counted too: those with commitments whose ``data`` has
+    the key, which the scrub keeps.
     """
     if not integrity_schema.has_integrity(table):
         return _Changed(connection.execute(statement).rowcount)
     sealed = table.c[integrity_schema.COMMITMENTS].is_not(None).label("sealed")
     xid = cast(cast(table.c[integrity_schema.XID], Text), Numeric).label("row_xid")
-    changed = statement.returning(sealed, table.c.id, xid).cte("changed")
+    has_state = (_has_key(table.c.data, "state") if state else false()).label(
+        "has_state"
+    )
+    changed = statement.returning(sealed, table.c.id, xid, has_state).cte("changed")
     pair = func.jsonb_build_array(changed.c.id, changed.c.row_xid, type_=JSONB)
     listed = func.jsonb_agg(aggregate_order_by(pair, changed.c.id), type_=JSONB)
     counts = connection.execute(
@@ -793,10 +845,11 @@ def _count_stamped(connection: Connection, table: Table, statement: Update) -> _
             func.count(),
             func.count().filter(changed.c.sealed),
             cast(listed.filter(not_(changed.c.sealed)), Text),
+            func.count().filter(and_(changed.c.sealed, changed.c.has_state)),
         )
     ).one()
     uncommitted = () if counts[2] is None else tuple(json.loads(counts[2]))
-    return _Changed(int(counts[0]), int(counts[1]), uncommitted)
+    return _Changed(int(counts[0]), int(counts[1]), uncommitted, int(counts[3]))
 
 
 def _stamped_counts(tables: AuditTables, **changed: _Changed) -> dict[str, JSONValue]:
@@ -808,13 +861,19 @@ def _stamped_counts(tables: AuditTables, **changed: _Changed) -> dict[str, JSONV
     ``transaction_rows`` count. Those rows are listed in ``uncommitted``,
     ``{"activity": [[id, xid], ...], "transaction": [...]}``, for the
     erasure journal: only the tables that have some, and the key only when
-    there are any.
+    there are any. ``stamped_state_rows`` is the number of activity rows
+    the scrub stamped ``state`` on, only when there are any: a record
+    without it accounts for none, as every record written before the
+    group existed.
     """
     if not integrity_schema.has_integrity(tables.activity):
         return {}
     keys: dict[str, JSONValue] = {
         f"stamped_{name}": value.stamped for name, value in changed.items()
     }
+    state = sum(value.stamped_state for value in changed.values())
+    if state:
+        keys["stamped_state_rows"] = state
     uncommitted: dict[str, JSONValue] = {
         name.removesuffix("_rows"): list(value.uncommitted)
         for name, value in changed.items()

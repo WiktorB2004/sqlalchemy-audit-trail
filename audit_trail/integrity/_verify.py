@@ -647,10 +647,11 @@ def is_erased(table: str, group: str, row: Mapping[str, Any]) -> bool:
     """Whether a group of a row is in the form a scrub leaves.
 
     The structural mirror of the scrub ``UPDATE`` statements: keys of
-    ``changes`` and ``payload`` kept, a JSON null stays null, array elements
-    erased one by one, a ``NULL`` label, the context keys absent, and the
-    actor columns ``NULL``. A ``changes`` or ``payload`` key that is absent
-    stays absent.
+    ``changes``, ``payload`` and ``state`` kept, a JSON null stays null,
+    array elements of ``changes`` erased one by one, a value of ``payload``
+    or ``state`` erased whole, a ``NULL`` label, the context keys absent, and
+    the actor columns ``NULL``. A ``changes``, ``payload`` or ``state`` key
+    that is absent stays absent.
     """
     if table == TRANSACTION:
         return all(row.get(name) is None for name in ACTOR_FIELDS)
@@ -671,7 +672,7 @@ def is_erased(table: str, group: str, row: Mapping[str, Any]) -> bool:
     value = data[group]
     if group == "changes" and isinstance(value, dict):
         return all(_is_erased_change(v) for v in value.values())
-    if group == "payload" and isinstance(value, dict):
+    if group in ("payload", "state") and isinstance(value, dict):
         return all(_is_erased_scalar(v) for v in value.values())
     return bool(value == ERASED_VALUE)
 
@@ -725,6 +726,16 @@ def check_groups(table: str, row: Mapping[str, Any]) -> list[GroupCheck]:
     names = TRANSACTION_GROUPS if table == TRANSACTION else ACTIVITY_GROUPS
     checks: list[GroupCheck] = []
     for group in names:
+        if group == "state" and _holds_null(row, group):
+            # A writer stores an object or leaves the key out, and a scrub
+            # erases a null to the mark: this null was put there, and a null
+            # group is committed to nothing.
+            checks.append(
+                GroupCheck(
+                    group, FailureKind.COMMITMENT_MISMATCH, False, "stored as null"
+                )
+            )
+            continue
         checks.append(
             _check_group(table, row, group, groups[group], commitments, salts, stamps)
         )
@@ -734,6 +745,12 @@ def check_groups(table: str, row: Mapping[str, Any]) -> list[GroupCheck]:
             GroupCheck(group, FailureKind.COMMITMENT_MISMATCH, False, "unknown group")
         )
     return checks
+
+
+def _holds_null(row: Mapping[str, Any], group: str) -> bool:
+    """Whether ``data`` has ``group`` stored as JSON null."""
+    data = row.get("data")
+    return isinstance(data, Mapping) and group in data and data[group] is None
 
 
 def _check_group(
@@ -2687,9 +2704,15 @@ def _record_counts(payload: object) -> dict[tuple[str, str], int] | None:
 
     if operation == "scrub":
         activity = count("activity_rows")
-        if activity is None:
+        # Absent on a scrub that stamped no state, and on every record
+        # written before the group existed.
+        state = payload.get("stamped_state_rows", 0)
+        if activity is None or not (is_int(state) and state >= 0):
             return None
-        return {(ACTIVITY, group): activity for group in SCRUB_GROUPS}
+        counts = {(ACTIVITY, group): activity for group in SCRUB_GROUPS}
+        if state:
+            counts[(ACTIVITY, "state")] = state
+        return counts
     if operation == "scrub_actor":
         activity, transaction = count("activity_rows"), count("transaction_rows")
         if activity is None or transaction is None:

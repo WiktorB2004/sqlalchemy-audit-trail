@@ -142,8 +142,11 @@ Each part of a row that a scrub may erase is a **group**, with a salted commitme
 | `label` | `audit_activity` | the `object_label` column |
 | `changes` | `audit_activity` | `data.changes` |
 | `payload` | `audit_activity` | `data.payload` |
+| `state` | `audit_activity` | `data.state` |
 | `actor` | `audit_activity` | an object of the keys `actor_label`, `remote_addr`, `user_agent` and `meta` of `data.context` |
 | `actor` | `audit_transaction` | an object of the columns `actor_label`, `remote_addr`, `user_agent` and `meta` |
+
+The groups of an `audit_activity` row are, in order, `label`, `changes`, `payload`, `state` and `actor`; those of an `audit_transaction` row are `actor`. `state` is the row a model with `record_state` stores; a row without `data.state` has no `state` group, and its commitments are what they were before the group existed. A writer MUST NOT store `data.state` as `null`, and a scrub never leaves it `null`; a verifier MUST fail a sealed row whose `data` has the key `state` with the value `null` (`COMMITMENT_MISMATCH` for the `state` group), since no commitment covers it.
 
 A group is present when its value is not `null`. An `actor` object holds only the fields whose value is not `null`, and the `actor` group is present when it holds at least one. If `data.context` is missing or not an object, the activity `actor` group is not present.
 
@@ -185,7 +188,7 @@ Column values are converted to JSON values:
 - `seal_commitments` and every `jsonb` value are their JSON values.
 - Every other column is a string.
 
-Of `data`, the leaf keeps every key except `changes` and `payload`. If `data.context` is an object, the leaf keeps it without its `actor_label`, `remote_addr`, `user_agent` and `meta` keys, even when nothing is left in it.
+Of `data`, the leaf keeps every key except `changes`, `payload` and `state`. If `data.context` is an object, the leaf keeps it without its `actor_label`, `remote_addr`, `user_agent` and `meta` keys, even when nothing is left in it.
 
 ```text
 leaf = SHA-256(0x00 || "sqlalchemy-audit-trail/leaf/v1" || canonical(leaf row))
@@ -263,7 +266,7 @@ The form is an object with exactly these members:
   - `erased_at`: the `created_at` of its `audit.scrubbed` record, a timestamp as in leaf rows;
   - `severity`: that record's severity;
   - `reasons`: the reason codes, sorted;
-  - `rows`: the rows it stamped, sorted by `table` and then `id`, each an object with exactly `table` (`activity` or `transaction`), `id`, `xid`, `groups` (sorted), `seq` (the seal block holding the row, or `null`) and `leaf` (the row's [leaf hash](#leaf-hash) in base64);
+  - `rows`: the rows it stamped, sorted by `table` and then `id`, each an object with exactly `table` (`activity` or `transaction`), `id`, `xid`, `groups` (sorted: for an activity row `actor`, or `changes`, `label` and `payload`, with `state` too for a row that had `data.state`, or `actor` with those), `seq` (the seal block holding the row, or `null`) and `leaf` (the row's [leaf hash](#leaf-hash) in base64);
   - `uncommitted`, in version 2 only: the rows it erased that carry no commitments, sorted by `table` and then `id`, each an object with exactly `table`, `id`, `xid` (`null` for a row older than the `xid` column) and `groups` (sorted).
 
 Version 1 is the form 0.5.0 writes; later releases write version 2 and read both. A row of `uncommitted` has no commitment and no leaf, so nothing in the chain attests it: the journal names it by `id` and `xid` only.

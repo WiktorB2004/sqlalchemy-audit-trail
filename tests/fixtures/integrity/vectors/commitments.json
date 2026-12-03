@@ -33,5 +33,12 @@
     "value": "\"Doc One\"",
     "canonical": "\"Doc One\"",
     "commitment": "9345cf758b04cacafc815a1d0b7ddbddc98c130bd6fd35727c77b288bcf7287b"
+  },
+  {
+    "group": "state",
+    "salt": "0f0e0d0c0b0a09080706050403020100",
+    "value": "{\"title\": \"Doc One\", \"tags\": [3, 1], \"price\": 12.50, \"owner\": null}",
+    "canonical": "{\"owner\":null,\"price\":12.5,\"tags\":[3,1],\"title\":\"Doc One\"}",
+    "commitment": "639dff7261764251507fa0c2fe3fd54659e5a04f663de4d987a900b8277c45e0"
   }
 ]

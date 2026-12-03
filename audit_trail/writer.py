@@ -365,7 +365,12 @@ def activity_rows(
         }
         row: dict[str, object] = dict(values)
         if sealed:
-            groups = activity_groups(entry["object_label"], entry["data"])
+            data = entry["data"]
+            if "state" in data and data["state"] is None:
+                # A null group is not committed, so a scrub could not be
+                # told from a write: the state is an object or absent.
+                raise ValueError("data.state is never null")
+            groups = activity_groups(entry["object_label"], data)
             row.update(seal_columns(groups))
         rows.append(row)
     return rows

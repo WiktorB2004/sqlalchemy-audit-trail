@@ -48,6 +48,7 @@ from audit_trail.integrity import (
     reapply_erasures,
     record_checkpoint,
 )
+from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._checkpoint import HEADER, HEADER_V2
 from audit_trail.integrity._ed25519 import Ed25519Signer, Ed25519Verifier
 from audit_trail.integrity._journal import ErasureJournal, stamped_rows
@@ -780,6 +781,18 @@ def test_the_reason_is_stored_in_the_scrub_record(env: Env, models: Models) -> N
     ]
     assert payloads[0]["reason"] == "retention"
     assert "reason" not in payloads[1]
+
+
+def test_a_scrub_record_is_what_0_7_wrote(env: Env, models: Models) -> None:
+    # The bytes 0.7.0 stores for this scrub: a scrub of rows without a state
+    # adds no key to its record.
+    env.trail.scrub("Doc", object_id_for(models.Doc, 1), reason="legal_request")
+    (record,) = [r for r in env.activities() if r["verb"] == "audit.scrubbed"]
+    assert canonical(record["data"]["payload"]) == (
+        b'{"activity_rows":3,"include_targets":true,"object_id":"1",'
+        b'"object_type":"Doc","operation":"scrub","reason":"legal_request",'
+        b'"scope_ids":null,"since":null,"stamped_activity_rows":3}'
+    )
 
 
 # -- async -----------------------------------------------------------------------

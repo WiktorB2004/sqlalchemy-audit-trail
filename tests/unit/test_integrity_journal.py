@@ -232,13 +232,31 @@ def test_rows_must_name_the_stated_blocks() -> None:
         ("activity", ("changes", "label")),
         ("activity", ()),
         ("activity", ("salt",)),
+        ("activity", ("state",)),
+        ("activity", ("changes", "label", "state")),
+        ("activity", ("actor", "state")),
         ("transaction", ("label",)),
+        ("transaction", ("state",)),
         ("other", ("actor",)),
     ],
 )
 def test_a_row_must_be_one_a_scrub_erases(table: str, groups: tuple[str, ...]) -> None:
     with pytest.raises(ValueError, match="groups a scrub erases"):
         ErasedRow(table, 1, 1, groups, None, LEAF)
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        ("changes", "label", "payload"),
+        ("changes", "label", "payload", "state"),
+        ("actor", "changes", "label", "payload", "state"),
+        ("actor",),
+    ],
+)
+def test_the_scrub_groups_with_or_without_state(groups: tuple[str, ...]) -> None:
+    row = ErasedRow("activity", 1, 1, tuple(reversed(groups)), None, LEAF)
+    assert row.groups == tuple(sorted(groups))
 
 
 # -- the version 2 statement -------------------------------------------------------

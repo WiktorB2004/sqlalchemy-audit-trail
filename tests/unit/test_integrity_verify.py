@@ -49,6 +49,7 @@ from audit_trail.integrity._verify import (
     Status,
     StoredBlock,
     Verifier,
+    check_groups,
     check_scope,
     is_erased,
     stream_retention,
@@ -791,6 +792,11 @@ ERASED_FORMS: list[tuple[str, dict[str, Any], bool]] = [
     ("changes", {}, True),
     ("payload", {"payload": {"a": ERASED, "b": None}}, True),
     ("payload", {"payload": {"a": {"nested": ERASED}}}, False),
+    ("state", {"state": {"a": ERASED, "tags": ERASED, "b": None}}, True),
+    ("state", {"state": {"tags": [ERASED]}}, False),
+    ("state", {"state": {"a": "x"}}, False),
+    ("state", {"state": ERASED}, True),
+    ("state", {}, True),
     ("actor", {"context": {"actor_type": "user"}}, True),
     ("actor", {"context": {"remote_addr": None}}, False),
 ]
@@ -801,6 +807,59 @@ def test_the_erased_form_mirrors_the_scrub(
     group: str, data: dict[str, Any], expected: bool
 ) -> None:
     assert is_erased("activity", group, {"data": data}) is expected
+
+
+@pytest.mark.parametrize(
+    ("payload", "counts"),
+    [
+        (
+            {"operation": "scrub", "activity_rows": 2, "stamped_activity_rows": 2},
+            {("activity", g): 2 for g in ("label", "changes", "payload")},
+        ),
+        (
+            {
+                "operation": "scrub",
+                "activity_rows": 3,
+                "stamped_activity_rows": 2,
+                "stamped_state_rows": 1,
+            },
+            {
+                **{("activity", g): 2 for g in ("label", "changes", "payload")},
+                ("activity", "state"): 1,
+            },
+        ),
+        ({"operation": "scrub", "activity_rows": 1, "stamped_state_rows": -1}, None),
+        ({"operation": "scrub", "activity_rows": 1, "stamped_state_rows": "1"}, None),
+    ],
+    ids=["as 0.7 wrote it", "with state", "negative", "not an integer"],
+)
+def test_a_scrub_record_counts_state_stamps_when_it_names_them(
+    payload: dict[str, Any], counts: dict[tuple[str, str], int] | None
+) -> None:
+    from audit_trail.integrity._verify import _record_counts
+
+    assert _record_counts(payload) == counts
+
+
+@pytest.mark.parametrize("stamped", [False, True], ids=["unstamped", "stamped"])
+def test_a_null_state_fails_whatever_the_seal_columns_say(stamped: bool) -> None:
+    # No writer stores it and a scrub erases a null to the mark: it is
+    # committed to nothing, so it fails even without a state commitment.
+    data = {"context": {"actor_type": "user"}, "state": None}
+    row = {
+        "object_label": None,
+        "data": data,
+        **seal_columns(activity_groups(None, {"context": data["context"]})),
+    }
+    if stamped:
+        row["seal_erased"] = {"state": "7"}
+    failed = [c for c in check_groups("activity", row) if c.failure is not None]
+    assert [(c.group, c.failure, c.detail) for c in failed] == [
+        ("state", FailureKind.COMMITMENT_MISMATCH, "stored as null")
+    ]
+    del data["state"]
+    if not stamped:
+        assert all(c.failure is None for c in check_groups("activity", row))
 
 
 def test_the_erased_form_of_label_and_transaction_actor() -> None:

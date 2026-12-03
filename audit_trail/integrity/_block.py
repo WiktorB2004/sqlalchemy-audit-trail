@@ -100,7 +100,7 @@ ACTIVITY_LEAF_COLUMNS: tuple[str, ...] = (
 ``label`` group), ``seal_salts`` and ``seal_erased``. Of ``data`` only the
 part no scrub changes is kept (``clear_data``)."""
 
-ERASABLE_DATA_KEYS: tuple[str, ...] = ("changes", "payload")
+ERASABLE_DATA_KEYS: tuple[str, ...] = ("changes", "payload", "state")
 """Keys of ``data`` that ``scrub`` erases; left out of the leaf."""
 
 
@@ -145,7 +145,7 @@ def activity_leaf_row(row: Mapping[Any, Any]) -> dict[str, object]:
 def clear_data(data: Mapping[str, Any]) -> dict[str, Any]:
     """The part of an activity row's ``data`` that no scrub changes.
 
-    ``changes`` and ``payload`` are left out (``scrub``), and so are the
+    ``changes``, ``payload`` and ``state`` are left out (``scrub``), and so are the
     ``ACTOR_FIELDS`` keys of ``context`` (``scrub_actor``). Every other key
     stays, ``context`` too, even when nothing is left in it.
     """

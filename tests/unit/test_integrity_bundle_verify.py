@@ -29,9 +29,11 @@ from audit_trail.integrity import (
     NoteKind,
     Status,
     VerificationReport,
+    _bundle,
     verify_bundle,
 )
 from audit_trail.integrity._block import genesis_body, parse_body, retire_body
+from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._cli import main
 from audit_trail.integrity._verify import StoredBlock
 from audit_trail.maintenance import KEEP
@@ -553,6 +555,144 @@ def test_the_cli_exits_2_on_a_malformed_bundle(
     keys.write_text(f"{SEALER.vkey}\n")
     assert cli("verify-bundle", bundle, "--keys", keys) == 2
     assert "not a readable bundle" in capsys.readouterr().err
+
+
+# -- bundle version 2: row state -------------------------------------------------
+
+
+def stated_chain() -> support.Chain:
+    """Genesis and one seal block of a transaction and an activity row that
+    has a ``data.state``."""
+    built = support.Chain()
+    built.append("genesis", genesis_body(CHAIN, 100), SEALER)
+    data = {
+        "context": {"actor_type": "user"},
+        "changes": {"t": [1, 2]},
+        "state": {"t": 2, "owner": "ann"},
+    }
+    built.seal(
+        100,
+        110,
+        [support.transaction(1, 101)],
+        [support.activity(1, 101, data)],
+        SEALER,
+    )
+    return built
+
+
+def header_of(data: bytes) -> dict[str, Any]:
+    value: dict[str, Any] = json.loads(
+        zipfile.ZipFile(io.BytesIO(data)).read("header.json")
+    )
+    return value
+
+
+def test_a_version_2_bundle_with_state_verifies() -> None:
+    data = pack(entries(stated_chain(), version=2))
+    assert '"bundle_version":2' in support.manifest_of(data)
+    rows = jsonl(entries(stated_chain())["rows.jsonl"])
+    assert "state" in rows[1]["groups"]
+    assert check(data).status is Status.VALID
+
+
+def test_a_version_1_bundle_with_a_state_group_is_malformed() -> None:
+    with pytest.raises(BundleError, match="a state group in a version 1 bundle"):
+        check(pack(entries(stated_chain())))
+
+
+def test_a_version_1_bundle_with_a_state_null_is_malformed() -> None:
+    rows = jsonl(entries(chain())["rows.jsonl"])
+    rows[1]["nulls"] = ["state"]
+    data = pack(entries(chain(), rows=rows))
+    with pytest.raises(BundleError, match="a state group in a version 1 bundle"):
+        check(data)
+
+
+def test_a_version_2_header_needs_a_version_2_manifest() -> None:
+    found = entries(stated_chain(), version=2)
+    listed = [(n, hashlib.sha256(d).digest(), len(d)) for n, d in found.items()]
+    manifest = _bundle._manifest(CHAIN, listed, None, 1)
+    with pytest.raises(BundleError, match="another bundle version than the header"):
+        check(pack(found, manifest=manifest))
+
+
+@pytest.mark.parametrize(
+    ("changes", "version"),
+    [({"bundle_version": 3}, 3), ({"bundle_version": 2, "stream_type": "ledger"}, 2)],
+    ids=["unknown", "ledger"],
+)
+def test_a_version_the_reader_does_not_know_is_not_supported(
+    changes: dict[str, Any], version: int
+) -> None:
+    data = pack(entries(chain()))
+    header = json.dumps({**header_of(data), **changes}).encode()
+    with pytest.raises(
+        BundleError, match=f"^bundle version {version} is not supported$"
+    ):
+        check(rezip(data, changed={"header.json": header}))
+
+
+@pytest.mark.parametrize(
+    ("value", "stream_type"),
+    [
+        (b"true", "audit"),
+        (b"2.0", "audit"),
+        (b'"2"', "audit"),
+        (b"1.0", "audit"),
+        (b"true", "ledger"),
+    ],
+    ids=["true", "2.0", "text 2", "1.0", "true, ledger"],
+)
+def test_a_version_that_is_not_an_integer_is_not_supported(
+    value: bytes, stream_type: str
+) -> None:
+    # Equal to 1 or 2 in Python, but not an integer version.
+    data = pack(entries(chain()))
+    header = canonical({**header_of(data), "stream_type": stream_type})
+    header = header.replace(b'"bundle_version":1', b'"bundle_version":' + value)
+    with pytest.raises(BundleError, match=r"^bundle version .* is not supported$"):
+        check(rezip(data, changed={"header.json": header}))
+
+
+def test_a_manifest_version_of_true_is_malformed() -> None:
+    found = entries(chain())
+    listed = [(n, hashlib.sha256(d).digest(), len(d)) for n, d in found.items()]
+    manifest = _bundle._manifest(CHAIN, listed, None, True)
+    with pytest.raises(BundleError, match="another bundle version than the header"):
+        check(pack(found, manifest=manifest))
+
+
+def test_a_null_state_in_a_version_2_bundle_fails() -> None:
+    # A row of the bundle with data.state stored as null: no writer stores it
+    # and no scrub leaves it, so it is committed to nothing.
+    # The row has no state commitment, so only this rule catches it.
+    built = chain()
+    rows = jsonl(entries(built)["rows.jsonl"])
+    rows[1]["nulls"] = ["state"]
+    report = check(pack(entries(built, rows=rows, version=2)))
+    (finding,) = report.failures
+    assert finding.kind is FailureKind.COMMITMENT_MISMATCH
+    assert (finding.group, finding.detail) == ("state", "group state: stored as null")
+
+
+def test_a_reader_of_version_1_refuses_a_version_2_bundle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The gate of a reader that knows version 1 only, as 0.7 is: it refuses
+    # the bundle by its version, before it reads a row.
+    from audit_trail.integrity import _bundle_verify
+
+    monkeypatch.setattr(_bundle_verify, "BUNDLE_VERSIONS", (1,))
+    data = pack(entries(stated_chain(), version=2))
+    with pytest.raises(BundleError, match=r"^bundle version 2 is not supported$"):
+        check(data)
+    bundle, keys = tmp_path / "bundle.zip", tmp_path / "keys.txt"
+    bundle.write_bytes(data)
+    keys.write_text(f"{SEALER.vkey}\n")
+    assert cli("verify-bundle", bundle, "--keys", keys) == 2
+    assert "bundle version 2 is not supported" in capsys.readouterr().err
 
 
 def test_bundle_error_names_no_value() -> None:

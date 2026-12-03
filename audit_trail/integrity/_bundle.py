@@ -4,8 +4,14 @@
 without the database: the blocks, every row they seal, the scrub records
 the erasures point to, and the checkpoints and keys that anchor them.
 
-Layout (bundle version 1)
--------------------------
+Layout (bundle versions 1 and 2)
+--------------------------------
+
+A bundle whose activity rows hold no ``data.state`` is version 1, byte for
+byte what 0.7 wrote. One with at least one such row is version 2, with the
+same layout and the ``state`` group and null key below; a reader that
+knows only version 1 refuses it by its version. The export decides with a
+pre-scan of the rows in scope before it writes ``header.json``.
 
 A bundle is a zip file. Every entry below is always present, in this
 order. ``rows.jsonl`` is ordered so that a reader holds one block's segment
@@ -18,18 +24,18 @@ salts and block bodies are standard base64; timestamps are RFC 3339 UTC
 text with six fraction digits and ``Z``.
 
 ``header.json``
-    ``bundle_version``: ``1``. ``stream_type``: what the rows are; ``"audit"``
-    for the audit tables (a future stream type gets a new value, not a new
-    bundle version). ``chain``: the chain id. ``scope``: ``first`` and
-    ``last``, the ``seq`` of the first and last block in scope;
-    ``previous``, the ``seq`` of the block before them (``null`` when
-    ``first`` is the genesis block); ``time``, ``{"start", "end"}`` when the
-    caller gave a time range, else ``null``. ``tables``: the tables whose
+    ``bundle_version``: ``1``, or ``2`` with ``state``. ``stream_type``: what
+    the rows are; ``"audit"`` for the audit tables (a future stream type gets
+    a new value, not a new bundle version). ``chain``: the chain id.
+    ``scope``: ``first`` and ``last``, the ``seq`` of the first and last block
+    in scope; ``previous``, the ``seq`` of the block before them (``null``
+    when ``first`` is the genesis block); ``time``, ``{"start", "end"}`` when
+    the caller gave a time range, else ``null``. ``tables``: the tables whose
     rows are included, sorted (``"activity"``, ``"transaction"``).
     ``created_at``: when the bundle was written. Nothing in the header is
-    hashed into the chain: a time range picks blocks by ``sealed_at``,
-    which no hash covers, so a reader can check that the blocks are one
-    unbroken range of the chain, not that they are the blocks of that time.
+    hashed into the chain: a time range picks blocks by ``sealed_at``, which
+    no hash covers, so a reader can check that the blocks are one unbroken
+    range of the chain, not that they are the blocks of that time.
 
 ``blocks.jsonl``
     Every block from ``previous`` (or ``first``) to ``last``, in ``seq``
@@ -61,11 +67,11 @@ text with six fraction digits and ``Z``.
       ``null`` when the stored row has no canonical encoding (it then
       matches no sealed leaf).
     - ``groups``: each erasable group that holds a value (``label``,
-      ``changes``, ``payload``, ``actor``), as the canonical text its
+      ``changes``, ``payload``, ``state``, ``actor``), as the canonical text its
       commitment hashes; an erased group holds what the scrub left.
       ``null`` when the values have no canonical encoding.
     - ``nulls``: the erasable keys of an activity row's ``data`` stored as
-      JSON null, which no group holds: ``changes``, ``payload``, and
+      JSON null, which no group holds: ``changes``, ``payload``, ``state``, and
       ``context.<field>`` for an ``actor`` field of ``data.context``; sorted
       in that order, ``[]`` for none and for every transaction row. With
       ``groups`` and the leaf they give the erasable parts exactly as
@@ -110,7 +116,7 @@ text with six fraction digits and ``Z``.
 ``manifest.note``
     A C2SP signed note whose text is the line
     ``sqlalchemy-audit-trail/bundle-manifest/v1`` and then one canonical
-    line ``{"bundle_version": 1, "chain": ..., "files": [{"name", "sha256",
+    line ``{"bundle_version": <the header's>, "chain": ..., "files": [{"name", "sha256",
     "size"}, ...]}``: every other entry, in zip order, with the base64
     SHA-256 of its bytes and its size. Signed by the caller's ``Signer``
     when one is given; the text alone otherwise. Host files are covered
@@ -139,6 +145,7 @@ from sqlalchemy import (
     Engine,
     Table,
     bindparam,
+    exists,
     func,
     literal_column,
     select,
@@ -167,6 +174,8 @@ from audit_trail.integrity._bundle_format import (
     RETIRED,
     ROWS,
     SCRUBS,
+    STATE_BUNDLE_VERSION,
+    STATE_GROUP,
     STREAM_TYPE,
 )
 from audit_trail.integrity._canonical import CanonicalEncodingError, canonical
@@ -525,12 +534,18 @@ def _export(conn: Connection, job: _Job, handle: IO[bytes]) -> BundleResult:
     chain = _Chain.read(conn, job.block)
     first, last = chain.resolve(conn, job.block, job.scope)
     previous = first - 1 if first > 1 else None
+    version = (
+        STATE_BUNDLE_VERSION
+        if _holds_state(conn, job, chain, first, last)
+        else BUNDLE_VERSION
+    )
     counts = _Counts()
     key_ids: set[str] = set()
     with zipfile.ZipFile(handle, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         bundle = _Zip(archive)
         with bundle.entry(HEADER) as entry:
-            entry.write(canonical(_header(chain.chain_id, job, first, last, previous)))
+            header = _header(chain.chain_id, job, first, last, previous, version)
+            entry.write(canonical(header))
         partitions: set[str] = set()
         with bundle.entry(BLOCKS) as entry:
             for stored in read_blocks(
@@ -548,7 +563,7 @@ def _export(conn: Connection, job: _Job, handle: IO[bytes]) -> BundleResult:
                     if stored.key_id is not None:
                         key_ids.add(stored.key_id)
         stamps: set[int] = set()
-        reader = _RowReader(conn, job)
+        reader = _RowReader(conn, job, state=version == STATE_BUNDLE_VERSION)
         with bundle.entry(ROWS) as entry:
             for incarnation, seal in chain.seals(first, last):
                 for table_name in job.included:
@@ -572,7 +587,7 @@ def _export(conn: Connection, job: _Job, handle: IO[bytes]) -> BundleResult:
         for name, source in job.host_files:
             with bundle.entry(HOST_PREFIX + name) as entry:
                 _copy(source, entry)
-        manifest = _manifest(chain.chain_id, bundle.listed, job.signer)
+        manifest = _manifest(chain.chain_id, bundle.listed, job.signer, version)
         bundle.raw(MANIFEST, manifest.encode())
     return BundleResult(
         first,
@@ -586,14 +601,56 @@ def _export(conn: Connection, job: _Job, handle: IO[bytes]) -> BundleResult:
     )
 
 
+def _holds_state(
+    conn: Connection, job: _Job, chain: _Chain, first: int, last: int
+) -> bool:
+    """Whether an activity row the seal blocks in scope seal has ``data.state``.
+
+    One ``EXISTS`` per run of seal blocks whose ``xid`` ranges follow each
+    other in one incarnation, with the conditions ``_RowReader.sealed``
+    reads the rows with.
+    """
+    if ACTIVITY not in job.included:
+        return False
+    table = job.tables.activity
+    xid = table.c[_schema.XID]
+    runs: list[tuple[Incarnation, int, int]] = []
+    for incarnation, seal in chain.seals(first, last):
+        if runs and runs[-1][0] is incarnation and runs[-1][2] == seal.xid_from:
+            runs[-1] = (incarnation, runs[-1][1], seal.xid_to)
+        else:
+            runs.append((incarnation, seal.xid_from, seal.xid_to))
+    for incarnation, xid_from, xid_to in runs:
+        conditions: list[Any] = [
+            xid >= bindparam("xid_from", xid_from, type_=Xid8()),
+            xid < bindparam("xid_to", xid_to, type_=Xid8()),
+            table.c.data.has_key(STATE_GROUP),
+        ]
+        for clause in (
+            window_clause(table, incarnation.id_floor, above=True),
+            window_clause(table, incarnation.id_ceiling, above=False),
+        ):
+            if clause is not None:
+                conditions.append(clause)
+        with _pg.read_only(conn):
+            if conn.execute(select(exists().where(*conditions))).scalar_one():
+                return True
+    return False
+
+
 def _header(
-    chain: str, job: _Job, first: int, last: int, previous: int | None
+    chain: str,
+    job: _Job,
+    first: int,
+    last: int,
+    previous: int | None,
+    version: int = BUNDLE_VERSION,
 ) -> dict[str, object]:
     time = None
     if isinstance(job.scope, TimeRange):
         time = {"start": rfc3339(job.scope.start), "end": rfc3339(job.scope.end)}
     return {
-        "bundle_version": BUNDLE_VERSION,
+        "bundle_version": version,
         "stream_type": STREAM_TYPE,
         "chain": chain,
         "scope": {"first": first, "last": last, "previous": previous, "time": time},
@@ -675,11 +732,14 @@ def _copy(source: bytes | str | os.PathLike[str], entry: _Entry) -> None:
 
 
 def _manifest(
-    chain: str, listed: list[tuple[str, bytes, int]], signer: Signer | None
+    chain: str,
+    listed: list[tuple[str, bytes, int]],
+    signer: Signer | None,
+    version: int = BUNDLE_VERSION,
 ) -> str:
     statement = canonical(
         {
-            "bundle_version": BUNDLE_VERSION,
+            "bundle_version": version,
             "chain": chain,
             "files": [
                 {"name": name, "sha256": b64(digest), "size": size}
@@ -758,9 +818,10 @@ class _Chain:
 class _RowReader:
     """Rows of the audit tables as bundle records."""
 
-    def __init__(self, conn: Connection, job: _Job) -> None:
+    def __init__(self, conn: Connection, job: _Job, *, state: bool = False) -> None:
         self._conn = conn
         self._job = job
+        self._state = state
         self._partitions: dict[str, dict[int, str]] = {}
 
     def _table(self, table_name: str) -> Table:
@@ -820,7 +881,11 @@ class _RowReader:
                     else incarnation.seal_of(int(row["xid"]))
                 )
                 yield self._record(
-                    ACTIVITY, table, row, None if seal is None else seal.seq
+                    ACTIVITY,
+                    table,
+                    row,
+                    None if seal is None else seal.seq,
+                    scrub_record=True,
                 )
 
     def _rows(self, table: Table, conditions: list[Any]) -> Iterator[dict[str, Any]]:
@@ -830,12 +895,33 @@ class _RowReader:
         )
 
     def _record(
-        self, table_name: str, table: Table, row: Mapping[str, Any], seq: int | None
+        self,
+        table_name: str,
+        table: Table,
+        row: Mapping[str, Any],
+        seq: int | None,
+        *,
+        scrub_record: bool = False,
     ) -> dict[str, object]:
         if table_name == TRANSACTION:
             stream = TRANSACTION_STREAM
         else:
             stream = activity_stream(row["severity"])
+            data = row.get("data")
+            if not self._state and isinstance(data, Mapping) and STATE_GROUP in data:
+                # A version 1 bundle never holds it. The pre-scan reads the
+                # rows in scope; a scrub record found by a stamp is not one
+                # of them, and no scrub writes a state: that row was changed.
+                if scrub_record:
+                    raise RuntimeError(
+                        f"the audit.scrubbed row {row['id']} holds data.state, "
+                        "which no scrub writes: it was changed after it was "
+                        "written, and a version 1 bundle cannot hold it"
+                    )
+                raise RuntimeError(
+                    "a row with data.state appeared in scope during the export; "
+                    "export again"
+                )
         return {
             "seq": seq,
             "table": table_name,

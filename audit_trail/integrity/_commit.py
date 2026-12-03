@@ -8,12 +8,15 @@ Group     Table       Value
 label     activity    ``object_label``
 changes   activity    ``data.changes``
 payload   activity    ``data.payload``
+state     activity    ``data.state``
 actor     activity    the ``ACTOR_FIELDS`` keys of ``data.context``
 actor     transaction the ``ACTOR_FIELDS`` columns
 ========= =========== ===================================================
 
 A group is present when its value is not null; an ``actor`` group holds only
-its non-null fields and is present when it holds any. For each present group
+its non-null fields and is present when it holds any. ``state`` is present
+only on the rows of a model with ``AuditOptions.record_state``; a row
+without it commits to the other groups exactly as before. For each present group
 a fresh 16-byte salt is drawn, and::
 
     commitment = SHA-256("sqlalchemy-audit-trail/commit/v1" || 0x00
@@ -45,7 +48,7 @@ and keys of ``data.context``, that ``privacy.scrub_actor`` clears.
 Defined here, in a module that imports no SQLAlchemy, so the verifier can
 use it; ``privacy.ACTOR_FIELDS`` is the same tuple."""
 
-ACTIVITY_GROUPS: tuple[str, ...] = ("label", "changes", "payload", "actor")
+ACTIVITY_GROUPS: tuple[str, ...] = ("label", "changes", "payload", "state", "actor")
 """The groups of an ``audit_activity`` row."""
 
 TRANSACTION_GROUPS: tuple[str, ...] = ("actor",)
@@ -54,6 +57,11 @@ TRANSACTION_GROUPS: tuple[str, ...] = ("actor",)
 SCRUB_GROUPS: tuple[str, ...] = ("label", "changes", "payload")
 """The groups ``privacy.scrub`` erases; it stamps all three together, also
 on a row without a label or payload."""
+
+OPTIONAL_SCRUB_GROUPS: tuple[str, ...] = ("state",)
+"""The groups ``privacy.scrub`` also erases, stamped only on a row whose
+``data`` has the key: a row without ``data.state`` gets the stamps it got
+before the group existed."""
 
 SALT_LENGTH = 16
 """Bytes of one salt."""
@@ -177,6 +185,7 @@ def activity_groups(
         "label": object_label,
         "changes": data.get("changes"),
         "payload": data.get("payload"),
+        "state": data.get("state"),
         "actor": actor,
     }
 

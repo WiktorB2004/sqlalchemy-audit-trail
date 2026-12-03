@@ -24,12 +24,13 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard, TypeVar, cast
 
 from audit_trail.integrity._block import TRANSACTION_STREAM, activity_stream
 from audit_trail.integrity._bundle_format import (
     BLOCKS,
     BUNDLE_VERSION,
+    BUNDLE_VERSIONS,
     CHECKPOINTS,
     ENTRIES,
     HEADER,
@@ -41,6 +42,7 @@ from audit_trail.integrity._bundle_format import (
     RETIRED,
     ROWS,
     SCRUBS,
+    STATE_GROUP,
     STREAM_TYPE,
 )
 from audit_trail.integrity._canonical import loads_exact
@@ -193,7 +195,10 @@ def verify_bundle(
         header = _ledger.peek_header(archive)
         if header is not None:
             version = header.get("bundle_version")
-            if version != BUNDLE_VERSION:
+            # Version 2 is an audit bundle with state; every other one is 1.
+            if not _known_version(version) or (
+                version != BUNDLE_VERSION and header.get("stream_type") != STREAM_TYPE
+            ):
                 raise BundleError(f"bundle version {version!r} is not supported")
             if header.get("stream_type") not in (STREAM_TYPE, LEDGER):
                 raise BundleError(
@@ -443,6 +448,12 @@ class _Header:
     last: int
     previous: int | None
     tables: frozenset[str]
+    version: int = BUNDLE_VERSION
+
+    @property
+    def state(self) -> bool:
+        """Whether rows may hold the ``state`` group: version 2 only."""
+        return self.version != BUNDLE_VERSION
 
 
 class _Run:
@@ -518,7 +529,7 @@ class _Run:
 
     def _header(self, value: dict[str, Any]) -> _Header:
         version = value.get("bundle_version")
-        if version != BUNDLE_VERSION:
+        if not _known_version(version):
             raise BundleError(f"bundle version {version!r} is not supported")
         if value.get("stream_type") != STREAM_TYPE:
             raise BundleError(f"{HEADER}: stream_type is not {STREAM_TYPE!r}")
@@ -546,7 +557,7 @@ class _Run:
             or not set(tables) <= {TRANSACTION, ACTIVITY}
         ):
             raise BundleError(f"{HEADER}: tables are not transaction and activity")
-        return _Header(chain, first, last, previous, frozenset(tables))
+        return _Header(chain, first, last, previous, frozenset(tables), version)
 
     def _checkpoints(self) -> Iterator[Checkpoint]:
         """The bundle's checkpoints that a key the verifier knows signed."""
@@ -590,7 +601,7 @@ class _Run:
     def _rows(self, header: _Header) -> Iterator[SealedRow]:
         for number, record in self._reader.lines(ROWS):
             where = _Line(ROWS, number)
-            item, leaf = _row(record, where)
+            item, leaf = _row(record, where, state=header.state)
             if item.table not in header.tables:
                 raise BundleError(f"{where}: a row of a table the bundle leaves out")
             if item.seq is None:
@@ -611,7 +622,7 @@ class _Run:
         """Count the scrub records no row in scope holds."""
         for number, record in self._reader.lines(SCRUBS):
             where = _Line(SCRUBS, number)
-            item, leaf = _row(record, where)
+            item, leaf = _row(record, where, state=header.state)
             if item.table != ACTIVITY or item.row.get("verb") != SCRUBBED_VERB:
                 raise BundleError(f"{where}: not an audit.scrubbed record")
             row_id = int(item.row["id"])
@@ -653,7 +664,7 @@ class _Run:
                 raise BundleError(f"{KEYS}: history: {exc}") from None
 
     def _manifest(self, core: Verifier, header: _Header, data: bytes) -> None:
-        note, files = _read_manifest(data, header.chain)
+        note, files = _read_manifest(data, header.chain, header.version)
         found = {name: self._reader.read[name] for name in self._reader.names}
         listed = [name for name, _digest, _size in files]
         for name, digest, size in files:
@@ -725,8 +736,14 @@ def _unique(checkpoints: Iterable[Checkpoint]) -> list[Checkpoint]:
     return list(seen.values())
 
 
+def _known_version(value: object) -> TypeGuard[int]:
+    """Whether ``value`` is a ``bundle_version`` read here: an integer, not
+    ``true`` or ``2.0``, that is one of ``BUNDLE_VERSIONS``."""
+    return is_int(value) and value in BUNDLE_VERSIONS
+
+
 def _read_manifest(
-    data: bytes, chain: str
+    data: bytes, chain: str, version: int = BUNDLE_VERSION
 ) -> tuple[Note, list[tuple[str, bytes, int]]]:
     try:
         note = parse_note(data.decode())
@@ -736,7 +753,8 @@ def _read_manifest(
     if len(lines) != 2 or lines[0] != MANIFEST_HEADER:
         raise BundleError(f"{MANIFEST}: not a {MANIFEST_HEADER} note")
     statement = _object(lines[1].encode(), MANIFEST)
-    if statement.get("bundle_version") != BUNDLE_VERSION:
+    found = statement.get("bundle_version")
+    if not is_int(found) or found != version:
         raise BundleError(f"{MANIFEST}: another bundle version than the header")
     if statement.get("chain") != chain:
         raise BundleError(f"{MANIFEST}: another chain than the header")
@@ -768,12 +786,16 @@ class _Item:
     unreadable: bool = False
 
 
-def _row(record: Mapping[str, Any], where: object) -> tuple[_Item, str]:
+def _row(
+    record: Mapping[str, Any], where: object, *, state: bool = False
+) -> tuple[_Item, str]:
     """A row of ``rows.jsonl`` or ``scrubs.jsonl``: the row as stored, again.
 
     From the leaf text, the group texts and the nulls, the columns
     ``check_groups`` reads, exactly as the database holds them; and the
     leaf hash, of the leaf text's bytes. Returns the leaf text too.
+    Without ``state`` (a version 1 bundle), a ``state`` group or null key
+    makes the bundle malformed.
     """
     seq = _opt(_int, record, "seq", where)
     table = record.get("table")
@@ -793,6 +815,8 @@ def _row(record: Mapping[str, Any], where: object) -> tuple[_Item, str]:
         raise BundleError(f"{where}: groups is not an object of texts")
     if not isinstance(nulls, list) or not set(nulls) <= _NULLS:
         raise BundleError(f"{where}: nulls is not a list of erasable keys")
+    if not state and (STATE_GROUP in nulls or STATE_GROUP in (groups or {})):
+        raise BundleError(f"{where}: a state group in a version 1 bundle")
     if leaf is None:
         # The export could not encode the row: it matches no sealed leaf.
         row: dict[str, Any] = {"id": row_id, "xid": xid, "seal_commitments": {}}
@@ -861,7 +885,7 @@ def _restore(
     if not isinstance(data, dict):
         raise BundleError(f"{where}: the leaf has no data object")
     row["object_label"] = groups.get("label")
-    for name in ("changes", "payload"):
+    for name in ("changes", "payload", STATE_GROUP):
         if name in groups:
             data[name] = groups[name]
         elif name in nulls:

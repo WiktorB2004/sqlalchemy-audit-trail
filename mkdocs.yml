@@ -53,7 +53,7 @@ nav:
       - Operations: guides/operations.md
   - Specifications:
       - Canonical encoding and hashes: spec/canonical.md
-      - Bundle format v1: spec/bundle-v1.md
+      - Bundle format v1 and v2: spec/bundle-v1.md
       - Ledger format v1: spec/ledger-v1.md
   - Limitations: limitations.md
   - Migrating from sqlalchemy-continuum: migrating-from-continuum.md

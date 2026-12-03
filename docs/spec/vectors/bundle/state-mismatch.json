@@ -1,0 +1,34 @@
+{
+  "description": "Bundle version 2: the state group of the activity row is not the value its commitment was made to.",
+  "bundle": "state-mismatch.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [],
+    "key_history": null,
+    "retention": null,
+    "transaction_retention": null,
+    "system_severity": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "FAILED",
+    "anchor": "UNANCHORED",
+    "verified_to": 3,
+    "failures": [
+      {
+        "kind": "COMMITMENT_MISMATCH",
+        "seq": 2,
+        "table": "activity",
+        "partition": "audit_activity_info_p2026_03",
+        "id": 1,
+        "xid": 101,
+        "group": "state"
+      }
+    ],
+    "notes": []
+  }
+}

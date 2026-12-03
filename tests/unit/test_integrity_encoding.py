@@ -16,7 +16,11 @@ import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
 
-from audit_trail.integrity._block import activity_leaf_row, transaction_leaf_row
+from audit_trail.integrity._block import (
+    activity_leaf_row,
+    clear_data,
+    transaction_leaf_row,
+)
 from audit_trail.integrity._canonical import (
     MAX_DEPTH,
     MAX_INT_DIGITS,
@@ -402,14 +406,28 @@ def test_activity_groups() -> None:
         "label": "Doc",
         "changes": {"a": [1, 2]},
         "payload": None,
+        "state": None,
         "actor": {"actor_label": "Ann"},
     }
     assert activity_groups(None, {"v": 1, "context": {"path": "/x"}}) == {
         "label": None,
         "changes": None,
         "payload": None,
+        "state": None,
         "actor": None,
     }
+
+
+def test_a_row_without_state_commits_as_before() -> None:
+    # The state group is committed only on rows that have data.state, so a
+    # row without it has the commitments and leaf 0.7 gave it.
+    data = {"v": 1, "changes": {"a": [1, 2]}, "context": {"actor_type": "user"}}
+    sealed = seal_columns(activity_groups("Doc", data))
+    assert set(sealed["seal_commitments"]) == {"label", "changes"}
+    with_state = {**data, "state": {"a": 2, "tags": [3]}}
+    sealed = seal_columns(activity_groups("Doc", with_state))
+    assert set(sealed["seal_commitments"]) == {"label", "changes", "state"}
+    assert clear_data(with_state) == clear_data(data)
 
 
 def test_transaction_groups_use_postgres_inet_text() -> None:

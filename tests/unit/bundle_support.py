@@ -247,11 +247,13 @@ def entries(
     tables: Iterable[str] = ("activity", "transaction"),
     key_ids: Iterable[str] | None = None,
     history: Mapping[str, Any] | None = None,
+    version: int = 1,
 ) -> dict[str, bytes]:
     """The entries of a bundle of blocks ``first`` to ``last``, in order.
 
     ``through`` is the last block written to ``blocks.jsonl`` when it is not
     ``last``; ``rows`` defaults to every row the seal blocks in scope seal.
+    ``version`` is the header's ``bundle_version``: 2 for rows with state.
     """
     last = built.head.seq if last is None else last
     through = last if through is None else through
@@ -262,7 +264,7 @@ def entries(
     found: dict[str, bytes] = {
         "header.json": canonical(
             {
-                "bundle_version": 1,
+                "bundle_version": version,
                 "stream_type": "audit",
                 "chain": built.chain,
                 "scope": {
@@ -320,13 +322,20 @@ def pack(
 def manifest_over(
     found: Mapping[str, bytes], signer: Signer | None = None, chain: str = CHAIN
 ) -> str:
-    """The manifest note over the entries, signed by ``signer``."""
+    """The manifest note over the entries, signed by ``signer``, of the
+    header's ``bundle_version``."""
     import hashlib
 
     listed = [
         (name, hashlib.sha256(data).digest(), len(data)) for name, data in found.items()
     ]
-    return _bundle._manifest(chain, listed, signer)
+    try:
+        header = json.loads(found["header.json"])
+    except (KeyError, ValueError):
+        header = None
+    version = header.get("bundle_version") if isinstance(header, dict) else None
+    version = version if version in (1, 2) else 1
+    return _bundle._manifest(chain, listed, signer, version)
 
 
 def manifest_of(data: bytes) -> str:
