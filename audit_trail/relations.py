@@ -195,6 +195,26 @@ def pop_relationship_changes(obj: object) -> dict[str, RelationshipChange]:
     return changes
 
 
+def has_relationship_changes(obj: object) -> bool:
+    """Tell whether ``obj`` has collection changes not yet popped.
+
+    Unlike ``pop_relationship_changes``, counts members that have no primary
+    key yet, so before a flush it may say ``True`` for a change the flush
+    then leaves out; never ``False`` for one it writes.
+
+    Args:
+        obj: A mapped instance.
+
+    Returns:
+        ``True`` when a tracked collection of ``obj`` has an added or removed
+        member.
+    """
+    store: dict[str, _Delta] | None = instance_state(obj).info.get(_INFO_KEY)
+    if not store:
+        return False
+    return any(delta.added or delta.removed for delta in store.values())
+
+
 def discard_relationship_changes(session: Session) -> None:
     """Drop the pending deltas of every object attached to ``session``.
 

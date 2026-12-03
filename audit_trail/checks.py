@@ -21,6 +21,7 @@ from sqlalchemy.ext.mutable import Mutable
 from sqlalchemy.orm import registry
 from sqlalchemy.types import JSON, TypeDecorator
 
+from audit_trail._state import unloadable_collections
 from audit_trail.config import AuditOptions
 from audit_trail.diff import field_policy, options_of
 from audit_trail.mixin import Audited
@@ -38,6 +39,7 @@ IssueCode: TypeAlias = Literal[
     "relationship-both-sides",
     "unknown-relationship",
     "unknown-hidden-field",
+    "state-collection",
 ]
 """What a ``ModelIssue`` is about."""
 
@@ -70,6 +72,7 @@ class ModelIssue:
                 | "relationship-both-sides"
                 | "unknown-relationship"
                 | "unknown-hidden-field"
+                | "state-collection"
             ):
                 return "error"
             case "json-in-place":
@@ -119,6 +122,10 @@ def check_models(
       check ``by_actor_type(..., models=...)`` raises ``ValueError`` for; a
       rule declared on a base class is reported once, on the first model
       it fails for.
+    - ``state-collection`` (error): a model with ``AuditOptions.record_state``
+      tracks a ``write_only`` or ``dynamic`` collection, whose members are
+      never in memory, so its state could not list them. Configuring such
+      a model raises ``ValueError`` once a trail is installed.
 
     Whether a column is ``Mutable`` is found by assigning ``{}`` and ``[]``
     to the attribute of a throwaway instance created without ``__init__``;
@@ -153,6 +160,7 @@ def check_models(
         if issubclass(mapper.class_, Audited):
             issues.extend(_check_columns(mapper, allowed, seen_columns))
     issues.extend(_check_relationships(mappers))
+    issues.extend(_check_state_collections(mappers))
     issues.extend(_check_hidden_fields(mappers))
     issues.sort(key=lambda i: (i.model.__qualname__, i.attribute, i.code))
     return issues
@@ -165,6 +173,22 @@ def _registry_of(base: registry | type[Any]) -> registry:
     if isinstance(reg, registry):
         return reg
     raise TypeError(f"expected a registry or a declarative base, got {base!r}")
+
+
+def _check_state_collections(mappers: list[Mapper[Any]]) -> Iterator[ModelIssue]:
+    for mapper in mappers:
+        if not issubclass(mapper.class_, Audited):
+            continue
+        for key in unloadable_collections(mapper):
+            lazy = mapper.relationships[key].lazy
+            yield ModelIssue(
+                "state-collection",
+                mapper.class_,
+                key,
+                f"record_state cannot list the members of a lazy={lazy!r} "
+                "collection, which are never in memory; track a regular "
+                "collection instead, or drop record_state",
+            )
 
 
 def _check_hidden_fields(mappers: list[Mapper[Any]]) -> Iterator[ModelIssue]:

@@ -63,6 +63,7 @@ from audit_trail._state import (
     entity_state,
     load_for_state,
     records_state,
+    unloadable_collections,
 )
 from audit_trail.context import AuditContext, ContextSnapshot, resolve_context
 from audit_trail.diff import (
@@ -189,14 +190,10 @@ def install(
             factory: no ``sync_session_class`` was given), or an
             ``AuditTrail`` is already installed on it, a base class or a
             subclass of it.
-        AuditOptionError: ``trail`` has ``integrity`` and an ``Audited``
-            model imported so far sets ``record_state``.
+        ValueError: A configured ``Audited`` model sets ``record_state`` and
+            tracks a ``write_only`` or ``dynamic`` collection.
     """
     cls = _session_class(session_factory)
-    if trail.integrity is not None:
-        for model in _subclasses(Audited):
-            if inspect(model, raiseerr=False) is not None:
-                _check_record_state(trail, model)
     other = next(
         (c for c in _installed if issubclass(cls, c) or issubclass(c, cls)), None
     )
@@ -219,14 +216,34 @@ def install(
 
 
 def _check_record_state(trail: AuditTrail, model: type[Any]) -> None:
+    # Checked on every entry: configuration raises only once.
+    if options_of(model).record_state is None:
+        return
     # Integrity hashes every key of data but changes and payload into the
     # row's leaf, so a scrubbed data.state would fail verification.
-    if trail.integrity is not None and options_of(model).record_state is not None:
+    if trail.integrity is not None:
         raise AuditOptionError(
             f"{model.__qualname__}: AuditOptions.record_state needs 0.8.0 "
             "integrity support and cannot be used with AuditTrail(integrity=...) "
             "yet"
         )
+    _check_state_collections(inspect(model))
+
+
+def _check_state_collections(mapper: Mapper[Any]) -> None:
+    # A state that cannot list a collection's members would hold "<unknown>".
+    unloadable = unloadable_collections(mapper)
+    if not unloadable:
+        return
+    name = mapper.class_.__qualname__
+    collections = ", ".join(
+        f"{name}.{key} (lazy={mapper.relationships[key].lazy!r})" for key in unloadable
+    )
+    raise ValueError(
+        f"{name}: AuditOptions.record_state cannot list the members of "
+        f"{collections}: a write_only or dynamic collection never holds them in "
+        "memory. Track a regular collection instead, or drop record_state"
+    )
 
 
 def installed_trail(session: Session) -> AuditTrail | None:
@@ -320,7 +337,9 @@ def _track_model(mapper: Mapper[_A], cls: type[_A]) -> None:
     # Runs inside mapper configuration, for every Audited model in the
     # process: an exception here would leave SQLAlchemy's configuration
     # failed for all models, so a bad name is skipped with a warning and
-    # check_models() reports it as an error.
+    # check_models() reports it as an error. A collection the state cannot
+    # list is refused instead, as the model's states would all be incomplete.
+    _check_state_collections(mapper)
     for name in sorted(options_of(cls).track_relationships):
         prop = mapper.relationships.get(name)
         if prop is None or not prop.uselist:
@@ -405,6 +424,9 @@ class _Listener:
         context: ContextSnapshot,
     ) -> Entry | None:
         trail = self.trail
+        # Every entry of a model with record_state, with a state or not, so
+        # an "on_delete" model fails on its first write, not its first delete.
+        _check_record_state(trail, type(obj))
         changes: dict[str, FieldChange] = {}
         changes.update(
             entity_changes(
@@ -429,7 +451,6 @@ class _Listener:
             return None
         data: ActivityData = {"v": ENVELOPE_VERSION, "changes": changes}
         if records_state(type(obj), kind):
-            _check_record_state(trail, type(obj))
             data["state"] = entity_state(
                 obj,
                 kind,

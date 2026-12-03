@@ -15,11 +15,13 @@ tracked collections of the instances whose entries will carry a state.
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Collection, Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import inspect
-from sqlalchemy.orm.attributes import instance_state
+from sqlalchemy import inspect, select, tuple_
+from sqlalchemy.orm import aliased, mapperlib
+from sqlalchemy.orm.attributes import instance_state, set_committed_value
 
 from audit_trail.config import RecordState
 from audit_trail.diff import (
@@ -33,9 +35,11 @@ from audit_trail.diff import (
     state_object_id,
 )
 from audit_trail.mixin import Audited
+from audit_trail.relations import has_relationship_changes
 
 if TYPE_CHECKING:
-    from sqlalchemy.orm import InstanceState, Session
+    from sqlalchemy.orm import InstanceState, InstrumentedAttribute, Mapper, Session
+    from sqlalchemy.sql import ColumnElement
 
     from audit_trail.diff import ChangeKind
     from audit_trail.serialization import JSONValue, KeyRing
@@ -66,18 +70,22 @@ def records_state(model: type[Any], kind: ChangeKind) -> bool:
 def load_for_state(session: Session) -> None:
     """Load what the states of this flush's entries need.
 
-    Called from ``before_flush``, where loading may still run SQL. For each
-    instance whose entry will carry a state: the unloaded audited columns of
-    an instance being updated or deleted, in one ``SELECT``, and its unloaded
-    tracked collections (for a new instance without SQL). Loading leaves
-    attribute history and the tracked changes alone. Instances without
-    unsaved changes are skipped, as their flush writes no entry.
+    Called from ``before_flush``, where loading may still run SQL. For the
+    instances being deleted, and the ones being updated that will get an
+    entry, whose entries carry a state: their unloaded audited columns, in
+    one ``SELECT ... WHERE pk IN (...)`` per mapper, and their unloaded
+    tracked collections, in one ``SELECT`` per mapper and relationship over
+    the parents' ids. The values are set as committed ones, so pending
+    changes, attribute history and the tracked changes stay as they are; a
+    collection's pending backref changes are applied on top of the loaded
+    members, as a lazy load does. A new instance needs nothing: its
+    unloaded collections are empty.
 
     Args:
         session: The session about to flush.
     """
+    by_mapper: dict[Mapper[Any], list[InstanceState[Any]]] = {}
     batches: tuple[tuple[ChangeKind, Iterable[object]], ...] = (
-        ("created", session.new),
         ("updated", session.dirty),
         ("deleted", session.deleted),
     )
@@ -85,40 +93,160 @@ def load_for_state(session: Session) -> None:
         for obj in list(objects):
             if not isinstance(obj, Audited) or not records_state(type(obj), kind):
                 continue
-            if kind == "updated" and not session.is_modified(obj):
+            state = instance_state(obj)
+            if state.key is None:
                 continue
-            _load(session, obj, kind)
+            if kind == "updated" and not _may_write_update(state):
+                continue
+            if kind == "deleted":
+                # The flush of a delete loads expired columns itself, not the
+                # ones never loaded (deferred). Replaced on every flush, so a
+                # failed one leaves nothing stale.
+                state.info[LOADED_INFO_KEY] = frozenset(
+                    _unloaded_columns(state)
+                ).difference(state.expired_attributes)
+            by_mapper.setdefault(state.mapper, []).append(state)
+    for mapper, states in by_mapper.items():
+        _load_columns(session, mapper, states)
+        for key in _tracked(mapper):
+            # An unloadable one fails the entry in after_flush.
+            if mapper.relationships[key].lazy not in UNLOADABLE_LAZY:
+                _load_collection(session, mapper, key, states)
 
 
-def _load(session: Session, obj: object, kind: ChangeKind) -> None:
-    state = instance_state(obj)
+def _may_write_update(state: InstanceState[Any]) -> bool:
+    # Whether the flush may write an `entity.updated` entry for the instance:
+    # an audited column with history, unless both values are known and equal,
+    # or a tracked collection change. Never False when an entry is written;
+    # columns the UPDATE sets on its own only come next to such a change.
+    for spec in _audited_columns(state.mapper):
+        history = state.attrs[spec.key].history
+        if not history.added and not history.deleted:
+            continue
+        if not history.added or not history.deleted:
+            return True
+        if not spec.column.type.compare_values(history.deleted[0], history.added[0]):
+            return True
+    return has_relationship_changes(state.obj())
+
+
+def _unloaded_columns(state: InstanceState[Any]) -> list[str]:
     unloaded = state.unloaded
-    if kind != "created":
-        columns = [
-            spec.key for spec in _audited_columns(state.mapper) if spec.key in unloaded
-        ]
-        if kind == "deleted":
-            # The flush of a delete loads expired columns itself, not the
-            # ones never loaded (deferred). Replaced on every flush, so a
-            # failed one leaves nothing stale.
-            state.info[LOADED_INFO_KEY] = frozenset(columns).difference(
-                state.expired_attributes
-            )
-        if columns:
-            session.refresh(obj, attribute_names=columns)
-    for key in _tracked(state):
-        if key in state.unloaded:
-            getattr(obj, key)
+    return [spec.key for spec in _audited_columns(state.mapper) if spec.key in unloaded]
 
 
-def _tracked(state: InstanceState[Any]) -> Iterator[str]:
+# Parents per SELECT: keeps the bound parameters of a large flush well under
+# the driver limits.
+_CHUNK = 500
+
+
+def _chunks(states: list[InstanceState[Any]]) -> Iterator[list[InstanceState[Any]]]:
+    for start in range(0, len(states), _CHUNK):
+        yield states[start : start + _CHUNK]
+
+
+def _identity_filter(
+    pk: list[InstrumentedAttribute[Any]], states: list[InstanceState[Any]]
+) -> ColumnElement[bool]:
+    # The rows of `states`, by the primary key of their identity.
+    identities = [state.key[1] for state in states if state.key is not None]
+    if len(pk) == 1:
+        return pk[0].in_([identity[0] for identity in identities])
+    return tuple_(*pk).in_(identities)
+
+
+def _primary_key(entity: Any, mapper: Mapper[Any]) -> list[InstrumentedAttribute[Any]]:
+    # The attributes of the mapper's primary key on `entity`, in its order.
+    return [
+        getattr(entity, mapper.get_property_by_column(column).key)
+        for column in mapper.primary_key
+    ]
+
+
+def _load_columns(
+    session: Session, mapper: Mapper[Any], states: list[InstanceState[Any]]
+) -> None:
+    # Unloaded columns have no pending change, so setting the loaded value as
+    # the committed one changes nothing else.
+    wanted = {state: _unloaded_columns(state) for state in states}
+    targets = [state for state in states if wanted[state]]
+    keys = sorted({key for state in targets for key in wanted[state]})
+    if not keys:
+        return
+    pk = _primary_key(mapper.class_, mapper)
+    columns = [getattr(mapper.class_, key) for key in keys]
+    for chunk in _chunks(targets):
+        by_identity = {state.key[1]: state for state in chunk if state.key is not None}
+        rows = session.execute(select(*pk, *columns).where(_identity_filter(pk, chunk)))
+        for row in rows:
+            state = by_identity.get(tuple(row[: len(pk)]))
+            if state is None:
+                continue
+            values = dict(zip(keys, row[len(pk) :], strict=True))
+            obj = state.obj()
+            for key in wanted[state]:
+                set_committed_value(obj, key, values[key])
+
+
+def _load_collection(
+    session: Session, mapper: Mapper[Any], key: str, states: list[InstanceState[Any]]
+) -> None:
+    # The members of every parent's collection in one SELECT, joined from an
+    # alias of the parent so a self-referential relationship works and the
+    # relationship's order_by applies to the members as written.
+    targets = [state for state in states if key not in state.dict]
+    if not targets:
+        return
+    prop = mapper.relationships[key]
+    parent = aliased(mapper.class_)
+    pk = _primary_key(parent, mapper)
+    statement = select(*pk, prop.entity).join(getattr(parent, key))
+    if prop.order_by:
+        statement = statement.order_by(*prop.order_by)
+    for chunk in _chunks(targets):
+        members: dict[Any, list[object]] = {
+            state.key[1]: [] for state in chunk if state.key is not None
+        }
+        rows = session.execute(statement.where(_identity_filter(pk, chunk)))
+        for row in rows:
+            members[tuple(row[: len(pk)])].append(row[len(pk)])
+        for state in chunk:
+            if state.key is not None:
+                set_committed_value(state.obj(), key, members[state.key[1]])
+
+
+def _tracked(mapper: Mapper[Any]) -> Iterator[str]:
     # The tracked collections, as check_models validates them; a bad name is
     # left out, as the listener leaves it untracked.
-    relationships = state.mapper.relationships
-    for key in sorted(options_of(state.class_).track_relationships):
+    relationships = mapper.relationships
+    for key in sorted(options_of(mapper.class_).track_relationships):
         prop = relationships.get(key)
         if prop is not None and prop.uselist:
             yield key
+
+
+UNLOADABLE_LAZY = frozenset({"write_only", "dynamic"})
+"""``lazy`` strategies of collections that never hold their members in
+memory, so the state cannot list them."""
+
+
+def unloadable_collections(mapper: Mapper[Any]) -> list[str]:
+    """Return the tracked collections a state of the model cannot list.
+
+    Args:
+        mapper: The mapper of an ``Audited`` model.
+
+    Returns:
+        The keys of the ``write_only`` and ``dynamic`` collections the model
+        tracks when it sets ``record_state``; empty otherwise.
+    """
+    if options_of(mapper.class_).record_state is None:
+        return []
+    return [
+        key
+        for key in _tracked(mapper)
+        if mapper.relationships[key].lazy in UNLOADABLE_LAZY
+    ]
 
 
 def entity_state(
@@ -174,11 +302,10 @@ def entity_state(
         ):
             value = None  # as entity_changes renders a column never set
         result[spec.key] = _render(value, spec.policy, keys, json_encoder)
-    for key in _tracked(state):
+    for key in _tracked(state.mapper):
         members = state.dict.get(key, _MISSING)
         if members is _MISSING:
-            # load_for_state initializes a new instance's collections; one it
-            # did not is empty, as nothing was ever added to it.
+            # A new instance's collection that was never touched is empty.
             result[key] = [] if kind == "created" else UNKNOWN
             continue
         ids: list[JSONValue] = []
@@ -196,11 +323,24 @@ def _member_ids(members: Any) -> Iterator[str]:
             yield object_id
 
 
-def modes_of(object_type: str) -> set[RecordState | None]:
+# The total number of mappers the modes were read from (-1: not read yet)
+# and the modes per object type, replaced together.
+_modes: tuple[int, dict[str, frozenset[RecordState | None]]] = (-1, {})
+_modes_lock = threading.Lock()
+
+
+def _mapper_count() -> int:
+    # Every registry of the process (private in SQLAlchemy 2.0 and 2.1).
+    return sum(len(reg.mappers) for reg in mapperlib._all_registries())
+
+
+def modes_of(object_type: str) -> frozenset[RecordState | None]:
     """Return the ``record_state`` of the models writing ``object_type``.
 
     Looks at every mapped ``Audited`` class imported in the process whose
-    entries are written with that ``object_type``.
+    entries are written with that ``object_type``: a trail is not given its
+    models. The result is read once and read again when a mapper is added,
+    as ``by_actor_type`` reads the model rules.
 
     Args:
         object_type: An ``object_type``.
@@ -209,13 +349,21 @@ def modes_of(object_type: str) -> set[RecordState | None]:
         The modes, one per distinct setting; empty when no such model is
         imported.
     """
-    modes: set[RecordState | None] = set()
-    pending: list[type[Any]] = list(Audited.__subclasses__())
-    while pending:
-        cls = pending.pop()
-        pending.extend(cls.__subclasses__())
-        if inspect(cls, raiseerr=False) is None:
-            continue  # a mixin or an abstract base, not a model
-        if object_type_for(cls) == object_type:
-            modes.add(options_of(cls).record_state)
-    return modes
+    global _modes
+    count, by_type = _modes
+    if count != _mapper_count():
+        # Imported here: the listener imports this module.
+        from audit_trail.listener import _subclasses
+
+        with _modes_lock:
+            count = _mapper_count()
+            found: dict[str, set[RecordState | None]] = {}
+            for cls in _subclasses(Audited):
+                if inspect(cls, raiseerr=False) is None:
+                    continue  # a mixin or an abstract base, not a model
+                found.setdefault(object_type_for(cls), set()).add(
+                    options_of(cls).record_state
+                )
+            by_type = {key: frozenset(modes) for key, modes in found.items()}
+            _modes = (count, by_type)
+    return by_type.get(object_type, frozenset())

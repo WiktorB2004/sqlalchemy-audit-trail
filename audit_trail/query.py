@@ -1241,9 +1241,10 @@ class AuditQuery:
 
         Whether the model records its state is read from the mapped
         ``Audited`` classes imported in the process whose entries have this
-        ``object_type``. When none is imported, the entry decides: one
-        without a state raises, as it does when it was written before the
-        option was set.
+        ``object_type`` (a trail is not given its models), on the first call
+        and again when a mapper is added. When none is imported, the entry
+        decides: one without a state raises, as it does when it was written
+        before the option was set.
 
         Args:
             session: The session to query with.

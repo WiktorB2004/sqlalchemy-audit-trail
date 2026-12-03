@@ -19,16 +19,18 @@ from sqlalchemy.orm import (
     sessionmaker,
 )
 
-from audit_trail import Audited, AuditOptions, TypeRule, Visibility
+from audit_trail import Audited, AuditOptions, AuditTrail, TypeRule, Visibility
+from audit_trail.checks import check_models
 from audit_trail.diff import AuditOptionError
 from audit_trail.integrity import Integrity
 from tests.db.listener_support import (
     SESSION_KINDS,
     Env,
     SessionKind,
-    create_trail,
+    Sev,
     each_session_kind,
     make_env,
+    record_statements,
     session_kind,
 )
 
@@ -45,6 +47,8 @@ class Models:
     Dog: Any
     Shape: Any
     Circle: Any
+    Parent: Any
+    Kid: Any
 
 
 @pytest.fixture
@@ -77,7 +81,7 @@ def models(engine: Engine, schema: str) -> Iterator[Models]:
         blob: Mapped[bytes | None] = mapped_column(info={"audit": "exclude"})
         body: Mapped[str | None] = mapped_column(deferred=True)
         tags: Mapped[list[Tag]] = relationship(
-            secondary=tags_table("rs_item_tags", "rs_item")
+            secondary=tags_table("rs_item_tags", "rs_item"), lazy="raise"
         )
 
         __audit__ = AuditOptions(
@@ -138,14 +142,41 @@ def models(engine: Engine, schema: str) -> Iterator[Models]:
 
         __mapper_args__ = {"polymorphic_identity": "circle"}  # noqa: RUF012
 
+    class RsParent(Base, Audited):
+        __tablename__ = "rs_parent"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        name: Mapped[str]
+        note: Mapped[str | None] = mapped_column(deferred=True)
+        kids: Mapped[list[RsKid]] = relationship(
+            back_populates="parent",
+            cascade="all, delete-orphan",
+            order_by="RsKid.id",
+        )
+
+        __audit__ = AuditOptions(track_relationships={"kids"}, record_state="always")
+
+    class RsKid(Base, Audited):
+        __tablename__ = "rs_kid"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        parent_id: Mapped[int] = mapped_column(ForeignKey("rs_parent.id"))
+        body: Mapped[str | None] = mapped_column(deferred=True)
+        parent: Mapped[RsParent] = relationship(back_populates="kids")
+        tags: Mapped[list[Tag]] = relationship(
+            secondary=tags_table("rs_kid_tags", "rs_kid"), lazy="raise"
+        )
+
+        __audit__ = AuditOptions(track_relationships={"tags"}, record_state="on_delete")
+
     Base.metadata.create_all(engine)
-    yield Models(Tag, Item, Gone, Plain, RsAnimal, RsDog, RsShape, RsCircle)
-    forget_record_state(Item, Gone, RsAnimal, RsShape)
+    yield Models(
+        Tag, Item, Gone, Plain, RsAnimal, RsDog, RsShape, RsCircle, RsParent, RsKid
+    )
+    forget_record_state(Item, Gone, RsAnimal, RsShape, RsParent, RsKid)
 
 
 def forget_record_state(*models: Any) -> None:
-    # The classes outlive the test, and installing a trail with integrity
-    # refuses every imported model with record_state.
+    # The classes outlive the test, and state_at refuses an object_type when
+    # an imported model of it does not use "always".
     for model in models:
         model.__audit__ = AuditOptions()
 
@@ -307,32 +338,186 @@ def test_single_table_inheritance(sync_env: Env, models: Models) -> None:
     }
 
 
-def test_integrity_refuses_record_state(engine: Engine, schema: str) -> None:
-    trail = create_trail(engine, schema, integrity=Integrity())
-    factory = sessionmaker(engine)
-    trail.install(factory)
+def test_a_raise_collection_is_loaded(sync_env: Env, models: Models) -> None:
+    with sync_env.factory() as session:
+        tag = models.Tag(id=1)
+        item = models.Item(name="a", tags=[tag])
+        session.add_all([tag, item])
+        session.commit()
+        item_id = item.id
+    with sync_env.factory() as session:
+        item = session.get_one(models.Item, item_id)  # tags: lazy="raise"
+        item.name = "b"
+        session.commit()
 
+    _, updated = rows_of(sync_env, "RsItem")
+    assert updated["data"]["changes"] == {"name": ["a", "b"]}
+    assert updated["data"]["state"]["tags"] == ["1"]
+
+
+@each_session_kind
+def test_loading_keeps_pending_changes(env: Env, models: Models) -> None:
+    with env.factory() as session:
+        session.add_all(
+            [
+                models.Parent(id=1, name="p", note="n1", kids=[models.Kid(id=1)]),
+                models.Parent(id=2, name="q", note="n2", kids=[models.Kid(id=2)]),
+            ]
+        )
+        session.commit()
+    with (
+        env.factory(autoflush=False) as session,
+        record_statements(env.engine) as log,
+    ):
+        p = session.get_one(models.Parent, 1)
+        q = session.get_one(models.Parent, 2)
+        p.name = "p2"
+        q.name = "q2"
+        q.note = "q-note"  # a pending value of a column the batch loads for p
+        # A pending backref append to p.kids, which is not loaded.
+        session.add(models.Kid(id=3, parent=p))
+        assert "kids" not in p.__dict__
+        log.recording = True
+        session.flush()
+        log.recording = False
+        assert q.note == "q-note"
+        assert [kid.id for kid in p.kids] == [1, 3]
+        session.commit()
+    selects = [sql for sql in log.statements if sql.lstrip().startswith("SELECT")]
+    # p's note, then the kids of p and q.
+    assert len(selects) == 2
+
+    states = {
+        row["object_id"]: row["data"]["state"]
+        for row in rows_of(env, "RsParent")
+        if row["verb"] == "entity.updated"
+    }
+    assert states == {
+        "1": {"id": 1, "name": "p2", "note": "n1", "kids": ["1", "3"]},
+        "2": {"id": 2, "name": "q2", "note": "q-note", "kids": ["2"]},
+    }
+    with env.factory() as session:
+        assert session.get_one(models.Parent, 2).note == "q-note"
+
+
+def test_a_cascade_loads_in_one_select_per_mapper_and_relationship(
+    sync_env: Env, models: Models
+) -> None:
+    with sync_env.factory() as session:
+        tags = [models.Tag(id=1), models.Tag(id=2)]
+        kids = [
+            models.Kid(id=i, body=f"b{i}", tags=tags[: i % 3]) for i in range(1, 21)
+        ]
+        session.add_all([*tags, models.Parent(id=1, name="p", note="n", kids=kids)])
+        session.commit()
+    with sync_env.factory() as session, record_statements(sync_env.engine) as log:
+        parent = session.get_one(models.Parent, 1)
+        session.delete(parent)  # loads the kids to cascade
+        log.recording = True
+        session.flush()
+        log.recording = False
+        session.commit()
+    selects = [sql for sql in log.statements if sql.lstrip().startswith("SELECT")]
+    # The parent's note, the kids' bodies, the kids' tags.
+    assert len(selects) == 3
+
+    deleted = {
+        row["object_id"]: row["data"]
+        for row in rows_of(sync_env, "RsKid")
+        if row["verb"] == "entity.deleted"
+    }
+    assert len(deleted) == 20
+    assert deleted["5"]["state"] == {
+        "id": 5,
+        "parent_id": 1,
+        "body": "b5",
+        "tags": ["1", "2"],
+    }
+    assert deleted["3"]["state"]["tags"] == []
+    assert deleted["5"]["changes"]["body"] == ["<unknown>", None]
+    (parent_deleted,) = [
+        row for row in rows_of(sync_env, "RsParent") if row["verb"] == "entity.deleted"
+    ]
+    assert parent_deleted["data"]["state"]["note"] == "n"
+
+
+def test_no_entry_loads_nothing(sync_env: Env, models: Models) -> None:
+    with sync_env.factory() as session:
+        session.add(models.Item(id=1, name="a", blob=b"x"))
+        session.commit()
+    with sync_env.factory() as session, record_statements(sync_env.engine) as log:
+        item = session.get_one(models.Item, 1)
+        item.blob = b"y"  # an excluded column: no entry
+        log.recording = True
+        session.commit()
+        log.recording = False
+    assert not [sql for sql in log.statements if sql.lstrip().startswith("SELECT")]
+    assert len(rows_of(sync_env, "RsItem")) == 1
+
+
+@pytest.mark.parametrize("lazy", ["write_only", "dynamic"])
+def test_an_unloadable_collection_is_refused(
+    engine: Engine, schema: str, sync_env: Env, lazy: str
+) -> None:
     class Base(DeclarativeBase):
         metadata = MetaData(schema=schema)
 
-    class Later(Base, Audited):
-        __tablename__ = "rs_later"
+    class Owner(Base, Audited):
+        __tablename__ = "rs_owner"
         id: Mapped[int] = mapped_column(primary_key=True)
+        pets: Mapped[list[Pet]] = relationship(lazy=lazy)  # type: ignore[arg-type]
 
-        __audit__ = AuditOptions(record_state="always")
+        __audit__ = AuditOptions(track_relationships={"pets"}, record_state="on_delete")
+
+    class Pet(Base):
+        __tablename__ = "rs_pet"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        owner_id: Mapped[int] = mapped_column(ForeignKey("rs_owner.id"))
+
+    Base.metadata.create_all(engine)
+    refused = f"Owner.pets \\(lazy='{lazy}'\\)"
+    try:
+        with pytest.raises(ValueError, match=refused):
+            Base.registry.configure()
+        # SQLAlchemy raises once; then check_models reports it, and every
+        # flush of the model raises.
+        (issue,) = [i for i in check_models(Base) if i.code == "state-collection"]
+        assert (issue.model, issue.attribute, issue.level) == (Owner, "pets", "error")
+        with sync_env.factory() as session:
+            session.add(Owner(id=1))
+            with pytest.raises(ValueError, match=refused):
+                session.flush()
+    finally:
+        Owner.__audit__ = AuditOptions()
+        Base.registry.dispose()
+
+
+def test_integrity_refuses_record_state_of_its_own_writes(
+    engine: Engine, schema: str, sync_env: Env, models: Models
+) -> None:
+    # Another trail with integrity, on its own session class: the trail
+    # without integrity (sync_env) keeps working.
+    trail = AuditTrail(
+        engine, schema=schema, severities=Sev, events=[], integrity=Integrity()
+    )
+    sealed: type[Session] = type("SealedSession", (Session,), {})
+    factory = sessionmaker(engine, class_=sealed)
+    trail.install(factory)
 
     refused = "needs 0.8.0 integrity support"
-    try:
-        # A model imported after install is refused when it is written.
-        Base.metadata.create_all(engine)
-        with factory() as session:
-            session.add(Later(id=1))
-            with pytest.raises(AuditOptionError, match=refused):
-                session.flush()
+    with factory() as session:
+        session.add(models.Gone(name="g"))  # "on_delete": refused on create too
         with pytest.raises(AuditOptionError, match=refused):
-            trail.install(type("RefusedSession", (Session,), {}))
-    finally:
-        forget_record_state(Later)
+            session.flush()
+    with factory() as session:
+        session.add(models.Plain(name="p"))
+        session.flush()  # no record_state
+        session.rollback()
+    with sync_env.factory() as session:
+        session.add(models.Item(name="a"))
+        session.commit()
+    (created,) = rows_of(sync_env, "RsItem")
+    assert created["data"]["state"]["name"] == "a"
 
 
 # Reading: masking, compaction, scrub

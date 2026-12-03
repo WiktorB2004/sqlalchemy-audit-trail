@@ -30,6 +30,7 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from audit_trail import Audited, AuditEvent, AuditOptions, AuditTrail, event, listener
 from audit_trail import events as events_module
+from audit_trail._state import modes_of
 from audit_trail.config import DURABLE_POOL_SIZE, DURABLE_POOL_TIMEOUT
 from audit_trail.context import bind, context, current_context, set_actor
 from audit_trail.diff import options_of
@@ -142,6 +143,30 @@ def test_record_state_is_checked_and_inherited() -> None:
         pass
 
     assert options_of(Child).record_state == "always"
+
+
+def test_modes_of_is_read_again_when_a_mapper_is_added() -> None:
+    class Base(DeclarativeBase):
+        pass
+
+    class Kept(Base, Audited):
+        __tablename__ = "modes_kept"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        __audit__ = AuditOptions(object_type="ModesKept", record_state="always")
+
+    try:
+        assert modes_of("ModesKept") == {"always"}
+        Kept.__audit__ = AuditOptions(object_type="ModesKept")
+        assert modes_of("ModesKept") == {"always"}  # cached
+
+        class Added(Base):
+            __tablename__ = "modes_added"
+            id: Mapped[int] = mapped_column(primary_key=True)
+
+        assert modes_of("ModesKept") == {None}
+        assert modes_of("NoSuchType") == set()
+    finally:
+        Base.registry.dispose()
 
 
 def test_context_helpers_are_exposed(engine: Engine) -> None:
