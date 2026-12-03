@@ -156,7 +156,7 @@ The library writes one row per object and flush, so one transaction can hold sev
 - an object created and deleted in the same transaction never existed outside it and is hidden;
 - deleting and re-inserting the same id becomes one `entity.updated`;
 - relationship changes merge net;
-- the merged entry keeps the newest `data["state"]` (see [row state](models.md#row-state)).
+- the merged entry keeps the newest `data["state"]`, or `data["state_missing"]` when the newest row has that instead (see [row state](models.md#row-state)).
 
 Rows of one object with different `actor_id`s are not merged. Pass `compact=False` for the rows as written.
 

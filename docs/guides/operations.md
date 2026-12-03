@@ -84,7 +84,7 @@ With [tamper evidence](integrity.md) on, three more jobs run, each under its own
 The library logs on `audit_trail` and its child loggers. Alert on errors from:
 
 - `audit_trail.writer`: audit entries that were not written, for example because a partition was missing (with `on_error="log"`, the business transaction went on without them);
-- `audit_trail.listener`: warnings about bulk `UPDATE`/`DELETE` statements that bypassed the audit trail;
+- `audit_trail.listener`: warnings about bulk `UPDATE`/`DELETE` statements that bypassed the audit trail, and about entries written without a [row state](models.md#row-state) because the row was already gone;
 - `audit_trail.diff`: `label`, `scope` or `target` options that read attributes that were not loaded.
 
 ## Shutdown

@@ -13,6 +13,12 @@ the member ids of the unloaded tracked collections of the instances whose
 entries will carry a state. Columns are set as committed values; member ids
 are kept next to the instance (``MEMBERS_INFO_KEY``), never in the
 collection, so the flush does what it would do without the option.
+
+An instance whose row is gone when ``load_for_state`` reads it (deleted by
+SQL earlier in the transaction, or by another transaction) cannot have a
+complete state. With ``raise_gone`` the flush fails with
+``ObjectDeletedError``; without, the instance is marked (``GONE_INFO_KEY``)
+and its entry carries ``data.state_missing`` instead of a state.
 """
 
 from __future__ import annotations
@@ -65,6 +71,14 @@ MEMBERS_INFO_KEY = "audit_trail.state_members"
 """``InstanceState.info`` key: ``{collection key: Members}`` for the tracked
 collections ``load_for_state`` found unloaded, read by ``entity_state``."""
 
+GONE_INFO_KEY = "audit_trail.state_gone"
+"""``InstanceState.info`` key: set when ``load_for_state`` found the
+instance's row gone and did not raise; its entry gets no ``data.state``."""
+
+STATE_MISSING_ROW_GONE = "row_gone"
+"""``data.state_missing`` of an entry whose row was gone when its state was
+to be loaded."""
+
 State = dict[str, "JSONValue"]
 """``{attribute key: value}``: a column's value or a collection's member ids."""
 
@@ -84,7 +98,9 @@ def records_state(model: type[Any], kind: ChangeKind) -> bool:
     return mode == "always" or (mode == "on_delete" and kind == "deleted")
 
 
-def load_for_state(session: Session, flush_context: UOWTransaction) -> None:
+def load_for_state(
+    session: Session, flush_context: UOWTransaction, *, raise_gone: bool
+) -> None:
     """Load what the states of this flush's entries need.
 
     Called from ``before_flush``, where loading may still run SQL. For the
@@ -104,14 +120,19 @@ def load_for_state(session: Session, flush_context: UOWTransaction) -> None:
     this; they are loaded the same way by the first ``before_delete`` of an
     ``Audited`` instance in the flush, before any of its rows is deleted.
 
+    An instance whose row is gone gets ``GONE_INFO_KEY`` unless
+    ``raise_gone``; the other instances are loaded as if it were not there.
+
     Args:
         session: The session about to flush.
         flush_context: The flush's unit of work.
+        raise_gone: Raise for a row that is gone (``on_error="raise"``)
+            instead of marking its instance.
 
     Raises:
-        ObjectDeletedError: The row of an instance whose state needs loading
-            is gone (deleted by SQL in the same transaction, say), so its
-            state cannot be complete.
+        ObjectDeletedError: With ``raise_gone``, the row of an instance whose
+            state needs loading is gone (deleted by SQL in the same
+            transaction, say), so its state cannot be complete.
     """
     states: list[tuple[ChangeKind, InstanceState[Any]]] = []
     for obj in list(session.dirty):
@@ -120,13 +141,14 @@ def load_for_state(session: Session, flush_context: UOWTransaction) -> None:
             states.append(("updated", state))
     deleted = {instance_state(obj) for obj in session.deleted}
     states.extend(("deleted", state) for state in deleted)
-    _load(session, states)
-    session.info[_ORPHANS_KEY] = (flush_context, deleted)
+    _load(session, states, raise_gone)
+    session.info[_ORPHANS_KEY] = (flush_context, deleted, raise_gone)
 
 
 _ORPHANS_KEY = "audit_trail.state_orphans"
-"""``Session.info`` key: the flush's unit of work and the instances
-``load_for_state`` saw deleted, until the orphans are loaded."""
+"""``Session.info`` key: the flush's unit of work, the instances
+``load_for_state`` saw deleted and its ``raise_gone``, until the orphans are
+loaded."""
 
 
 def _load_orphans(mapper: Mapper[Any], connection: Any, target: object) -> None:
@@ -136,13 +158,13 @@ def _load_orphans(mapper: Mapper[Any], connection: Any, target: object) -> None:
     pending = None if session is None else session.info.pop(_ORPHANS_KEY, None)
     if session is None or pending is None:
         return
-    flush_context, seen = pending
+    flush_context, seen, raise_gone = pending
     orphans = [
         state
         for state, (isdelete, _listonly) in list(flush_context.states.items())
         if isdelete and state not in seen
     ]
-    _load(session, [("deleted", state) for state in orphans])
+    _load(session, [("deleted", state) for state in orphans], raise_gone)
 
 
 def discard_orphans(session: Session) -> None:
@@ -159,7 +181,9 @@ def _needs_state(obj: object, kind: ChangeKind) -> bool:
 
 
 def _load(
-    session: Session, states: list[tuple[ChangeKind, InstanceState[Any]]]
+    session: Session,
+    states: list[tuple[ChangeKind, InstanceState[Any]]],
+    raise_gone: bool,
 ) -> None:
     by_mapper: dict[Mapper[Any], list[InstanceState[Any]]] = {}
     for kind, state in states:
@@ -174,13 +198,29 @@ def _load(
                 _unloaded_columns(state)
             ).difference(state.expired_attributes)
         state.info[MEMBERS_INFO_KEY] = {}
+        state.info.pop(GONE_INFO_KEY, None)
         by_mapper.setdefault(state.mapper, []).append(state)
     for mapper, group in by_mapper.items():
-        _load_columns(session, mapper, group)
+        gone = _gone_rows(_load_columns(session, mapper, group), raise_gone)
         for key in _tracked(mapper):
             # An unloadable one fails the entry in after_flush.
             if mapper.relationships[key].lazy not in UNLOADABLE_LAZY:
-                _load_members(session, mapper, key, group)
+                left = [state for state in group if state not in gone]
+                found = _load_members(session, mapper, key, left)
+                gone.update(_gone_rows(found, raise_gone))
+
+
+def _gone_rows(
+    states: list[InstanceState[Any]], raise_gone: bool
+) -> set[InstanceState[Any]]:
+    # The instances whose row is gone: raised for, or marked and returned.
+    for state in states:
+        if raise_gone:
+            raise _gone(state)
+        state.info[GONE_INFO_KEY] = True
+        # Members read before the row was found gone are not a state.
+        state.info[MEMBERS_INFO_KEY] = {}
+    return set(states)
 
 
 event.listen(Audited, "before_delete", _load_orphans, propagate=True)
@@ -246,14 +286,16 @@ def _primary_key(entity: Any, mapper: Mapper[Any]) -> list[InstrumentedAttribute
 
 def _load_columns(
     session: Session, mapper: Mapper[Any], states: list[InstanceState[Any]]
-) -> None:
+) -> list[InstanceState[Any]]:
     # Unloaded columns have no pending change, so setting the loaded value as
-    # the committed one changes nothing else.
+    # the committed one changes nothing else. Returns the states whose row
+    # is gone.
     wanted = {state: _unloaded_columns(state) for state in states}
     targets = [state for state in states if wanted[state]]
     keys = sorted({key for state in targets for key in wanted[state]})
+    gone: list[InstanceState[Any]] = []
     if not keys:
-        return
+        return gone
     pk = _primary_key(mapper.class_, mapper)
     columns = [getattr(mapper.class_, key) for key in keys]
     for chunk in _chunks(targets):
@@ -267,8 +309,8 @@ def _load_columns(
             obj = state.obj()
             for key in wanted[state]:
                 set_committed_value(obj, key, values[key])
-        for state in by_identity.values():
-            raise _gone(state)
+        gone.extend(by_identity.values())
+    return gone
 
 
 Members = tuple[list[str], tuple[object, ...], tuple[object, ...]]
@@ -278,13 +320,15 @@ members its pending changes add and remove."""
 
 def _load_members(
     session: Session, mapper: Mapper[Any], key: str, states: list[InstanceState[Any]]
-) -> None:
+) -> list[InstanceState[Any]]:
     # The member ids of every parent's collection in one SELECT, outer
     # joined from an alias of the parent: a self-referential relationship
-    # works, and a parent without members still has a row.
+    # works, and a parent without members still has a row. Returns the
+    # states whose row is gone.
     targets = [state for state in states if key not in state.dict]
+    gone: list[InstanceState[Any]] = []
     if not targets:
-        return
+        return gone
     prop = mapper.relationships[key]
     parent = aliased(mapper.class_)
     pk = _primary_key(parent, mapper)
@@ -303,7 +347,8 @@ def _load_members(
                 ids.append(_format_identity(member))
         for identity, state in by_identity.items():
             if identity not in members:
-                raise _gone(state)
+                gone.append(state)
+                continue
             history = attributes.get_history(
                 state.obj(),
                 key,
@@ -315,6 +360,7 @@ def _load_members(
                 tuple(history.added),
                 tuple(history.deleted),
             )
+    return gone
 
 
 def _tracked(mapper: Mapper[Any]) -> Iterator[str]:

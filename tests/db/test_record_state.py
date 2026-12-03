@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import timedelta
@@ -18,6 +19,7 @@ from sqlalchemy import (
     func,
     select,
 )
+from sqlalchemy.exc import SAWarning
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -25,7 +27,7 @@ from sqlalchemy.orm import (
     mapped_column,
     relationship,
 )
-from sqlalchemy.orm.exc import ObjectDeletedError
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 
 from audit_trail import Audited, AuditOptions, TypeRule, Visibility
 from audit_trail.checks import check_models
@@ -686,27 +688,188 @@ def test_loading_batches_500_rows(sync_env: Env, models: Models) -> None:
     assert states["501"] == {"id": 501, "name": "g", "body": "b501", "tags": ["1"]}
 
 
-@pytest.mark.parametrize("loaded", [False, True], ids=["columns", "collection"])
-def test_a_row_gone_before_loading_fails_the_flush(
-    sync_env: Env, models: Models, loaded: bool
+def delete_by_sql(session: Any, model: Any, object_id: int) -> None:
+    table = model.__table__
+    session.connection().execute(table.delete().where(table.c.id == object_id))
+
+
+def deletes_fewer_rows() -> Any:
+    # The flush's DELETE of a gone row matches nothing, as without the option.
+    return pytest.warns(SAWarning, match="expected to delete")
+
+
+UNLOADED = ["deferred", "expired", "collection"]
+"""What the state of a ``Gone`` loads: its deferred ``body`` (and the tags),
+its ``name`` expired on its own (and the tags), or only the tags."""
+
+
+def unload(session: Any, objs: list[Any], unloaded: str) -> None:
+    for obj in objs:
+        if unloaded != "deferred":
+            assert obj.body is not None
+        if unloaded == "expired":
+            session.expire(obj, ["name"])
+
+
+def count_rows(env: Env, model: Any) -> int:
+    with env.engine.connect() as conn:
+        return conn.scalar(select(func.count()).select_from(model.__table__)) or 0
+
+
+@pytest.mark.parametrize("unloaded", UNLOADED)
+def test_a_row_gone_before_loading_fails_the_flush_with_on_error_raise(
+    engine: Engine, schema: str, models: Models, unloaded: str
 ) -> None:
-    with sync_env.factory() as session:
+    env = make_env(engine, schema, on_error="raise")
+    with env.factory() as session:
         session.add(models.Gone(id=1, name="g", body="b"))
         session.commit()
-    with sync_env.factory() as session:
+    with env.factory() as session:
         gone = session.get_one(models.Gone, 1)
-        if loaded:
-            assert gone.body == "b"  # only the tags need loading
-        table = models.Gone.__table__
-        session.connection().execute(table.delete().where(table.c.id == 1))
+        unload(session, [gone], unloaded)
+        delete_by_sql(session, models.Gone, 1)
         session.delete(gone)
         with pytest.raises(ObjectDeletedError, match="Gone 1: the row is gone"):
             session.flush()
         session.rollback()
 
-    assert [row["verb"] for row in rows_of(sync_env, "RsGone")] == ["entity.created"]
-    with sync_env.engine.connect() as conn:
-        assert conn.scalar(select(func.count()).select_from(table)) == 1
+    assert [row["verb"] for row in rows_of(env, "RsGone")] == ["entity.created"]
+    assert count_rows(env, models.Gone) == 1
+
+
+@pytest.mark.parametrize("unloaded", UNLOADED)
+def test_a_row_gone_before_loading_writes_no_state_with_on_error_log(
+    sync_env: Env, models: Models, unloaded: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    with sync_env.factory() as session:
+        tag = models.Tag(id=1)
+        session.add_all(
+            [
+                tag,
+                models.Gone(id=1, name="g", body="b"),
+                models.Gone(id=2, name="h", body="c", tags=[tag]),
+            ]
+        )
+        session.commit()
+    with (
+        sync_env.factory() as session,
+        caplog.at_level(logging.WARNING, logger="audit_trail.listener"),
+    ):
+        gone = session.get_one(models.Gone, 1)
+        kept = session.get_one(models.Gone, 2)
+        unload(session, [gone, kept], unloaded)
+        delete_by_sql(session, models.Gone, 1)
+        session.delete(gone)
+        session.delete(kept)
+        with deletes_fewer_rows():
+            session.commit()
+
+    deleted = {
+        row["object_id"]: row["data"]
+        for row in rows_of(sync_env, "RsGone")
+        if row["verb"] == "entity.deleted"
+    }
+    # No state, never a partial one, and the reason instead; the diff is the
+    # one written without record_state.
+    assert "state" not in deleted["1"]
+    assert deleted["1"]["state_missing"] == "row_gone"
+    assert deleted["1"]["changes"]["id"] == [1, None]
+    # The other object of the flush keeps its full state.
+    assert deleted["2"]["state"] == {"id": 2, "name": "h", "body": "c", "tags": ["1"]}
+    assert "state_missing" not in deleted["2"]
+    (record,) = [r for r in caplog.records if "the row is gone" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert record.name == "audit_trail.listener"
+    assert "Gone 1: " in record.getMessage()
+    assert count_rows(sync_env, models.Gone) == 0
+
+    # The marker is not personal data: scrub() keeps it.
+    sync_env.trail.scrub("RsGone", "1")
+    (scrubbed,) = [
+        row["data"]
+        for row in rows_of(sync_env, "RsGone")
+        if row["verb"] == "entity.deleted" and row["object_id"] == "1"
+    ]
+    assert scrubbed["state_missing"] == "row_gone"
+    assert scrubbed["changes"]["name"] == ["[erased]", None]
+
+
+def test_an_orphan_whose_row_is_gone_writes_no_state(
+    sync_env: Env, models: Models
+) -> None:
+    with sync_env.factory() as session:
+        kids = [models.Kid(id=1), models.Kid(id=2)]
+        session.add(models.Parent(id=1, name="p", kids=kids))
+        session.commit()
+    with sync_env.factory() as session:
+        parent = session.get_one(models.Parent, 1)
+        assert len(parent.kids) == 2
+        delete_by_sql(session, models.Kid, 1)
+        parent.kids.clear()  # both are orphans; kid 1's row is gone
+        with deletes_fewer_rows():
+            session.commit()
+
+    deleted = {
+        row["object_id"]: row["data"]
+        for row in rows_of(sync_env, "RsKid")
+        if row["verb"] == "entity.deleted"
+    }
+    assert deleted["1"]["state_missing"] == "row_gone"
+    assert "state" not in deleted["1"]
+    assert deleted["2"]["state"] == {"id": 2, "parent_id": 1, "body": None, "tags": []}
+
+
+def test_state_at_after_a_delete_without_a_state(sync_env: Env, models: Models) -> None:
+    with sync_env.factory() as session:
+        session.add(models.Item(id=1, name="a", body="b"))
+        session.commit()
+    with sync_env.factory() as session:
+        item = session.get_one(models.Item, 1)
+        delete_by_sql(session, models.Item, 1)
+        session.delete(item)
+        with deletes_fewer_rows():
+            session.commit()
+
+    _, deleted = rows_of(sync_env, "RsItem")
+    assert deleted["data"]["state_missing"] == "row_gone"
+    with sync_env.factory() as session:
+        query = sync_env.trail.query
+        assert query.state_at(session, "RsItem", "1", deleted["created_at"]) is None
+
+
+def test_an_update_of_a_gone_row_still_fails_in_sqlalchemy(
+    sync_env: Env, models: Models
+) -> None:
+    with sync_env.factory() as session:
+        session.add(models.Item(id=1, name="a", body="b"))
+        session.commit()
+    with sync_env.factory() as session:
+        item = session.get_one(models.Item, 1)
+        delete_by_sql(session, models.Item, 1)
+        item.name = "b"
+        with pytest.raises(StaleDataError):
+            session.flush()
+        session.rollback()
+    assert [row["verb"] for row in rows_of(sync_env, "RsItem")] == ["entity.created"]
+
+
+@pytest.mark.parametrize("model", ["Plain", "Gone"])
+def test_an_object_expired_by_commit_fails_in_sqlalchemy(
+    sync_env: Env, models: Models, model: str
+) -> None:
+    # Plain SQLAlchemy raises for an expired object whose row is gone, with
+    # record_state or without it: the option adds nothing here.
+    cls = getattr(models, model)
+    with sync_env.factory() as session:
+        obj = cls(id=1, name="x")
+        session.add(obj)
+        session.commit()  # expires obj
+        delete_by_sql(session, cls, 1)
+        session.delete(obj)
+        with pytest.raises(ObjectDeletedError) as raised:
+            session.flush()
+        assert "record_state" not in str(raised.value)
+        session.rollback()
 
 
 def test_no_entry_loads_nothing(sync_env: Env, models: Models) -> None:

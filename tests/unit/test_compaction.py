@@ -452,3 +452,29 @@ def test_merged_row_takes_no_older_state() -> None:
     (merged,) = compact_rows([first, row(2, UPDATED, {"a": [1, 2]})])
 
     assert "state" not in merged["data"]
+
+
+def with_state_missing(entry: ActivityRow) -> ActivityRow:
+    entry["data"]["state_missing"] = "row_gone"
+    return entry
+
+
+def test_merged_row_keeps_the_marker_of_a_missing_last_state() -> None:
+    first = with_state(row(1, UPDATED, {"a": [0, 1]}), {"a": 1})
+    last = with_state_missing(row(2, DELETED, {"a": [1, None]}))
+
+    (merged,) = compact_rows([first, last])
+
+    assert merged["verb"] == DELETED
+    assert merged["data"]["state_missing"] == "row_gone"
+    assert "state" not in merged["data"]
+
+
+def test_a_newer_state_drops_an_older_marker() -> None:
+    first = with_state_missing(row(1, UPDATED, {"a": [0, 1]}))
+    last = with_state(row(2, UPDATED, {"a": [1, 2]}), {"a": 2})
+
+    (merged,) = compact_rows([first, last])
+
+    assert merged["data"]["state"] == {"a": 2}
+    assert "state_missing" not in merged["data"]

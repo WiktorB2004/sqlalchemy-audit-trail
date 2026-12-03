@@ -59,8 +59,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from audit_trail._compaction import ActivityData, FieldChange
 from audit_trail._state import (
+    GONE_INFO_KEY,
     LOADED_INFO_KEY,
     MEMBERS_INFO_KEY,
+    STATE_MISSING_ROW_GONE,
     discard_orphans,
     entity_state,
     load_for_state,
@@ -425,8 +427,11 @@ class _Listener:
         # Every entry of a model with record_state, with a state or not, so
         # an "on_delete" model fails on its first write, not its first delete.
         _check_record_state(type(obj))
-        # The member ids load_for_state read, kept for this entry only.
-        members = inspect(obj).info.pop(MEMBERS_INFO_KEY, {})
+        # The member ids load_for_state read, kept for this entry only, and
+        # whether it found the row gone.
+        info = inspect(obj).info
+        members = info.pop(MEMBERS_INFO_KEY, {})
+        row_gone = info.pop(GONE_INFO_KEY, False)
         changes: dict[str, FieldChange] = {}
         changes.update(
             entity_changes(
@@ -450,7 +455,18 @@ class _Listener:
         if kind == "updated" and not changes:
             return None
         data: ActivityData = {"v": ENVELOPE_VERSION, "changes": changes}
-        if records_state(type(obj), kind):
+        if records_state(type(obj), kind) and row_gone:
+            # on_error="log": the entry without a state, never a partial one.
+            logger.warning(
+                "%s %s: the row is gone (deleted outside the session?), so its "
+                "%s entry has no data.state (state_missing=%r)",
+                type(obj).__qualname__,
+                object_id_of(obj),
+                _VERBS[kind].value,
+                STATE_MISSING_ROW_GONE,
+            )
+            data["state_missing"] = STATE_MISSING_ROW_GONE
+        elif records_state(type(obj), kind):
             data["state"] = entity_state(
                 obj,
                 kind,
@@ -712,7 +728,9 @@ def _before_flush(
         session.info.pop(_FLUSH_CAPTURE_KEY, None)
     else:
         session.info[_FLUSH_CAPTURE_KEY] = {}
-        load_for_state(session, flush_context)
+        trail = installed_trail(session)
+        raise_gone = trail is None or trail.on_error == "raise"
+        load_for_state(session, flush_context, raise_gone=raise_gone)
 
 
 def _after_flush_postexec(session: Session, flush_context: UOWTransaction) -> None:

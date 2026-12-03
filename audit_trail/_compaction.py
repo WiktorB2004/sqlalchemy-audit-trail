@@ -46,12 +46,16 @@ class ActivityData(_ActivityDataBase, total=False):
         state: The row's state, for a model with ``record_state``: its
             audited columns and tracked collections (member ids) after the
             change, or before it for ``entity.deleted``.
+        state_missing: Why an entry of such a model has no ``state``:
+            ``"row_gone"``, the row was no longer in the database when the
+            state was to be loaded. Present only without ``state``.
         context: Request context snapshot taken when the entry was written.
     """
 
     changes: dict[str, FieldChange]
     payload: dict[str, JSONValue]
     state: dict[str, JSONValue]
+    state_missing: str
     context: ContextSnapshot
 
 
@@ -126,9 +130,10 @@ def compact_rows(
     output position of the group's lowest-id row; the other rows of the group
     are removed. ``severity`` is the highest of the group. ``object_label``,
     ``target_type``, ``target_id``, ``scope_id``, ``data.state`` (the newest
-    state, if the last row has one) and ``data.context`` come from the last
-    row. Every other row keeps its position, so input sorted by ``id``
-    in either direction stays sorted.
+    state, if the last row has one), ``data.state_missing`` (if the last row
+    has it) and ``data.context`` come from the last row. Every other row
+    keeps its position, so input sorted by ``id`` in either direction stays
+    sorted.
 
     A group is returned as is when its rows have different ``actor_id``
     values or a hidden one (``"[hidden]"``: the actors are not known), when
@@ -216,6 +221,8 @@ def _merge(group: Sequence[ActivityRow]) -> ActivityRow | None:
     data: ActivityData = {"v": last["data"]["v"], "changes": changes}
     if "state" in last["data"]:
         data["state"] = last["data"]["state"]
+    if "state_missing" in last["data"]:
+        data["state_missing"] = last["data"]["state_missing"]
     if "context" in last["data"]:
         data["context"] = last["data"]["context"]
     return {
