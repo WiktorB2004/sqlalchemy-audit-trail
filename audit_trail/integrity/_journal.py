@@ -8,7 +8,8 @@ it (``Checkpoint.journal``, a version 2 statement), and after a restore
 ``reapply_erasures`` erases those rows again.
 
 Each entry is one scrub, by its transaction id, and names every row it
-erased: its table, ``id`` and ``xid``, the groups erased, the leaf hash of
+erased: its table, ``id`` and ``xid``, the groups erased (``state`` too
+for a row that had ``data.state``), the leaf hash of
 its sealed fields (which a scrub never changes) and the seal block that
 held it, if any. The rows it erased that carry no commitments (written
 before integrity was added, or by a writer without it), which it could not
@@ -78,6 +79,7 @@ from audit_trail.integrity._codec import (
 )
 from audit_trail.integrity._commit import (
     ACTIVITY_GROUPS,
+    OPTIONAL_SCRUB_GROUPS,
     SCRUB_GROUPS,
     TRANSACTION_GROUPS,
 )
@@ -214,6 +216,10 @@ class UncommittedRow:
 def _check_groups(table: str, row: ErasedRow | UncommittedRow) -> tuple[str, ...]:
     """A row's groups, sorted, if they are ones a scrub erases in ``table``.
 
+    An activity row's are ``actor``, the three ``SCRUB_GROUPS``, the three
+    with ``state`` (a row that had ``data.state``), or ``actor`` with one of
+    those.
+
     Raises:
         ValueError: They are not.
     """
@@ -225,11 +231,12 @@ def _check_groups(table: str, row: ErasedRow | UncommittedRow) -> tuple[str, ...
     if table == TRANSACTION:
         valid = groups == TRANSACTION_GROUPS
     elif table == ACTIVITY:
-        scrubbed = set(groups) & set(SCRUB_GROUPS)
+        scrubbed = set(groups) & {*SCRUB_GROUPS, *OPTIONAL_SCRUB_GROUPS}
         valid = (
             bool(groups)
             and set(groups) <= set(ACTIVITY_GROUPS)
-            and scrubbed in (set(), set(SCRUB_GROUPS))
+            and scrubbed
+            in (set(), set(SCRUB_GROUPS), {*SCRUB_GROUPS, *OPTIONAL_SCRUB_GROUPS})
         )
     else:
         valid = False

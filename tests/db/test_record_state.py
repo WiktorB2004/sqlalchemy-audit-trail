@@ -22,22 +22,17 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
-    Session,
     mapped_column,
     relationship,
-    sessionmaker,
 )
 from sqlalchemy.orm.exc import ObjectDeletedError
 
-from audit_trail import Audited, AuditOptions, AuditTrail, TypeRule, Visibility
+from audit_trail import Audited, AuditOptions, TypeRule, Visibility
 from audit_trail.checks import check_models
-from audit_trail.diff import AuditOptionError
-from audit_trail.integrity import Integrity
 from tests.db.listener_support import (
     SESSION_KINDS,
     Env,
     SessionKind,
-    Sev,
     each_session_kind,
     make_env,
     record_statements,
@@ -763,34 +758,6 @@ def test_an_unloadable_collection_is_refused(
     finally:
         Owner.__audit__ = AuditOptions()
         Base.registry.dispose()
-
-
-def test_integrity_refuses_record_state_of_its_own_writes(
-    engine: Engine, schema: str, sync_env: Env, models: Models
-) -> None:
-    # Another trail with integrity, on its own session class: the trail
-    # without integrity (sync_env) keeps working.
-    trail = AuditTrail(
-        engine, schema=schema, severities=Sev, events=[], integrity=Integrity()
-    )
-    sealed: type[Session] = type("SealedSession", (Session,), {})
-    factory = sessionmaker(engine, class_=sealed)
-    trail.install(factory)
-
-    refused = "needs 0.8.0 integrity support"
-    with factory() as session:
-        session.add(models.Gone(name="g"))  # "on_delete": refused on create too
-        with pytest.raises(AuditOptionError, match=refused):
-            session.flush()
-    with factory() as session:
-        session.add(models.Plain(name="p"))
-        session.flush()  # no record_state
-        session.rollback()
-    with sync_env.factory() as session:
-        session.add(models.Item(name="a"))
-        session.commit()
-    (created,) = rows_of(sync_env, "RsItem")
-    assert created["data"]["state"]["name"] == "a"
 
 
 # Reading: masking, compaction, scrub

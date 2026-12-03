@@ -47,7 +47,8 @@ from audit_trail.integrity._block import (
     retire_body,
     seal_body,
 )
-from audit_trail.integrity._bundle_verify import verify_bundle
+from audit_trail.integrity._bundle_verify import BundleError, verify_bundle
+from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._checkpoint import Checkpoint
 from audit_trail.integrity._codec import b64
 from audit_trail.integrity._commit import (
@@ -191,26 +192,46 @@ def changed(row_id: int, xid: int) -> dict[str, Any]:
 
 def scrubbed(row: dict[str, Any], xid: int) -> dict[str, Any]:
     """``row`` after ``privacy.scrub`` in transaction ``xid``: label, changes
-    and payload erased, their salts deleted, all three stamped."""
+    and payload erased, their salts deleted, all three stamped; and the
+    state, when the row has one."""
     out = dict(row)
     data = dict(out["data"])
+    groups = ["label", "changes", "payload"]
     if isinstance(data.get("payload"), dict):
         data["payload"] = dict.fromkeys(data["payload"], ERASED)
     if isinstance(data.get("changes"), dict):
         data["changes"] = {key: [ERASED, ERASED] for key in data["changes"]}
+    if "state" in data:
+        data["state"] = dict.fromkeys(data["state"], ERASED)
+        groups.append("state")
     out["data"] = data
     out["object_label"] = None
     out["seal_salts"] = {
         group: value
         for group, value in out["seal_salts"].items()
-        if group not in ("label", "changes", "payload")
+        if group not in groups
     }
-    out["seal_erased"] = {group: str(xid) for group in ("label", "changes", "payload")}
+    out["seal_erased"] = {group: str(xid) for group in groups}
     return out
 
 
-def scrub_record(row_id: int, xid: int, rows: int) -> dict[str, Any]:
-    """The ``audit.scrubbed`` record of a scrub that stamped ``rows`` rows."""
+def stated(row_id: int, xid: int) -> dict[str, Any]:
+    """An activity row of a model with ``record_state``: its changes and its
+    state."""
+    data = {
+        "v": 1,
+        "changes": {"title": ["Old", "Doc one"]},
+        "state": {"title": "Doc one", "owner": "ann", "tags": [3, 1]},
+        "context": {"actor_type": "user", "actor_label": "Ann"},
+    }
+    return activity(row_id, xid, data, verb="entity.updated")
+
+
+def scrub_record(
+    row_id: int, xid: int, rows: int, state_rows: int = 0
+) -> dict[str, Any]:
+    """The ``audit.scrubbed`` record of a scrub that stamped ``rows`` rows,
+    ``state_rows`` of them with ``state``."""
     payload = {
         "operation": "scrub",
         "object_type": "Doc",
@@ -221,6 +242,8 @@ def scrub_record(row_id: int, xid: int, rows: int) -> dict[str, Any]:
         "activity_rows": rows,
         "stamped_activity_rows": rows,
     }
+    if state_rows:
+        payload["stamped_state_rows"] = state_rows
     data = {"v": 1, "payload": payload, "context": {"actor_type": "system"}}
     return activity(
         row_id,
@@ -351,6 +374,41 @@ def with_scrub(recorded: int = 1, *, old: bool = False) -> tuple[Chain, dict[str
     return built, record(3, "activity", SYSTEM_ACTIVITIES, scrub)
 
 
+def with_state(*, scrubbed_at: int | None = None, state_rows: int = 1) -> Chain:
+    """Genesis, a seal block of a transaction and an activity row with a
+    state, and a seal block of another pair. With ``scrubbed_at``, the row
+    was scrubbed in that transaction, whose record, counting ``state_rows``
+    stamps of ``state``, the second block seals."""
+    built = Chain(chain=CHAIN)
+    built.append("genesis", genesis_body(CHAIN, 100), SEALER)
+    row = stated(1, 101)
+    if scrubbed_at is not None:
+        row = scrubbed(row, scrubbed_at)
+    first: list[Triple] = [
+        ("transaction", TRANSACTIONS, transaction(1, 101)),
+        ("activity", ACTIVITIES, row),
+    ]
+    seal(built, 100, 110, first)
+    second: list[Triple] = [
+        ("transaction", TRANSACTIONS, transaction(2, 111)),
+        ("activity", ACTIVITIES, changed(2, 111)),
+    ]
+    if scrubbed_at is not None:
+        system = transaction(
+            3,
+            scrubbed_at,
+            actor_type="system",
+            actor_id=None,
+            actor_label=None,
+            remote_addr=None,
+        )
+        record_row = scrub_record(3, scrubbed_at, 1, state_rows)
+        second.append(("transaction", TRANSACTIONS, system))
+        second.append(("activity", SYSTEM_ACTIVITIES, record_row))
+    seal(built, 110, 120, second)
+    return built
+
+
 def checkpoint(
     built: Chain,
     seq: int,
@@ -378,6 +436,7 @@ def entries(
     tables: Iterable[str] = ("activity", "transaction"),
     key_ids: Iterable[str] = (),
     history: Mapping[str, Any] | None = None,
+    version: int = 1,
 ) -> dict[str, bytes]:
     """``bundle_support.entries``, with what an export would hold by default:
     ``scrubs`` the records of the stamps of ``rows`` that ``rows`` hold, and
@@ -425,6 +484,7 @@ def entries(
         tables=tables,
         key_ids={*signed, *key_ids},
         history=history,
+        version=version,
     )
 
 
@@ -503,6 +563,8 @@ class Vector:
     shows: frozenset[FailureKind | NoteKind]
     pins: tuple[dict[str, Any], ...] = ()
     """Fields some finding of the report must have, each with its kind."""
+    malformed: bool = False
+    """A bundle a verifier must refuse as malformed, without a report."""
 
 
 def run(data: bytes, options: Mapping[str, Any]) -> VerificationReport:
@@ -575,6 +637,8 @@ def vectors() -> list[Vector]:
         data: bytes,
         shows: Iterable[FailureKind | NoteKind] = (),
         pins: Iterable[dict[str, Any]] = (),
+        *,
+        malformed: bool = False,
         **options: Any,
     ) -> None:
         found.append(
@@ -585,6 +649,7 @@ def vectors() -> list[Vector]:
                 Options(**options),
                 frozenset(shows),
                 tuple(pins),
+                malformed,
             )
         )
 
@@ -1071,7 +1136,63 @@ def vectors() -> list[Vector]:
             )
         ),
     )
+
+    # -- row state: bundle version 2 --
+
+    holding = with_state()
+    add(
+        "state",
+        "Bundle version 2: an activity row holds data.state, committed to as the "
+        "state group, which its leaf leaves out.",
+        bundle(entries(holding, version=2)),
+    )
+    add(
+        "state-erased",
+        "Bundle version 2: the row with a state was scrubbed, its label, changes "
+        "and state erased and stamped; the scrub record counts the state stamp "
+        "in stamped_state_rows.",
+        bundle(entries(with_state(scrubbed_at=SCRUB_XID), version=2)),
+        [N.ERASED],
+    )
+    add(
+        "state-scrub-count-mismatch",
+        "As state-erased, with a scrub record without stamped_state_rows, which "
+        "accounts for no state stamp: the row has one.",
+        bundle(entries(with_state(scrubbed_at=SCRUB_XID, state_rows=0), version=2)),
+        [F.SCRUB_COUNT_MISMATCH, N.ERASED],
+        [{"kind": "SCRUB_COUNT_MISMATCH", "group": "state"}],
+    )
+    other_state = {"title": "Doc two", "owner": "ann", "tags": [3, 1]}
+    add(
+        "state-mismatch",
+        "Bundle version 2: the state group of the activity row is not the value "
+        "its commitment was made to.",
+        bundle(
+            entries(
+                holding,
+                rows=[_with_state_group(r, other_state) for r in holding.rows],
+                version=2,
+            )
+        ),
+        [F.COMMITMENT_MISMATCH],
+        [{"kind": "COMMITMENT_MISMATCH", "group": "state", "id": 1}],
+    )
+    add(
+        "state-version-1",
+        "Malformed: as state, with bundle_version 1 in the header and the "
+        "manifest. A version 1 bundle never holds the state group.",
+        bundle(entries(holding)),
+        malformed=True,
+    )
     return found
+
+
+def _with_state_group(record: dict[str, Any], state: object) -> dict[str, Any]:
+    """A row record whose state group, if it has one, holds ``state``."""
+    groups = record["groups"]
+    if not groups or "state" not in groups:
+        return record
+    return {**record, "groups": {**groups, "state": canonical(state).decode()}}
 
 
 def build() -> dict[str, bytes]:
@@ -1079,18 +1200,29 @@ def build() -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for vector in vectors():
         options = dataclasses.asdict(vector.options)
-        report = run(vector.data, options)
-        shown = report.kinds()
-        if shown != vector.shows:
-            raise AssertionError(
-                f"vector {vector.name} shows {sorted(shown)}, built to show "
-                f"{sorted(vector.shows)}"
-            )
-        wanted = expected(report)
-        findings = [*wanted["failures"], *wanted["notes"]]
-        for fields in vector.pins:
-            if not any(fields.items() <= f.items() for f in findings):
-                raise AssertionError(f"vector {vector.name} has no finding {fields}")
+        wanted: dict[str, Any]
+        if vector.malformed:
+            try:
+                run(vector.data, options)
+            except BundleError:
+                wanted = {"malformed": True}
+            else:
+                raise AssertionError(f"vector {vector.name} is read as a bundle")
+        else:
+            report = run(vector.data, options)
+            shown = report.kinds()
+            if shown != vector.shows:
+                raise AssertionError(
+                    f"vector {vector.name} shows {sorted(shown)}, built to show "
+                    f"{sorted(vector.shows)}"
+                )
+            wanted = expected(report)
+            findings = [*wanted["failures"], *wanted["notes"]]
+            for fields in vector.pins:
+                if not any(fields.items() <= f.items() for f in findings):
+                    raise AssertionError(
+                        f"vector {vector.name} has no finding {fields}"
+                    )
         document = {
             "description": vector.description,
             "bundle": f"{vector.name}.zip",

@@ -1,6 +1,8 @@
-# Bundle format, version 1
+# Bundle format, versions 1 and 2
 
-This page specifies bundle version 1: the file that `export_bundle()` writes and `verify_bundle()` checks (see [exporting a bundle](../guides/integrity.md#exporting-a-bundle) and [verifying a bundle offline](../guides/integrity.md#verifying-a-bundle-offline)). It covers every entry and field of the file, the manifest and what anchors it, the verification algorithm step by step, and every finding a bundle verifier reports. With it and the [test vectors](#test-vectors), a bundle verifier can be written in another language.
+This page specifies bundle versions 1 and 2: the file that `export_bundle()` writes and `verify_bundle()` checks (see [exporting a bundle](../guides/integrity.md#exporting-a-bundle) and [verifying a bundle offline](../guides/integrity.md#verifying-a-bundle-offline)). It covers every entry and field of the file, the manifest and what anchors it, the verification algorithm step by step, and every finding a bundle verifier reports. With it and the [test vectors](#test-vectors), a bundle verifier can be written in another language.
+
+Version 2 is version 1 with one more erasable group, `state` (`data.state`, the row a model with `record_state` stores). A writer MUST write version 2 when at least one activity row it exports has a `data.state` key, and version 1 otherwise; the reference writer decides with a scan of the rows in scope before it writes `header.json`. A version 1 bundle is byte for byte what a writer without `state` writes. Everything this page says holds for both versions, except where it names `state`, which only version 2 has. A reader that knows only version 1 refuses a version 2 bundle by its `bundle_version`.
 
 The canonical JSON encoding, commitments, leaf hashes, segment roots, block hashes, the members of each block body and the retire digest are specified in the [canonical encoding spec](canonical.md). This page relies on it and does not repeat it.
 
@@ -52,7 +54,7 @@ A line, a `.json` entry and `manifest.note` are at most 64 MiB (67,108,864 bytes
 
 | Field | Value |
 |---|---|
-| `bundle_version` | `1` |
+| `bundle_version` | `1`, or `2` when a row record holds the `state` group or null key (see [versions](#versions-1-and-2)) |
 | `stream_type` | `"audit"`: the rows are rows of the audit tables. Another kind of rows gets another value, not another bundle version: `"ledger"` is a ledger chain, laid out as the [ledger format spec](ledger-v1.md#bundles-of-stream-type-ledger) says |
 | `chain` | The chain id, the `chain` of every block body |
 | `scope` | An object: `first` and `last`, the `seq` of the first and last block in scope; `previous`, the `seq` of the block before them, `null` when `first` is 1; `time`, `{"start": timestamp, "end": timestamp}` when the writer was given a time range, else `null` |
@@ -104,8 +106,8 @@ For each seal block in scope, in `seq` order, and for each table included, the r
 | `erased` | The row's `seal_erased` as stored: an object from group name to the erasure stamp, or `null` |
 
 - `leaf` is `canonical(leaf row)` decoded as UTF-8, where the leaf row is the one of the canonical encoding spec. A reader MUST hash the UTF-8 bytes of this text as they are: `SHA-256(0x00 || "sqlalchemy-audit-trail/leaf/v1" || UTF-8(leaf))`. It MUST NOT parse and re-encode it to hash it. `leaf` is `null` when the stored row has no canonical encoding.
-- `groups` holds each erasable group of the row that has a value, as `canonical(value)` decoded as UTF-8: the text the group's commitment is over. The groups are `label`, `changes`, `payload` and `actor` for an activity row and `actor` for a transaction row, with their values as in the canonical encoding spec. A group a scrub erased holds what the scrub left. `groups` is `null` when the values have no canonical encoding.
-- `nulls` lists the erasable keys of an activity row's `data` stored as JSON `null`, which no group holds: `changes`, `payload`, and `context.<field>` for each field `actor_label`, `remote_addr`, `user_agent` and `meta` of `data.context`, in that order. It is `[]` when there are none and for every transaction row. With `groups` and the leaf it gives the erasable parts exactly as stored, which the erased form of a scrubbed group is checked on: a key stored as `null` is not erased, an absent key is.
+- `groups` holds each erasable group of the row that has a value, as `canonical(value)` decoded as UTF-8: the text the group's commitment is over. The groups are `label`, `changes`, `payload`, `state` (version 2 only) and `actor` for an activity row and `actor` for a transaction row, with their values as in the canonical encoding spec. A group a scrub erased holds what the scrub left. `groups` is `null` when the values have no canonical encoding.
+- `nulls` lists the erasable keys of an activity row's `data` stored as JSON `null`, which no group holds: `changes`, `payload`, `state` (version 2 only), and `context.<field>` for each field `actor_label`, `remote_addr`, `user_agent` and `meta` of `data.context`, in that order. It is `[]` when there are none and for every transaction row. With `groups` and the leaf it gives the erasable parts exactly as stored, which the erased form of a scrubbed group is checked on: a key stored as `null` is not erased, an absent key is.
 - `salts` and `erased` are the stored values. A scrub deletes the salt of each group it erases and stamps the group in `erased` with the `xid` of its own transaction, as decimal text.
 
 The leaf row holds `seal_commitments`, so an erased group stays covered by its commitment and its stamp. A segment's root is the Merkle tree hash of the leaf hashes of its rows, per `(seq, stream, partition)`, as in the canonical encoding spec. A segment with fewer rows in the bundle than its block names lost them, unless a retire block retired its partition.
@@ -148,7 +150,7 @@ sqlalchemy-audit-trail/bundle-manifest/v1
 {"bundle_version":1,"chain":"<chain id>","files":[{"name":"header.json","sha256":"<base64>","size":123},...]}
 ```
 
-The second line is `canonical({"bundle_version": 1, "chain": ..., "files": [...]})`. `files` lists every other entry, in zip order, each with its name, the base64 SHA-256 of its bytes (uncompressed) and its size in bytes. The writer signs the note with its signer when it has one; otherwise the note is the text alone, with no signature line.
+The second line is `canonical({"bundle_version": 1, "chain": ..., "files": [...]})`, with the header's `bundle_version` (`2` for a version 2 bundle). `files` lists every other entry, in zip order, each with its name, the base64 SHA-256 of its bytes (uncompressed) and its size in bytes. The writer signs the note with its signer when it has one; otherwise the note is the text alone, with no signature line.
 
 ## Signed notes and signatures
 
@@ -216,7 +218,7 @@ A file that cannot be read as a bundle is an error, not a report: a verifier MUS
 
 - it is not a readable zip file, holds an entry twice, does not hold the entries of the [layout](#layout) in order, or holds an entry between `keys.json` and `manifest.note` that is not a host file;
 - a line is longer than the limit or does not end in a newline, or a line, `header.json` or `keys.json` is not a JSON object;
-- `header.json` has another `bundle_version`, a `stream_type` other than `"audit"` (or `"ledger"`, which the ledger format spec covers), no text `chain`, a scope that is not a range of blocks as above, a `time` that is not `null` or two timestamps, or `tables` that are not a non-empty list of distinct values among `transaction` and `activity`;
+- `header.json` has a `bundle_version` other than `1` and `2` (a reader of version 1 only: other than `1`), a `stream_type` other than `"audit"` (or `"ledger"`, which the ledger format spec covers), no text `chain`, a scope that is not a range of blocks as above, a `time` that is not `null` or two timestamps, or `tables` that are not a non-empty list of distinct values among `transaction` and `activity`;
 - a block record has a field of the wrong type: `seq` not an integer, `kind` not text, `body`, `prev_hash` or `block_hash` not base64, `sealed_at` not a timestamp, `signature` not base64 or `null`, `key_id` or `alg` not text or `null`;
 - the first block record is not block `previous`, when `previous` is not `null`;
 - the chain has no genesis block: `previous` is `null` and the first block is not a valid genesis block, or `blocks.jsonl` is empty;
@@ -224,12 +226,12 @@ A file that cannot be read as a bundle is an error, not a report: a verifier MUS
 - `blocks.jsonl` holds a block after `last`;
 - a row record has a field of the wrong type: `seq` not an integer or `null`, `table` not `transaction` or `activity`, `stream` or `partition` not text, `id` or `xid` not an integer, `leaf` not text or `null`, `groups` not an object of texts or `null`, `nulls` not an array of the erasable keys above;
 - a row record's `leaf` is not a JSON object, names another `id` or `xid` than the record, or gives another stream than the record's (`transaction` for a transaction row, `activity.<severity>` of the leaf's integer `severity` for an activity row); for a `null` leaf, an activity record's stream is not `activity.<integer>`;
-- `groups` names a group the table does not have, a group text is not JSON, the `actor` group is not an object, a transaction row has `nulls`, or an activity row's leaf has no `data` object, or has `actor` fields or `context.*` nulls without a `context` object;
+- `groups` names a group the table does not have, a group text is not JSON, a row record of a version 1 bundle has the `state` group or `state` in `nulls`, the `actor` group is not an object, a transaction row has `nulls`, or an activity row's leaf has no `data` object, or has `actor` fields or `context.*` nulls without a `context` object;
 - a row in `rows.jsonl` is of a table the header leaves out, or has a `null` `seq`; the rows are not in `seq` order; a row names a block that is not a valid seal block in `blocks.jsonl`; or one partition holds rows of both tables;
 - a record in `scrubs.jsonl` is not an activity row with the verb `audit.scrubbed`, or is also in `rows.jsonl` with another `leaf`;
 - a checkpoint record has a `source` other than `given` and `chain`, a `block` that is not an integer or `null`, a `note` that is not text, or a note that is not a checkpoint;
 - `keys.json` has a `key_ids` that is not an array of text, or a `history` that is not an object or `null`;
-- `manifest.note` is not a note; its text is not exactly two lines, the first `sqlalchemy-audit-trail/bundle-manifest/v1`; the second is not a JSON object with `bundle_version` `1`, the header's `chain` and a `files` array; or a file is not an object with a text `name`, a base64 `sha256` and an integer `size`.
+- `manifest.note` is not a note; its text is not exactly two lines, the first `sqlalchemy-audit-trail/bundle-manifest/v1`; the second is not a JSON object with the header's `bundle_version`, the header's `chain` and a `files` array; or a file is not an object with a text `name`, a base64 `sha256` and an integer `size`.
 
 ## Verification
 
@@ -352,7 +354,7 @@ Each row record gives a row as the verifier checks it:
 - With a `null` `leaf`, the row's leaf hash is 32 zero bytes, which matches no sealed leaf, and its groups are not checked: it has empty `seal_commitments`.
 - Otherwise the leaf hash is over the UTF-8 bytes of `leaf`, and the row's columns are rebuilt from the leaf row, `groups` and `nulls`:
     - a transaction row's `actor_label`, `remote_addr`, `user_agent` and `meta` are the fields of the `actor` group, `null` when absent;
-    - an activity row's `object_label` is the `label` group, `null` when absent; `data.changes` and `data.payload` are their groups, or `null` when the key is in `nulls`, or absent; the fields of the `actor` group are set in `data.context`, and each `context.<field>` of `nulls` is set to `null` there;
+    - an activity row's `object_label` is the `label` group, `null` when absent; `data.changes`, `data.payload` and `data.state` are their groups, or `null` when the key is in `nulls`, or absent; the fields of the `actor` group are set in `data.context`, and each `context.<field>` of `nulls` is set to `null` there;
     - `seal_commitments` comes from the leaf row, and `seal_salts` and `seal_erased` are `salts` and `erased`.
 - With a `null` `groups`, the row's values are **unreadable**.
 
@@ -371,7 +373,7 @@ For a row that is sealed, with `seal_commitments` `null`: fail with `COMMITMENT_
 
 1. If any of the three is not an object: fail with `COMMITMENT_MISMATCH` with no `group`, and stop.
 2. Compute the value of each group of the table as the canonical encoding spec defines it. If a value cannot be computed (an activity row's `data` is not an object, or a transaction row's `remote_addr` is not an address in the strict form the spec accepts): fail with `COMMITMENT_MISMATCH` with no `group`, and stop.
-3. For each group of the table, in order (`label`, `changes`, `payload`, `actor`; or `actor`):
+3. For each group of the table, in order (`label`, `changes`, `payload`, `state`, `actor`; or `actor`):
     1. If `salts` has the group: the salt MUST be base64 of 16 bytes, `commitments` MUST have the group as base64 of 32 bytes, the value MUST NOT be `null`, and the commitment of the group, salt and value MUST equal it. Otherwise fail with `COMMITMENT_MISMATCH`.
     2. Else, if `stamps` has the group: the stamp MUST name a scrub, and the group MUST be in [erased form](#erased-form). Otherwise fail with `ERASURE_UNEXPLAINED`. The group is **erased** when it also has a commitment.
     3. Else, if `commitments` has the group: fail with `ERASURE_UNEXPLAINED`: the salt was removed without a stamp.
@@ -391,8 +393,9 @@ A group is in erased form when it holds what a scrub leaves:
 - `label`: `object_label` is `null`;
 - an activity row's `actor`: `data.context` is absent or `null`, or an object with none of the keys `actor_label`, `remote_addr`, `user_agent` and `meta`;
 - `changes` and `payload`: the key is absent from `data`; or `changes` is an object each of whose values is erased, where an array is erased when each element is `null` or `"[erased]"`, an object when each value is an erased array or `null` or `"[erased]"`, and anything else when it is `null` or `"[erased]"`; or `payload` is an object each of whose values is `null` or `"[erased]"`; or the value is the string `"[erased]"`.
+- `state`: as `payload`: the key is absent from `data`; or `state` is an object each of whose values is `null` or `"[erased]"`; or the value is the string `"[erased]"`.
 
-A key stored as `null` (listed in `nulls`) is present, so `changes` or `payload` stored as `null` is not in erased form.
+A key stored as `null` (listed in `nulls`) is present, so `changes`, `payload` or `state` stored as `null` is not in erased form.
 
 ### Scrub records and stamps
 
@@ -408,7 +411,7 @@ When neither holds, fail with `SCRUB_COUNT_MISMATCH` (`table`, `partition`, `id`
 
 **Records.** A scrub record is an activity row with the verb `audit.scrubbed`. Each one in `rows.jsonl` is counted in the space of its incarnation. Each one in `scrubs.jsonl` that is not in `rows.jsonl` (by `id`) is counted in the space of its incarnation, unless the scope starts at block 1 and the record belongs to no incarnation or is below where its incarnation starts; and each one is noted as `OUT_OF_SCOPE` (`seq`, `table`, `partition`, `id`, `xid`), since it is not checked against a root. A record's `data.payload` says how many rows it stamped:
 
-- `"operation": "scrub"`: `stamped_activity_rows`, or `activity_rows` when that is absent, for each of the activity groups `label`, `changes` and `payload`;
+- `"operation": "scrub"`: `stamped_activity_rows`, or `activity_rows` when that is absent, for each of the activity groups `label`, `changes` and `payload`; and `stamped_state_rows`, or 0 when that is absent, for the activity group `state` (a scrub stamps `state` only on the rows that have `data.state`);
 - `"operation": "scrub_actor"`: `stamped_activity_rows` (or `activity_rows`) for the activity `actor` group, and `stamped_transaction_rows` (or `transaction_rows`) for the transaction `actor` group.
 
 Other members of the payload, such as `uncommitted` (the rows the scrub erased that carry no commitments, which it could not stamp), are not read. A record whose payload is not an object, names another operation, or whose count is not an integer of at least 0, fails with `SCRUB_COUNT_MISMATCH` (`table`, `partition`, `id`, `xid`).
@@ -543,7 +546,11 @@ The bundle cannot show either:
 
 ## Stability
 
-Bundle version 1 does not change within the 0.x minor releases after the one it ships in: a bundle written by one of them is read by every later one, with the same report. A change to the layout, a field or the verification rules gets `bundle_version: 2`, with its own manifest header. A verifier that reads version 2 MUST also read version 1, for at least one minor release after version 2 ships. A verifier MUST refuse a bundle whose `bundle_version` it does not know.
+Bundle version 1 does not change within the 0.x minor releases after the one it ships in: a bundle written by one of them is read by every later one, with the same report. A change to the layout, a field or the verification rules gets a new `bundle_version`. A verifier that reads a version MUST also read the versions before it, for at least one minor release after the new one ships. A verifier MUST refuse a bundle whose `bundle_version` it does not know.
+
+### Versions 1 and 2
+
+Version 2, from 0.8.0, adds the `state` group and the `state` key of `nulls`, and the `stamped_state_rows` count of a scrub record; the layout, the manifest header and every other rule are version 1's. A writer writes version 2 only for an export with a `state` row in scope, so every other bundle stays version 1 and every version 1 reader reads it as before. A version 1 reader given a version 2 bundle refuses it as malformed (the reference verifier of 0.7: `bundle version 2 is not supported`, exit code 2); it never reports on it. A version 2 reader reads both, and a version 1 bundle that holds `state` is malformed. A ledger bundle is always version 1.
 
 A change to the canonical encoding or to a hash preimage gets a new domain tag, never other bytes for an existing one. New checkpoint statement versions do not change the bundle version: a reader accepts every statement version up to its own.
 
@@ -560,7 +567,7 @@ The vectors are under [`docs/spec/vectors/bundle/`](https://github.com/WiktorB20
 | `description` | What the vector holds |
 | `bundle` | The bundle's file name |
 | `options` | The inputs: `keys` (verifier keys), `checkpoints` (notes), `key_history` (as in `keys.json`, or `null`), `retention` (severity as text to seconds or `null` for forever, or `null` for none), `transaction_retention` (seconds or `null`), `system_severity`, `require_signatures` and `manifest_sha256` |
-| `expected` | `status`, `anchor`, `verified_to`, `failures` and `notes`, each finding with its `kind` and its fields that are not `null`, without `detail` |
+| `expected` | `status`, `anchor`, `verified_to`, `failures` and `notes`, each finding with its `kind` and its fields that are not `null`, without `detail`; or `{"malformed": true}` for a bundle a verifier MUST refuse as malformed, without a report |
 
 A verifier passes a vector when it gives the same status, anchor and `verified_to`, and the same failures and notes in any order. The keys are Ed25519 keys from fixed seeds, the salts fixed, the timestamps fixed and the zip entries stored (except one deflated entry in `valid-deflated`, whose compressed bytes may differ with another zlib build while its contents do not), so the files are rebuilt byte for byte by `tests/unit/bundle_vectors.py` (`uv run python -m tests.unit.bundle_vectors`); a test fails when the files differ from what it builds, when a vector does not give its expected report, or when a finding kind a bundle verifier reports has no vector.
 
@@ -570,6 +577,11 @@ A verifier passes a vector when it gives the same status, anchor and `verified_t
 | `valid-range` | `VALID`: a scope of one block, resumed from the block before it |
 | `valid-deflated` | `VALID`: as `valid-range`, with `rows.jsonl` deflated |
 | `tables-activity` | `VALID`: the activity table only; the transaction partition is taken as present |
+| `state` | `VALID`: bundle version 2, an activity row with the `state` group |
+| `state-erased` | `ERASED`: bundle version 2, the state scrubbed and stamped, counted by the record's `stamped_state_rows` |
+| `state-scrub-count-mismatch` | `SCRUB_COUNT_MISMATCH` (`group` `state`), `ERASED`: a state stamp the record does not count |
+| `state-mismatch` | `COMMITMENT_MISMATCH` (`group` `state`): a state that is not the one committed to |
+| `state-version-1` | Malformed: a version 1 bundle with the `state` group |
 | `manifest-sha256` | `VALID`: a host file under an unsigned manifest, anchored by the manifest hash given |
 | `manifest-sha256-mismatch` | `MANIFEST_MISMATCH`, `UNANCHORED`: a manifest hash given that is not the manifest's |
 | `prev-mismatch` | `PREV_MISMATCH` |

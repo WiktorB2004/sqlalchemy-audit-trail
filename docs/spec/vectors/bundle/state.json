@@ -1,0 +1,24 @@
+{
+  "description": "Bundle version 2: an activity row holds data.state, committed to as the state group, which its leaf leaves out.",
+  "bundle": "state.zip",
+  "options": {
+    "keys": [
+      "audit.example/sealer+2f29362a+AQOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4",
+      "audit.example/archive+8b902965+ASmsuuFBvMrwsi4alNNNC8c2HlJtC/4SyJeUvJMilm3X"
+    ],
+    "checkpoints": [],
+    "key_history": null,
+    "retention": null,
+    "transaction_retention": null,
+    "system_severity": null,
+    "require_signatures": false,
+    "manifest_sha256": null
+  },
+  "expected": {
+    "status": "VALID",
+    "anchor": "UNANCHORED",
+    "verified_to": 3,
+    "failures": [],
+    "notes": []
+  }
+}

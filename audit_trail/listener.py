@@ -72,7 +72,6 @@ from audit_trail.diff import (
     _FLUSH_CAPTURE_KEY,
     UNKNOWN,
     USE_CONTEXT,
-    AuditOptionError,
     ChangeKind,
     entity_changes,
     object_id_of,
@@ -217,18 +216,10 @@ def install(
     _track_all_relationships()
 
 
-def _check_record_state(trail: AuditTrail, model: type[Any]) -> None:
+def _check_record_state(model: type[Any]) -> None:
     # Checked on every entry: configuration raises only once.
     if options_of(model).record_state is None:
         return
-    # Integrity hashes every key of data but changes and payload into the
-    # row's leaf, so a scrubbed data.state would fail verification.
-    if trail.integrity is not None:
-        raise AuditOptionError(
-            f"{model.__qualname__}: AuditOptions.record_state needs 0.8.0 "
-            "integrity support and cannot be used with AuditTrail(integrity=...) "
-            "yet"
-        )
     _check_state_collections(inspect(model))
 
 
@@ -433,7 +424,7 @@ class _Listener:
         trail = self.trail
         # Every entry of a model with record_state, with a state or not, so
         # an "on_delete" model fails on its first write, not its first delete.
-        _check_record_state(trail, type(obj))
+        _check_record_state(type(obj))
         # The member ids load_for_state read, kept for this entry only.
         members = inspect(obj).info.pop(MEMBERS_INFO_KEY, {})
         changes: dict[str, FieldChange] = {}

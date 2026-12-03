@@ -358,13 +358,14 @@ print(result.first, result.last, result.rows)
 - `include="transaction"`, `"activity"` or `"both"` (the default) picks the tables.
 - It reads like `verify()`: one connection, short `READ ONLY` transactions, `chunk_rows` rows at a time, no lock. Rows are written as they are read, so memory does not grow with the range, and a bundle may hold millions of rows. `destination` is a path or a binary file object, which need not be seekable.
 - It does not verify. Run `verify()` first, or let the reader find what is wrong with [`verify_bundle()`](#verifying-a-bundle-offline).
+- Before it writes the header, it looks for an activity row in scope with a [row state](models.md#row-state), with one `EXISTS` query per run of seal blocks. A bundle with such a row is bundle version 2, which 0.8.0 and later read and a 0.7 verifier refuses (`bundle version 2 is not supported`, exit code 2). Every other bundle is version 1, as 0.7 wrote it.
 - `aexport_bundle()` takes an `AsyncEngine`.
 
 The zip holds JSON Lines files, in this order:
 
 | Entry | What it holds |
 |---|---|
-| `header.json` | `bundle_version` (1), `stream_type` (`"audit"`), the chain id, the scope and the tables included |
+| `header.json` | `bundle_version` (1, or 2 when a row in scope has a [row state](models.md#row-state)), `stream_type` (`"audit"`), the chain id, the scope and the tables included |
 | `blocks.jsonl` | the blocks in scope, of every kind, and the one before them, as stored |
 | `retired.jsonl` | later retire blocks of partitions the scope names, which explain rows that are gone |
 | `rows.jsonl` | every row the seal blocks in scope seal, block by block, in `(xid, id)` order |
@@ -502,7 +503,7 @@ with sealer_engine.connect() as conn:
 store_off_the_box(checkpoint.to_note(), journal.to_json())
 ```
 
-`erasure_journal(since=...)` lists the scrubs recorded since a point, one per scrub transaction, built from the `audit.scrubbed` entries and the rows they stamped. For each row it holds the table, `id` and `xid`, the parts erased, the hash of the row's sealed fields and the seal block that held it, and it states the hash of each such block and of the genesis block. Rows without commitments, which a scrub cannot stamp, it lists apart, in `uncommitted` (see [below](#rows-without-commitments)). It holds no erased value and no salt. Choose `since` at or before the oldest backup you keep, such as the time of the checkpoint taken with it; `since=None` lists every scrub. It reads every row a scrub ever stamped, through the partial index `add_integrity_indexes()` builds, so run it with the checkpoints, not on every request. `to_json()` is its canonical form and `ErasureJournal.from_json()` reads it back.
+`erasure_journal(since=...)` lists the scrubs recorded since a point, one per scrub transaction, built from the `audit.scrubbed` entries and the rows they stamped. For each row it holds the table, `id` and `xid`, the parts erased (`state` too for an entry with a [row state](models.md#row-state); the journal stays version 2, and one without such rows is what 0.7 wrote), the hash of the row's sealed fields and the seal block that held it, and it states the hash of each such block and of the genesis block. Rows without commitments, which a scrub cannot stamp, it lists apart, in `uncommitted` (see [below](#rows-without-commitments)). It holds no erased value and no salt. Choose `since` at or before the oldest backup you keep, such as the time of the checkpoint taken with it; `since=None` lists every scrub. It reads every row a scrub ever stamped, through the partial index `add_integrity_indexes()` builds, so run it with the checkpoints, not on every request. `to_json()` is its canonical form and `ErasureJournal.from_json()` reads it back.
 
 Given `journal=`, `export_checkpoint()` and `prepare_checkpoint()` write a version 2 statement: the version 1 line, then `{"erasure_journal":"<base64>"}`, the SHA-256 commitment of the journal's canonical form. They first check that every block the journal states is in the chain, with that hash, at or before the checkpoint's block, and refuse it otherwise. A checkpoint without a journal is the version 1 statement, byte for byte as before. A version 2 checkpoint needs 0.5.0 or later to read.
 

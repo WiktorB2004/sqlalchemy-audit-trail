@@ -142,7 +142,14 @@ def test_limits_sit_on_the_boundaries() -> None:
 
 def test_journals() -> None:
     cases = published("journals.json")["journals"]
-    assert sorted(json.loads(c["journal"])["v"] for c in cases) == [1, 2]
+    assert {json.loads(c["journal"])["v"] for c in cases} == {1, 2}
+    # A version 2 journal with a row whose state a scrub erased.
+    assert any(
+        "state" in row["groups"]
+        for c in cases
+        for erasure in json.loads(c["journal"])["erasures"]
+        for row in erasure["rows"]
+    )
     for case in cases:
         text = case["journal"]
         version = json.loads(text)["v"]
