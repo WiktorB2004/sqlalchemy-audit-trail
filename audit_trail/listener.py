@@ -60,6 +60,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from audit_trail._compaction import ActivityData, FieldChange
 from audit_trail._state import (
     LOADED_INFO_KEY,
+    MEMBERS_INFO_KEY,
     discard_orphans,
     entity_state,
     load_for_state,
@@ -433,6 +434,8 @@ class _Listener:
         # Every entry of a model with record_state, with a state or not, so
         # an "on_delete" model fails on its first write, not its first delete.
         _check_record_state(trail, type(obj))
+        # The member ids load_for_state read, kept for this entry only.
+        members = inspect(obj).info.pop(MEMBERS_INFO_KEY, {})
         changes: dict[str, FieldChange] = {}
         changes.update(
             entity_changes(
@@ -460,6 +463,7 @@ class _Listener:
             data["state"] = entity_state(
                 obj,
                 kind,
+                members=members,
                 keys=trail.keys,
                 json_encoder=trail.json_encoder,
                 global_redact=trail.global_redact,

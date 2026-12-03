@@ -9,19 +9,25 @@ its members.
 The state is built in ``after_flush`` from memory, like the diff, so a value
 that is not in memory is ``"<unknown>"``. ``load_for_state`` runs in
 ``before_flush`` and loads what would be missing: the unloaded columns and
-tracked collections of the instances whose entries will carry a state.
+the member ids of the unloaded tracked collections of the instances whose
+entries will carry a state. Columns are set as committed values; member ids
+are kept next to the instance (``MEMBERS_INFO_KEY``), never in the
+collection, so the flush does what it would do without the option.
 """
 
 from __future__ import annotations
 
 import json
 import threading
+import weakref
 from collections.abc import Collection, Iterator
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import event, inspect, select, tuple_
-from sqlalchemy.orm import aliased, mapperlib
+from sqlalchemy.orm import aliased, attributes, mapperlib
 from sqlalchemy.orm.attributes import instance_state, set_committed_value
+from sqlalchemy.orm.base import PassiveFlag
+from sqlalchemy.orm.exc import ObjectDeletedError
 
 from audit_trail.config import RecordState
 from audit_trail.diff import (
@@ -29,6 +35,7 @@ from audit_trail.diff import (
     UNKNOWN,
     FieldPolicyError,
     _audited_columns,
+    _format_identity,
     _render,
     object_type_for,
     options_of,
@@ -53,6 +60,10 @@ if TYPE_CHECKING:
 LOADED_INFO_KEY = "audit_trail.state_loaded"
 """``InstanceState.info`` key: the column keys ``load_for_state`` loaded on
 an instance about to be deleted, which its diff keeps as ``"<unknown>"``."""
+
+MEMBERS_INFO_KEY = "audit_trail.state_members"
+"""``InstanceState.info`` key: ``{collection key: Members}`` for the tracked
+collections ``load_for_state`` found unloaded, read by ``entity_state``."""
 
 State = dict[str, "JSONValue"]
 """``{attribute key: value}``: a column's value or a collection's member ids."""
@@ -80,12 +91,14 @@ def load_for_state(session: Session, flush_context: UOWTransaction) -> None:
     instances being deleted, and the ones being updated that will get an
     entry, whose entries carry a state: their unloaded audited columns, in
     one ``SELECT ... WHERE pk IN (...)`` per mapper, and their unloaded
-    tracked collections, in one ``SELECT`` per mapper and relationship over
-    the parents' ids. The values are set as committed ones, so pending
-    changes, attribute history and the tracked changes stay as they are; a
-    collection's pending backref changes are applied on top of the loaded
-    members, as a lazy load does. A new instance needs nothing: its
-    unloaded collections are empty.
+    tracked collections, in one ``SELECT`` of member ids per mapper and
+    relationship over the parents' ids. The columns are set as committed
+    values, so pending changes, attribute history and the tracked changes
+    stay as they are. A collection stays unloaded: its member ids, with its
+    pending backref changes, are kept under ``MEMBERS_INFO_KEY``, as loading
+    it would make the flush act on its members (a ``passive_deletes``
+    collection would have its members' foreign keys set to NULL). A new
+    instance needs nothing: its unloaded collections are empty.
 
     The flush finds the orphans of ``delete-orphan`` cascades only after
     this; they are loaded the same way by the first ``before_delete`` of an
@@ -94,6 +107,11 @@ def load_for_state(session: Session, flush_context: UOWTransaction) -> None:
     Args:
         session: The session about to flush.
         flush_context: The flush's unit of work.
+
+    Raises:
+        ObjectDeletedError: The row of an instance whose state needs loading
+            is gone (deleted by SQL in the same transaction, say), so its
+            state cannot be complete.
     """
     states: list[tuple[ChangeKind, InstanceState[Any]]] = []
     for obj in list(session.dirty):
@@ -155,13 +173,14 @@ def _load(
             state.info[LOADED_INFO_KEY] = frozenset(
                 _unloaded_columns(state)
             ).difference(state.expired_attributes)
+        state.info[MEMBERS_INFO_KEY] = {}
         by_mapper.setdefault(state.mapper, []).append(state)
     for mapper, group in by_mapper.items():
         _load_columns(session, mapper, group)
         for key in _tracked(mapper):
             # An unloadable one fails the entry in after_flush.
             if mapper.relationships[key].lazy not in UNLOADABLE_LAZY:
-                _load_collection(session, mapper, key, group)
+                _load_members(session, mapper, key, group)
 
 
 event.listen(Audited, "before_delete", _load_orphans, propagate=True)
@@ -198,6 +217,15 @@ def _chunks(states: list[InstanceState[Any]]) -> Iterator[list[InstanceState[Any
         yield states[start : start + _CHUNK]
 
 
+def _gone(state: InstanceState[Any]) -> ObjectDeletedError:
+    return ObjectDeletedError(
+        state,
+        f"{state.class_.__qualname__} {state_object_id(state)}: the row is gone "
+        "(deleted outside the session?), so AuditOptions.record_state cannot "
+        "load its state",
+    )
+
+
 def _identity_filter(
     pk: list[InstrumentedAttribute[Any]], states: list[InstanceState[Any]]
 ) -> ColumnElement[bool]:
@@ -232,40 +260,61 @@ def _load_columns(
         by_identity = {state.key[1]: state for state in chunk if state.key is not None}
         rows = session.execute(select(*pk, *columns).where(_identity_filter(pk, chunk)))
         for row in rows:
-            state = by_identity.get(tuple(row[: len(pk)]))
+            state = by_identity.pop(tuple(row[: len(pk)]), None)
             if state is None:
                 continue
             values = dict(zip(keys, row[len(pk) :], strict=True))
             obj = state.obj()
             for key in wanted[state]:
                 set_committed_value(obj, key, values[key])
+        for state in by_identity.values():
+            raise _gone(state)
 
 
-def _load_collection(
+Members = tuple[list[str], tuple[object, ...], tuple[object, ...]]
+"""An unloaded collection: the ids of its members in the database, and the
+members its pending changes add and remove."""
+
+
+def _load_members(
     session: Session, mapper: Mapper[Any], key: str, states: list[InstanceState[Any]]
 ) -> None:
-    # The members of every parent's collection in one SELECT, joined from an
-    # alias of the parent so a self-referential relationship works and the
-    # relationship's order_by applies to the members as written.
+    # The member ids of every parent's collection in one SELECT, outer
+    # joined from an alias of the parent: a self-referential relationship
+    # works, and a parent without members still has a row.
     targets = [state for state in states if key not in state.dict]
     if not targets:
         return
     prop = mapper.relationships[key]
     parent = aliased(mapper.class_)
     pk = _primary_key(parent, mapper)
-    statement = select(*pk, prop.entity).join(getattr(parent, key))
-    if prop.order_by:
-        statement = statement.order_by(*prop.order_by)
+    member_pk = _primary_key(prop.mapper.class_, prop.mapper)
+    statement = (
+        select(*pk, *member_pk).select_from(parent).outerjoin(getattr(parent, key))
+    )
     for chunk in _chunks(targets):
-        members: dict[Any, list[object]] = {
-            state.key[1]: [] for state in chunk if state.key is not None
-        }
+        by_identity = {state.key[1]: state for state in chunk if state.key is not None}
+        members: dict[Any, list[str]] = {}
         rows = session.execute(statement.where(_identity_filter(pk, chunk)))
         for row in rows:
-            members[tuple(row[: len(pk)])].append(row[len(pk)])
-        for state in chunk:
-            if state.key is not None:
-                set_committed_value(state.obj(), key, members[state.key[1]])
+            ids = members.setdefault(tuple(row[: len(pk)]), [])
+            member = tuple(row[len(pk) :])
+            if member[0] is not None:
+                ids.append(_format_identity(member))
+        for identity, state in by_identity.items():
+            if identity not in members:
+                raise _gone(state)
+            history = attributes.get_history(
+                state.obj(),
+                key,
+                passive=PassiveFlag.PASSIVE_NO_INITIALIZE
+                | PassiveFlag.INCLUDE_PENDING_MUTATIONS,
+            )
+            state.info[MEMBERS_INFO_KEY][key] = (
+                members[identity],
+                tuple(history.added),
+                tuple(history.deleted),
+            )
 
 
 def _tracked(mapper: Mapper[Any]) -> Iterator[str]:
@@ -306,6 +355,7 @@ def entity_state(
     obj: object,
     kind: ChangeKind,
     *,
+    members: dict[str, Members] | None = None,
     keys: KeyRing | None = None,
     json_encoder: type[json.JSONEncoder] | None = None,
     global_redact: Collection[str] = (),
@@ -319,12 +369,14 @@ def entity_state(
     ``entity_changes``), or one left unloaded when ``load_for_state`` did not
     run for the instance. A column never set on a new instance, without a
     server-side default, is ``None``. A tracked collection is the sorted ids
-    of its members that have a primary key, or ``"<unknown>"`` when it is not
-    loaded.
+    of its members that have a primary key: from memory, else from
+    ``members``, else ``"<unknown>"``.
 
     Args:
         obj: A mapped instance.
         kind: The change.
+        members: The member ids ``load_for_state`` read for the instance's
+            unloaded collections (taken from ``MEMBERS_INFO_KEY``).
         keys: Key ring for ``hash`` columns.
         json_encoder: Host encoder for types ``encode_value`` does not handle.
         global_redact: Attribute keys or column names redacted when the column
@@ -355,14 +407,20 @@ def entity_state(
         ):
             value = None  # as entity_changes renders a column never set
         result[spec.key] = _render(value, spec.policy, keys, json_encoder)
+    loaded = members or {}
     for key in _tracked(state.mapper):
-        members = state.dict.get(key, _MISSING)
-        if members is _MISSING:
+        in_memory = state.dict.get(key, _MISSING)
+        ids: list[JSONValue] = []
+        if in_memory is not _MISSING:
+            ids.extend(sorted(_member_ids(in_memory)))
+        elif key in loaded:
+            in_db, added, removed = loaded[key]
+            found = set(in_db).difference(_member_ids(removed))
+            ids.extend(sorted(found.union(_member_ids(added))))
+        else:
             # A new instance's collection that was never touched is empty.
             result[key] = [] if kind == "created" else UNKNOWN
             continue
-        ids: list[JSONValue] = []
-        ids.extend(sorted(_member_ids(members)))
         result[key] = ids
     return result
 
@@ -376,15 +434,25 @@ def _member_ids(members: Any) -> Iterator[str]:
             yield object_id
 
 
-# The total number of mappers the modes were read from (-1: not read yet)
-# and the modes per object type, replaced together.
-_modes: tuple[int, dict[str, frozenset[RecordState | None]]] = (-1, {})
+_MappersKey = tuple[frozenset["weakref.ref[Any]"], int]
+
+# The registries and the total number of mappers the modes were read from
+# (None: not read yet) and the modes per object type, replaced together.
+_modes: tuple[_MappersKey | None, dict[str, frozenset[RecordState | None]]] = (
+    None,
+    {},
+)
 _modes_lock = threading.Lock()
 
 
-def _mapper_count() -> int:
-    # Every registry of the process (private in SQLAlchemy 2.0 and 2.1).
-    return sum(len(reg.mappers) for reg in mapperlib._all_registries())
+def _mappers_key() -> _MappersKey:
+    # Every registry of the process (private in SQLAlchemy 2.0 and 2.1), by
+    # weak reference: one that is gone no longer equals a live one.
+    registries = list(mapperlib._all_registries())
+    return (
+        frozenset(weakref.ref(reg) for reg in registries),
+        sum(len(reg.mappers) for reg in registries),
+    )
 
 
 def modes_of(object_type: str) -> frozenset[RecordState | None]:
@@ -392,8 +460,9 @@ def modes_of(object_type: str) -> frozenset[RecordState | None]:
 
     Looks at every mapped ``Audited`` class imported in the process whose
     entries are written with that ``object_type``: a trail is not given its
-    models. The result is read once and read again when a mapper is added,
-    as ``by_actor_type`` reads the model rules.
+    models. The result is read once and read again when the set of
+    registries or the number of mappers changes, as ``by_actor_type`` reads
+    the model rules.
 
     Args:
         object_type: An ``object_type``.
@@ -403,13 +472,13 @@ def modes_of(object_type: str) -> frozenset[RecordState | None]:
         imported.
     """
     global _modes
-    count, by_type = _modes
-    if count != _mapper_count():
+    key, by_type = _modes
+    if key != _mappers_key():
         # Imported here: the listener imports this module.
         from audit_trail.listener import _subclasses
 
         with _modes_lock:
-            count = _mapper_count()
+            key = _mappers_key()
             found: dict[str, set[RecordState | None]] = {}
             for cls in _subclasses(Audited):
                 if inspect(cls, raiseerr=False) is None:
@@ -417,6 +486,6 @@ def modes_of(object_type: str) -> frozenset[RecordState | None]:
                 found.setdefault(object_type_for(cls), set()).add(
                     options_of(cls).record_state
                 )
-            by_type = {key: frozenset(modes) for key, modes in found.items()}
-            _modes = (count, by_type)
+            by_type = {name: frozenset(modes) for name, modes in found.items()}
+            _modes = (key, by_type)
     return by_type.get(object_type, frozenset())

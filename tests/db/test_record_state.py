@@ -8,7 +8,16 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import Column, Engine, ForeignKey, MetaData, Table
+from sqlalchemy import (
+    Column,
+    Engine,
+    ForeignKey,
+    ForeignKeyConstraint,
+    MetaData,
+    Table,
+    func,
+    select,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -18,6 +27,7 @@ from sqlalchemy.orm import (
     relationship,
     sessionmaker,
 )
+from sqlalchemy.orm.exc import ObjectDeletedError
 
 from audit_trail import Audited, AuditOptions, AuditTrail, TypeRule, Visibility
 from audit_trail.checks import check_models
@@ -49,6 +59,7 @@ class Models:
     Circle: Any
     Parent: Any
     Kid: Any
+    Pair: Any
 
 
 @pytest.fixture
@@ -167,11 +178,41 @@ def models(engine: Engine, schema: str) -> Iterator[Models]:
 
         __audit__ = AuditOptions(track_relationships={"tags"}, record_state="on_delete")
 
+    class RsPair(Base, Audited):
+        __tablename__ = "rs_pair"
+        a: Mapped[int] = mapped_column(primary_key=True)
+        b: Mapped[int] = mapped_column(primary_key=True)
+        body: Mapped[str | None] = mapped_column(deferred=True)
+        tags: Mapped[list[Tag]] = relationship(
+            secondary=Table(
+                "rs_pair_tags",
+                Base.metadata,
+                Column("a", primary_key=True),
+                Column("b", primary_key=True),
+                Column("tag_id", ForeignKey("rs_tag.id"), primary_key=True),
+                ForeignKeyConstraint(
+                    ["a", "b"], ["rs_pair.a", "rs_pair.b"], ondelete="CASCADE"
+                ),
+            )
+        )
+
+        __audit__ = AuditOptions(track_relationships={"tags"}, record_state="on_delete")
+
     Base.metadata.create_all(engine)
     yield Models(
-        Tag, Item, Gone, Plain, RsAnimal, RsDog, RsShape, RsCircle, RsParent, RsKid
+        Tag,
+        Item,
+        Gone,
+        Plain,
+        RsAnimal,
+        RsDog,
+        RsShape,
+        RsCircle,
+        RsParent,
+        RsKid,
+        RsPair,
     )
-    forget_record_state(Item, Gone, RsAnimal, RsShape, RsParent, RsKid)
+    forget_record_state(Item, Gone, RsAnimal, RsShape, RsParent, RsKid, RsPair)
 
 
 def forget_record_state(*models: Any) -> None:
@@ -405,40 +446,55 @@ def test_a_cascade_loads_in_one_select_per_mapper_and_relationship(
 ) -> None:
     with sync_env.factory() as session:
         tags = [models.Tag(id=1), models.Tag(id=2)]
-        kids = [
-            models.Kid(id=i, body=f"b{i}", tags=tags[: i % 3]) for i in range(1, 21)
-        ]
-        session.add_all([*tags, models.Parent(id=1, name="p", note="n", kids=kids)])
+        session.add_all(tags)
+        for parent_id in (1, 2):
+            kids = [
+                models.Kid(id=parent_id * 100 + i, body=f"b{i}", tags=tags[: i % 3])
+                for i in range(1, 21)
+            ]
+            session.add(models.Parent(id=parent_id, name="p", note="n", kids=kids))
         session.commit()
-    with sync_env.factory() as session, record_statements(sync_env.engine) as log:
-        parent = session.get_one(models.Parent, 1)
-        session.delete(parent)  # loads the kids to cascade
-        log.recording = True
-        session.flush()
-        log.recording = False
-        session.commit()
-    selects = [sql for sql in log.statements if sql.lstrip().startswith("SELECT")]
-    # The parent's note, the kids' bodies, the kids' tags.
-    assert len(selects) == 3
+
+    def delete_parent(parent_id: int) -> list[str]:
+        with sync_env.factory() as session, record_statements(sync_env.engine) as log:
+            session.delete(session.get_one(models.Parent, parent_id))  # loads kids
+            log.recording = True
+            session.flush()
+            log.recording = False
+            session.commit()
+        return [sql for sql in log.statements if sql.lstrip().startswith("SELECT")]
+
+    # Without the option, the flush loads each kid's tags itself, to delete
+    # its association rows.
+    parent_options, kid_options = models.Parent.__audit__, models.Kid.__audit__
+    forget_record_state(models.Parent, models.Kid)
+    baseline = delete_parent(2)
+    models.Parent.__audit__, models.Kid.__audit__ = parent_options, kid_options
+    # The parent's note, the kids' bodies, the kids' tag ids.
+    assert len(delete_parent(1)) == len(baseline) + 3
 
     deleted = {
         row["object_id"]: row["data"]
         for row in rows_of(sync_env, "RsKid")
         if row["verb"] == "entity.deleted"
     }
-    assert len(deleted) == 20
-    assert deleted["5"]["state"] == {
-        "id": 5,
+    assert len(deleted) == 40
+    assert deleted["105"]["state"] == {
+        "id": 105,
         "parent_id": 1,
         "body": "b5",
         "tags": ["1", "2"],
     }
-    assert deleted["3"]["state"]["tags"] == []
-    assert deleted["5"]["changes"]["body"] == ["<unknown>", None]
-    (parent_deleted,) = [
-        row for row in rows_of(sync_env, "RsParent") if row["verb"] == "entity.deleted"
-    ]
-    assert parent_deleted["data"]["state"]["note"] == "n"
+    assert deleted["103"]["state"]["tags"] == []
+    assert deleted["105"]["changes"]["body"] == ["<unknown>", None]
+    assert "state" not in deleted["205"]
+    parents_deleted = {
+        row["object_id"]: row["data"]
+        for row in rows_of(sync_env, "RsParent")
+        if row["verb"] == "entity.deleted"
+    }
+    assert parents_deleted["1"]["state"]["note"] == "n"
+    assert "state" not in parents_deleted["2"]
 
 
 @each_session_kind
@@ -474,6 +530,188 @@ def test_orphans_get_a_complete_state(env: Env, models: Models) -> None:
     assert deleted["2"]["state"]["body"] == "b2"
     # The diff is the one of an explicit delete.
     assert deleted["1"]["changes"]["body"] == ["<unknown>", None]
+
+
+@dataclass
+class Passive:
+    Owner: Any
+    Pet: Any
+
+
+@pytest.fixture(params=["nullable", "not-null", "delete-orphan"])
+def passive(
+    request: pytest.FixtureRequest, engine: Engine, schema: str
+) -> Iterator[Passive]:
+    # A tracked passive_deletes collection the database deletes by its
+    # ON DELETE CASCADE foreign key.
+    class Base(DeclarativeBase):
+        metadata = MetaData(schema=schema)
+
+    class Owner(Base, Audited):
+        __tablename__ = "rs_pd_owner"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        name: Mapped[str]
+        pets: Mapped[list[Pet]] = relationship(
+            passive_deletes=True,
+            cascade=(
+                "all, delete-orphan"
+                if request.param == "delete-orphan"
+                else "save-update, merge"
+            ),
+        )
+
+        __audit__ = AuditOptions(object_type="RsPdOwner", track_relationships={"pets"})
+
+    class Pet(Base):
+        __tablename__ = "rs_pd_pet"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        owner_id: Mapped[int | None] = mapped_column(
+            ForeignKey("rs_pd_owner.id", ondelete="CASCADE"),
+            nullable=request.param == "nullable",
+        )
+
+    Base.metadata.create_all(engine)
+    try:
+        yield Passive(Owner, Pet)
+    finally:
+        Owner.__audit__ = AuditOptions()
+        Base.registry.dispose()
+
+
+def app_dml(log: Any) -> list[str]:
+    return [
+        sql
+        for sql in log.statements
+        if "rs_pd_" in sql and not sql.lstrip().startswith("SELECT")
+    ]
+
+
+@pytest.mark.parametrize("mode", ["on_delete", "always"])
+def test_loading_never_changes_the_flush(
+    sync_env: Env, passive: Passive, mode: str
+) -> None:
+    Owner, Pet = passive.Owner, passive.Pet
+    with sync_env.factory() as session:
+        for owner_id in (1, 2):
+            pets = [Pet(id=owner_id * 10 + i) for i in (1, 2)]
+            session.add(Owner(id=owner_id, name="o", pets=pets))
+        session.commit()
+
+    def change(owner_id: int, record_state: Any) -> list[str]:
+        Owner.__audit__ = AuditOptions(
+            object_type="RsPdOwner",
+            track_relationships={"pets"},
+            record_state=record_state,
+        )
+        with sync_env.factory() as session, record_statements(sync_env.engine) as log:
+            owner = session.get_one(Owner, owner_id)
+            if mode == "on_delete":
+                session.delete(owner)
+            else:
+                owner.name = "p"
+            log.recording = True
+            session.commit()
+        return app_dml(log)
+
+    # The same statements, with and without the state.
+    assert change(2, mode) == change(1, None)
+
+    with sync_env.engine.connect() as conn:
+        rows = conn.execute(select(Pet.id, Pet.owner_id).order_by(Pet.id)).all()
+    if mode == "on_delete":
+        assert rows == []  # deleted by the database
+    else:
+        assert rows == [(11, 1), (12, 1), (21, 2), (22, 2)]
+    verb = "entity.deleted" if mode == "on_delete" else "entity.updated"
+    (entry,) = [
+        row
+        for row in rows_of(sync_env, "RsPdOwner")
+        if row["verb"] == verb and row["object_id"] == "2"
+    ]
+    assert entry["data"]["state"]["pets"] == ["21", "22"]
+
+
+def test_a_composite_key_is_loaded(sync_env: Env, models: Models) -> None:
+    with sync_env.factory() as session:
+        tags = [models.Tag(id=1), models.Tag(id=2)]
+        session.add_all(
+            [
+                *tags,
+                models.Pair(a=1, b=1, body="x", tags=tags),
+                models.Pair(a=1, b=2, body="y", tags=tags[:1]),
+                models.Pair(a=2, b=1, body="z"),
+            ]
+        )
+        session.commit()
+    with sync_env.factory() as session:
+        for pair in session.scalars(select(models.Pair)).all():
+            assert "body" not in pair.__dict__
+            session.delete(pair)
+        session.commit()
+
+    states = {
+        row["object_id"]: row["data"]["state"]
+        for row in rows_of(sync_env, "RsPair")
+        if row["verb"] == "entity.deleted"
+    }
+    assert states == {
+        '["1","1"]': {"a": 1, "b": 1, "body": "x", "tags": ["1", "2"]},
+        '["1","2"]': {"a": 1, "b": 2, "body": "y", "tags": ["1"]},
+        '["2","1"]': {"a": 2, "b": 1, "body": "z", "tags": []},
+    }
+
+
+def test_loading_batches_500_rows(sync_env: Env, models: Models) -> None:
+    with sync_env.factory() as session:
+        tag = models.Tag(id=1)
+        session.add(tag)
+        session.add_all(
+            models.Gone(id=i, name="g", body=f"b{i}", tags=[tag] if i % 2 else [])
+            for i in range(1, 502)
+        )
+        session.commit()
+    with sync_env.factory() as session, record_statements(sync_env.engine) as log:
+        for gone in session.scalars(select(models.Gone)).all():
+            session.delete(gone)
+        log.recording = True
+        session.commit()
+    selects = [sql for sql in log.statements if sql.lstrip().startswith("SELECT")]
+    # Two batches for the bodies and two for the tag ids; the flush loads
+    # each object's tags itself to delete its association rows.
+    assert len([sql for sql in selects if "rs_gone.body" in sql]) == 2
+    assert len([sql for sql in selects if "LEFT OUTER JOIN" in sql]) == 2
+
+    states = {
+        row["object_id"]: row["data"]["state"]
+        for row in rows_of(sync_env, "RsGone")
+        if row["verb"] == "entity.deleted"
+    }
+    assert len(states) == 501
+    assert states["500"] == {"id": 500, "name": "g", "body": "b500", "tags": []}
+    assert states["501"] == {"id": 501, "name": "g", "body": "b501", "tags": ["1"]}
+
+
+@pytest.mark.parametrize("loaded", [False, True], ids=["columns", "collection"])
+def test_a_row_gone_before_loading_fails_the_flush(
+    sync_env: Env, models: Models, loaded: bool
+) -> None:
+    with sync_env.factory() as session:
+        session.add(models.Gone(id=1, name="g", body="b"))
+        session.commit()
+    with sync_env.factory() as session:
+        gone = session.get_one(models.Gone, 1)
+        if loaded:
+            assert gone.body == "b"  # only the tags need loading
+        table = models.Gone.__table__
+        session.connection().execute(table.delete().where(table.c.id == 1))
+        session.delete(gone)
+        with pytest.raises(ObjectDeletedError, match="Gone 1: the row is gone"):
+            session.flush()
+        session.rollback()
+
+    assert [row["verb"] for row in rows_of(sync_env, "RsGone")] == ["entity.created"]
+    with sync_env.engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(table)) == 1
 
 
 def test_no_entry_loads_nothing(sync_env: Env, models: Models) -> None:

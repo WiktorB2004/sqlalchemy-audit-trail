@@ -169,6 +169,39 @@ def test_modes_of_is_read_again_when_a_mapper_is_added() -> None:
         Base.registry.dispose()
 
 
+def test_modes_of_is_read_again_when_the_registries_change() -> None:
+    # One registry gone and another added with as many mappers: the total
+    # stays the same, the set of registries does not.
+    class Old(DeclarativeBase):
+        pass
+
+    class Dropped(Old):
+        __tablename__ = "modes_dropped"
+        id: Mapped[int] = mapped_column(primary_key=True)
+
+    new: Any = None
+    try:
+        assert modes_of("ModesSwapped") == set()
+        Old.registry.dispose()
+
+        class New(DeclarativeBase):
+            pass
+
+        new = New
+
+        class Swapped(New, Audited):
+            __tablename__ = "modes_swapped"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            __audit__ = AuditOptions(object_type="ModesSwapped", record_state="always")
+
+        assert modes_of("ModesSwapped") == {"always"}
+        Swapped.__audit__ = AuditOptions(object_type="ModesSwapped")
+    finally:
+        Old.registry.dispose()
+        if new is not None:
+            new.registry.dispose()
+
+
 def test_context_helpers_are_exposed(engine: Engine) -> None:
     audit = AuditTrail(engine, events=[])
     assert audit.context is context
