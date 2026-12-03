@@ -112,9 +112,18 @@ _ERASED_PAYLOAD = (
     f"(SELECT coalesce(jsonb_object_agg(f.k, {_erase('f.v')}), '{{}}'::jsonb) "
     f"FROM jsonb_each(data -> 'payload') AS f(k, v)) ELSE {_MARK} END"
 )
+# Keys of data.state are kept and each value is erased whole, a collection's
+# member ids too.
+_ERASED_STATE = (
+    "CASE WHEN jsonb_typeof(data -> 'state') = 'object' THEN "
+    f"(SELECT coalesce(jsonb_object_agg(f.k, {_erase('f.v')}), '{{}}'::jsonb) "
+    f"FROM jsonb_each(data -> 'state') AS f(k, v)) ELSE {_MARK} END"
+)
 _ERASED_DATA = (
-    f"jsonb_set(jsonb_set(data, '{{changes}}', {_ERASED_CHANGES}, false), "
-    f"'{{payload}}', {_ERASED_PAYLOAD}, false)"
+    "jsonb_set(jsonb_set(jsonb_set("
+    f"data, '{{changes}}', {_ERASED_CHANGES}, false), "
+    f"'{{payload}}', {_ERASED_PAYLOAD}, false), "
+    f"'{{state}}', {_ERASED_STATE}, false)"
 )
 
 # The integrity groups scrub_actor erases.
@@ -311,13 +320,14 @@ def scrub(
     """Erase the values an object's entries hold, and record it.
 
     In every matching ``audit_activity`` row (except the library's own
-    ``audit.*`` entries), each non-null value in ``data.changes`` and
-    ``data.payload`` becomes ``"[erased]"``, and ``object_label`` becomes
-    ``NULL``. Field keys stay, so the history still shows what changed; a
-    ``null`` stays ``null``. Column changes keep their ``[old, new]`` shape
-    and relationship changes their ``added``/``removed`` lists, with every id
-    erased; a payload value is erased whole, including anything nested in
-    it. ``data.context`` is left to ``scrub_actor``.
+    ``audit.*`` entries), each non-null value in ``data.changes``,
+    ``data.payload`` and ``data.state`` becomes ``"[erased]"``, and
+    ``object_label`` becomes ``NULL``. Field keys stay, so the history still
+    shows what changed; a ``null`` stays ``null``. Column changes keep their
+    ``[old, new]`` shape and relationship changes their ``added``/``removed``
+    lists, with every id erased; a payload or state value is erased whole,
+    including anything nested in it (a collection's member ids too).
+    ``data.context`` is left to ``scrub_actor``.
 
     With ``scope_ids``, only entries whose ``scope_id`` is one of them are
     erased: an empty collection erases nothing, and an entry without a scope
@@ -505,7 +515,7 @@ def reapply(
     Args:
         connection: Connection whose role may update the audit tables.
         tables: Audit tables built with integrity.
-        scrub_ids: ``audit_activity`` rows whose label, changes and payload
+        scrub_ids: ``audit_activity`` rows whose label, changes, payload and state
             to erase, as ``scrub`` does.
         actor_ids: ``audit_activity`` rows whose context keys to remove, as
             ``scrub_actor`` does.
@@ -645,7 +655,7 @@ def _reason(reason: str | None) -> dict[str, JSONValue]:
 
 
 def _erase_values(activity: Table) -> dict[str, Any]:
-    """The ``SET`` of a scrub: label, changes and payload erased, stamped."""
+    """The ``SET`` of a scrub: label, changes, payload and state erased, stamped."""
     return {
         "object_label": null(),
         "data": literal_column(_ERASED_DATA, JSONB),

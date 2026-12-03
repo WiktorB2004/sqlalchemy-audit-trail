@@ -32,6 +32,7 @@ from audit_trail import Audited, AuditEvent, AuditOptions, AuditTrail, event, li
 from audit_trail import events as events_module
 from audit_trail.config import DURABLE_POOL_SIZE, DURABLE_POOL_TIMEOUT
 from audit_trail.context import bind, context, current_context, set_actor
+from audit_trail.diff import options_of
 from audit_trail.events import EventRegistryError, Severity
 from audit_trail.listener import installed_trail
 from audit_trail.maintenance import PartitionManager
@@ -125,6 +126,22 @@ def test_pseudonymize_uses_the_configured_key(engine: Engine) -> None:
         AuditTrail(engine, events=[]).pseudonymize("x", purpose="login")
     with pytest.raises(ValueError, match="shorter"):
         AuditTrail(engine, pseudonymize_key=b"short", events=[])
+
+
+def test_record_state_is_checked_and_inherited() -> None:
+    assert AuditOptions().record_state is None
+    for mode in ("on_delete", "always"):
+        assert AuditOptions(record_state=mode).record_state == mode
+    with pytest.raises(ValueError, match="record_state"):
+        AuditOptions(record_state="sometimes")  # type: ignore[arg-type]
+
+    class Parent(Audited):
+        __audit__ = AuditOptions(record_state="always")
+
+    class Child(Parent):
+        pass
+
+    assert options_of(Child).record_state == "always"
 
 
 def test_context_helpers_are_exposed(engine: Engine) -> None:

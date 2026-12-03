@@ -68,6 +68,7 @@ Set the policy where the column is defined, with `mapped_column(info={"audit": .
 | `scope` | callable returning the scope id (e.g. a tenant), stored in `scope_id` |
 | `target` | callable returning the parent object as `Target(type, id)` or a `(type, id)` tuple |
 | `visibility` | read rules per actor type, `{actor_type: TypeRule(...)}`, applied by `by_actor_type(..., models=Base)` (see [below](#visibility-rules)) |
+| `record_state` | `"always"` or `"on_delete"`: store the row's state next to the diff (see [below](#row-state)) |
 
 ### Labels, scope and target
 
@@ -157,6 +158,39 @@ audit = AuditTrail(
 - **Rules only hide more.** A model rule also narrows an actor type mapped to `UNRESTRICTED` (in the example, an `admin` rule on `Invoice` would apply to admins). An actor type that is not in the mapping still gets `by_actor_type`'s `default`, which shows nothing.
 - **The models are read on the first read of the trail,** not when the resolver is built, so the order of imports does not matter; they are read again when a registry gains mappers.
 - **Hidden fields are checked.** Every hidden field must be an audited column or a tracked collection relationship (see [relationships](#relationships)) of the model. With `models=`, the same check applies to the mapping's (and `default`'s) `types` rules for a model's `object_type`, so a `types` rule naming a field that only a custom event of that `object_type` carries raises too. A field that fails makes the read raise a `ValueError` naming the model, the actor type and the field, until it is fixed; `check_models()` reports the model rules' fields as `unknown-hidden-field`, so CI catches them without building a resolver.
+
+### Row state
+
+A diff says what changed, not what the row looked like. With `record_state`, a model's entries also carry the row's state in `data["state"]`:
+
+```python
+class Contract(Base, Audited):
+    __tablename__ = "contract"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    status: Mapped[str]
+    terms: Mapped[str] = mapped_column(deferred=True)
+    parties: Mapped[list[Party]] = relationship(secondary=contract_parties)
+
+    __audit__ = AuditOptions(
+        track_relationships={"parties"},
+        record_state="always",
+    )
+```
+
+| Mode | Entries with a state |
+|---|---|
+| `"always"` | every `entity.*` entry: the state after the change, for `entity.deleted` the state before it |
+| `"on_delete"` | `entity.deleted` only, so the record of a deleted row is complete |
+| `None` (default) | none |
+
+- **What it holds.** Every audited column under its [policy](#column-policies): `"exclude"` columns are left out, `"redact"` ones are `"***"` and `"hash"` ones hashed. Tracked collections (see [relationships](#relationships)) are the sorted ids of their members.
+- **Nothing is missing.** Before the flush, the library loads the columns and tracked collections that are not loaded (deferred or expired) of each object whose entry will carry a state, in one `SELECT` per object. The diff in `data["changes"]` stays as it is without the option, so a deleted object's deferred column that was never loaded is still `"<unknown>"` there. Only values SQL writes during the flush and does not fetch back (see [below](#timestamps-and-other-columns-set-by-sql)) are `"<unknown>"` in the state too, as are columns of an object deleted as an orphan by the flush.
+- **No extra entries.** An update that changes nothing still writes no entry.
+- **Reading.** `audit.query.state_at(session, "Contract", "7", at)` (and `astate_at`) returns the state of a record at a point in time, for a model with `"always"`: the state of the newest `entity.*` entry at or before `at`, or `None` when there is none or it is an `entity.deleted`. It applies the default visibility and masks hidden fields, and returns `None` when the caller may not see that entry. It raises `ValueError` when a mapped `Audited` model with that `object_type` is imported and does not use `"always"`, and when the entry has no state (it was written before the option was set). An entry's `created_at` is the start of its database transaction. See [querying](querying.md#row-state).
+- **Cost.** `"always"` stores the row next to the diff, so the model's entries are about twice as large, and a flush that changes a deferred column's object loads its other deferred columns. `"on_delete"` costs one `SELECT` per deleted object that has unloaded columns or collections.
+- **Privacy.** The state stores every audited column on every entry, not only those that changed: a value set once stays in every later entry. Column policies, [visibility](visibility.md) (`hidden_fields` masks a state value whole) and [`scrub()`](privacy.md) (which erases every state value) cover the state as they cover the diff.
+- **Integrity.** `record_state` cannot yet be combined with [integrity](integrity.md): installing a trail with `integrity` raises `AuditOptionError` when an imported model sets it, and so does a flush of such a model imported later.
 
 ### JSON columns
 

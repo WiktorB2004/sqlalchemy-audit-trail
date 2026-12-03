@@ -57,11 +57,19 @@ from sqlalchemy import event, inspect
 from sqlalchemy.exc import MissingGreenlet, StatementError
 from sqlalchemy.orm import Session, sessionmaker
 
-from audit_trail._compaction import FieldChange
+from audit_trail._compaction import ActivityData, FieldChange
+from audit_trail._state import (
+    LOADED_INFO_KEY,
+    entity_state,
+    load_for_state,
+    records_state,
+)
 from audit_trail.context import AuditContext, ContextSnapshot, resolve_context
 from audit_trail.diff import (
     _FLUSH_CAPTURE_KEY,
+    UNKNOWN,
     USE_CONTEXT,
+    AuditOptionError,
     ChangeKind,
     entity_changes,
     object_id_of,
@@ -181,8 +189,14 @@ def install(
             factory: no ``sync_session_class`` was given), or an
             ``AuditTrail`` is already installed on it, a base class or a
             subclass of it.
+        AuditOptionError: ``trail`` has ``integrity`` and an ``Audited``
+            model imported so far sets ``record_state``.
     """
     cls = _session_class(session_factory)
+    if trail.integrity is not None:
+        for model in _subclasses(Audited):
+            if inspect(model, raiseerr=False) is not None:
+                _check_record_state(trail, model)
     other = next(
         (c for c in _installed if issubclass(cls, c) or issubclass(c, cls)), None
     )
@@ -202,6 +216,17 @@ def install(
     event.listen(cls, "after_rollback", _after_rollback)
     _installed[cls] = trail
     _track_all_relationships()
+
+
+def _check_record_state(trail: AuditTrail, model: type[Any]) -> None:
+    # Integrity hashes every key of data but changes and payload into the
+    # row's leaf, so a scrubbed data.state would fail verification.
+    if trail.integrity is not None and options_of(model).record_state is not None:
+        raise AuditOptionError(
+            f"{model.__qualname__}: AuditOptions.record_state needs 0.8.0 "
+            "integrity support and cannot be used with AuditTrail(integrity=...) "
+            "yet"
+        )
 
 
 def installed_trail(session: Session) -> AuditTrail | None:
@@ -395,8 +420,24 @@ class _Listener:
             # A deleted instance's memberships end with it; its delta, if
             # any, is dropped.
             changes.update(relationship_changes)
+        else:
+            # Columns loaded only for the state: the diff stays as without it.
+            for key in inspect(obj).info.pop(LOADED_INFO_KEY, ()):
+                if key in changes:
+                    changes[key] = [UNKNOWN, None]
         if kind == "updated" and not changes:
             return None
+        data: ActivityData = {"v": ENVELOPE_VERSION, "changes": changes}
+        if records_state(type(obj), kind):
+            _check_record_state(trail, type(obj))
+            data["state"] = entity_state(
+                obj,
+                kind,
+                keys=trail.keys,
+                json_encoder=trail.json_encoder,
+                global_redact=trail.global_redact,
+            )
+        data["context"] = context
         options = options_of(type(obj))
         scope = resolve_scope(obj, options)
         target_type, target_id = resolve_target(obj, options) or (None, None)
@@ -411,7 +452,7 @@ class _Listener:
             "target_id": target_id,
             "actor_id": ctx.actor_id,
             "scope_id": ctx.scope_id if scope is USE_CONTEXT else scope,
-            "data": {"v": ENVELOPE_VERSION, "changes": changes, "context": context},
+            "data": data,
         }
 
 
@@ -633,6 +674,7 @@ def _before_flush(
         session.info.pop(_FLUSH_CAPTURE_KEY, None)
     else:
         session.info[_FLUSH_CAPTURE_KEY] = {}
+        load_for_state(session)
 
 
 def _after_flush_postexec(session: Session, flush_context: UOWTransaction) -> None:

@@ -44,6 +44,11 @@ if TYPE_CHECKING:
 
 OnError = Literal["log", "raise"]
 
+RecordState = Literal["on_delete", "always"]
+"""When a model's ``entity.*`` entries carry the row's state, ``data.state``."""
+
+_RECORD_STATES: tuple[RecordState, ...] = ("on_delete", "always")
+
 DURABLE_POOL_SIZE = 5
 """Connections in the durable engine the library builds."""
 
@@ -107,10 +112,18 @@ class AuditOptions:
             to that actor type's ``Visibility`` for the model's
             ``object_type``. They only hide more: an actor type that
             ``by_actor_type`` does not map still gets its ``default``.
+        record_state: Store the row's state in ``data.state`` (see the models
+            guide): ``"always"`` on every ``entity.*`` entry, the state after
+            the change (before it for a delete), which ``query.state_at``
+            reads; ``"on_delete"`` on ``entity.deleted`` entries only, with
+            unloaded columns and tracked collections loaded before the
+            delete. ``None`` (the default) stores no state.
 
     Raises:
         TypeError: ``visibility`` is not a mapping of ``str`` actor types to
             ``TypeRule``.
+        ValueError: ``record_state`` is not ``None``, ``"on_delete"`` or
+            ``"always"``.
     """
 
     severity: IntEnum | None = None
@@ -122,8 +135,14 @@ class AuditOptions:
     scope: Callable[[Any], object] | None = None
     target: Callable[[Any], Target | tuple[str, object] | None] | None = None
     visibility: Mapping[str, TypeRule] = field(default_factory=dict)
+    record_state: RecordState | None = None
 
     def __post_init__(self) -> None:
+        if self.record_state is not None and self.record_state not in _RECORD_STATES:
+            raise ValueError(
+                f"AuditOptions.record_state must be None, 'on_delete' or 'always', "
+                f"got {self.record_state!r}"
+            )
         if not isinstance(self.visibility, Mapping):
             raise TypeError(
                 "AuditOptions.visibility must be a mapping of actor types to TypeRule"
@@ -748,14 +767,15 @@ class AuditTrail:
     ) -> ScrubResult:
         """Erase the values the entries of one object hold.
 
-        Every non-null value in ``data.changes`` and ``data.payload`` of the
-        object's entries becomes ``"[erased]"`` (field keys stay, ``null``
-        stays ``null``) and ``object_label`` becomes ``NULL``. ``data.context``
-        is left to ``scrub_actor``. Runs in one transaction on ``engine``
-        together with an ``audit.scrubbed`` entry recording who scrubbed
-        which object and how many rows, without any erased value; nothing is
-        committed if either fails. With ``auto_create_partitions``, the
-        partitions of the current month are ensured first.
+        Every non-null value in ``data.changes``, ``data.payload`` and
+        ``data.state`` of the object's entries becomes ``"[erased]"`` (field
+        keys stay, ``null`` stays ``null``) and ``object_label`` becomes
+        ``NULL``. ``data.context`` is left to ``scrub_actor``. Runs in one
+        transaction on ``engine`` together with an ``audit.scrubbed`` entry
+        recording who scrubbed which object and how many rows, without any
+        erased value; nothing is committed if either fails. With
+        ``auto_create_partitions``, the partitions of the current month are
+        ensured first.
 
         Args:
             object_type: Stored ``object_type`` of the object.

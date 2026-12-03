@@ -43,11 +43,15 @@ class ActivityData(_ActivityDataBase, total=False):
         v: Envelope version.
         changes: ``entity.*`` changes keyed by attribute name.
         payload: Payload of a custom event.
+        state: The row's state, for a model with ``record_state``: its
+            audited columns and tracked collections (member ids) after the
+            change, or before it for ``entity.deleted``.
         context: Request context snapshot taken when the entry was written.
     """
 
     changes: dict[str, FieldChange]
     payload: dict[str, JSONValue]
+    state: dict[str, JSONValue]
     context: ContextSnapshot
 
 
@@ -121,8 +125,9 @@ def compact_rows(
     The merged row takes ``id``, ``created_at``, ``correlation_id`` and the
     output position of the group's lowest-id row; the other rows of the group
     are removed. ``severity`` is the highest of the group. ``object_label``,
-    ``target_type``, ``target_id``, ``scope_id`` and ``data.context`` come from
-    the last row. Every other row keeps its position, so input sorted by ``id``
+    ``target_type``, ``target_id``, ``scope_id``, ``data.state`` (the newest
+    state, if the last row has one) and ``data.context`` come from the last
+    row. Every other row keeps its position, so input sorted by ``id``
     in either direction stays sorted.
 
     A group is returned as is when its rows have different ``actor_id``
@@ -209,6 +214,8 @@ def _merge(group: Sequence[ActivityRow]) -> ActivityRow | None:
     if verb is Crud.UPDATED and not changes:
         return None
     data: ActivityData = {"v": last["data"]["v"], "changes": changes}
+    if "state" in last["data"]:
+        data["state"] = last["data"]["state"]
     if "context" in last["data"]:
         data["context"] = last["data"]["context"]
     return {
