@@ -23,6 +23,7 @@ from audit_trail import (
     AuditWriteError,
     Cursor,
     LabelResolver,
+    OperationCursor,
     OperationPage,
     Page,
     TransactionHeader,
@@ -198,6 +199,15 @@ def parse_cursor(token: str | None) -> Cursor | None:
         return None
     try:
         return Cursor.decode(token)
+    except ValueError:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "bad cursor") from None
+
+
+def parse_operation_cursor(token: str | None) -> OperationCursor | None:
+    if token is None:
+        return None
+    try:
+        return OperationCursor.decode(token)
     except ValueError:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "bad cursor") from None
 
@@ -409,7 +419,7 @@ async def operation_feed(
     page = await audit.query.alist_operations(
         session,
         visibility=tenant_visibility(user),
-        cursor=parse_cursor(cursor),
+        cursor=parse_operation_cursor(cursor),
         limit=limit,
     )
     return operations_out(page)

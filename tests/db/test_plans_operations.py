@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 from audit_trail.maintenance import ensure_partitions
-from audit_trail.query import AuditQuery, Cursor
+from audit_trail.query import AuditQuery, OperationCursor
 from tests.conftest import with_driver
 from tests.db.listener_support import Sev, create_trail
 from tests.db.plan_support import (
@@ -46,8 +46,13 @@ CORRELATION = (
 # Below the cursor in February: the operation of minutes 100 to 109, which
 # has a row at the cursor and was listed before, then the transaction of
 # minute 105, the operation of minutes 110 to 119, minute 115, the operation
-# spanning January, and minute 125.
-CURSOR = Cursor(datetime(2026, 2, 20, tzinfo=UTC) - timedelta(minutes=100), 0)
+# spanning January, and minute 125. The walk started in March: entries of
+# April are newer than its first page.
+CURSOR = OperationCursor(
+    datetime(2026, 2, 20, tzinfo=UTC) - timedelta(minutes=100),
+    0,
+    (datetime(2026, 3, 20, tzinfo=UTC) - timedelta(minutes=1), 2**62),
+)
 LIMIT = 5
 
 ALL = {
@@ -141,12 +146,14 @@ def check_page(operations: list[Any]) -> None:
 def kind_of(item: Explained) -> str:
     statement = item.statement
     by = "correlation" if "correlation_id IN" in statement else "transaction"
+    if "LATERAL" in statement:
+        return "listed before"
     if "audit_transaction" in statement:
         return "transaction"
     if "GROUP BY" in statement:
         return f"counts by {by}"
     if "DISTINCT" in statement:
-        return "listed before" if by == "correlation" else "boundary"
+        return "boundary"
     if "LIMIT" in statement:
         return "stage 1"
     return f"oldest by {by}"
@@ -159,6 +166,24 @@ def plans_by_kind(notices: list[str]) -> dict[str, list[dict[str, Any]]]:
     for plan in (plan for kind in plans.values() for plan in kind):
         check_custom(plan)
     return plans
+
+
+def check_probe(plan: dict[str, Any]) -> None:
+    assert relations(plan) == {
+        "audit_activity_40_p2026_02",
+        "audit_activity_40_p2026_03",
+    }
+    # One loop of the Limit per id (a single id is inlined, without a
+    # Nested Loop over the VALUES).
+    (limit,) = [node for node in nodes(plan) if node["Node Type"] == "Limit"]
+    probes = limit["Actual Loops"]
+    assert probes >= 1
+    assert not [node for node in nodes(plan) if "Sort" in node["Node Type"]]
+    for scan in (node for node in nodes(plan) if "Relation Name" in node):
+        assert scan["Node Type"] in {"Index Scan", "Index Only Scan"}, scan
+        assert "correlation_id" in scan["Index Name"], scan
+        # At most one row a probe.
+        assert scan["Actual Rows"] * scan["Actual Loops"] <= probes, scan
 
 
 def check_plans(notices: list[str]) -> None:
@@ -192,13 +217,12 @@ def check_plans(notices: list[str]) -> None:
     # Whether a transaction was listed before: the cursor's month.
     (boundary,) = plans["boundary"]
     assert relations(boundary) == {"audit_activity_40_p2026_02"}
-    # Whether a correlation id was listed before: from the cursor's month on.
+    # Whether a correlation id was listed before: a probe per id, through
+    # the correlation index of the months from the cursor's to as_of's,
+    # which stops at the first row; not a scan of the cursor's month, which
+    # holds 2000 rows.
     for plan in plans["listed before"]:
-        assert relations(plan) == {
-            "audit_activity_40_p2026_02",
-            "audit_activity_40_p2026_03",
-            "audit_activity_40_p2026_04",
-        }
+        check_probe(plan)
 
     # Stage 2: a correlation id's whole history, through its index in every
     # partition; a transaction's own month.

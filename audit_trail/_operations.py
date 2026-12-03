@@ -4,10 +4,14 @@ An operation is keyed by its correlation id, or by its transaction id for the
 entries of a transaction without one. A page is read in two stages:
 
 1. The streams of ``list_groups`` are merged, newest first, until ``limit``
-   distinct operations are found. From the second page on, the operations
-   that an earlier page listed are skipped: a transaction's, as in
-   ``list_groups``; a correlation id's, when it has a matching entry at or
-   after the cursor (one query per batch of new correlation ids).
+   distinct operations are found. A walk reads as of its first page, whose
+   newest row is the cursor's ``as_of``: from the second page on, the
+   operations that an earlier page listed are skipped, those with a matching
+   entry between the cursor and ``as_of``. A transaction's, as in
+   ``list_groups``; a correlation id's through one probe per id that stops
+   at its first such entry (one query per batch of new correlation ids).
+   Entries newer than ``as_of`` are ignored, so an operation that gets one
+   mid-walk is still listed once, at its place as of the first page.
 2. The page's correlation ids are counted with ``correlation_id IN (...)``
    over their whole history, through the correlation index; the page's
    transactions with ``transaction_id IN (...)`` and their ``created_at``,
@@ -28,11 +32,14 @@ from sqlalchemy import (
     ARRAY,
     ColumnElement,
     String,
+    Uuid,
+    column,
     func,
     select,
     true,
     tuple_,
     type_coerce,
+    values,
 )
 
 from audit_trail.diff import MASKED
@@ -43,6 +50,7 @@ from audit_trail.query import (
     AllHistory,
     Cursor,
     Operation,
+    OperationCursor,
     OperationPage,
     TransactionHeader,
     _activity,
@@ -83,7 +91,7 @@ def operation_page(
     query: AuditQuery,
     session: Session,
     selected: _Streams,
-    cursor: Cursor | None,
+    cursor: OperationCursor | None,
     limit: int,
     visibility: Visibility | None,
     bound: datetime | AllHistory,
@@ -108,16 +116,21 @@ def _select(
     query: AuditQuery,
     connection: Connection,
     selected: _Streams,
-    cursor: Cursor | None,
+    cursor: OperationCursor | None,
     limit: int,
-) -> tuple[dict[_Key, _Hit], Cursor | None]:
+) -> tuple[dict[_Key, _Hit], OperationCursor | None]:
     # The page's operations, each with its newest matching row, and the next
     # cursor: the last row consumed before the first operation beyond the
-    # page, as in `AuditQuery._select`.
+    # page, as in `AuditQuery._select`, and the walk's `as_of`: the newest
+    # row of its first page.
     a = query.tables.activity
+    position = None if cursor is None else Cursor(cursor.created_at, cursor.id)
+    as_of = None if cursor is None else cursor.as_of
+    # The streams read below the cursor, which lies below `as_of`: only the
+    # checks of rows above the cursor need its bound.
     merged: Iterator[_Hit] = heapq.merge(
         *(
-            query._hits(connection, stream, cursor, limit + 1)
+            query._hits(connection, stream, position, limit + 1)
             for stream in selected.streams
         ),
         key=lambda hit: (hit.created_at, hit.id),
@@ -126,11 +139,10 @@ def _select(
     # A transaction without a correlation id was listed when it has a
     # matching row at or above the cursor, which can only share its
     # created_at; a correlation id is checked once found.
-    skipped: set[_Key] = set(
-        query._shown(
-            connection, [*selected.boundary, a.c.correlation_id.is_(None)], cursor
-        )
-    )
+    uncorrelated = [*selected.boundary, a.c.correlation_id.is_(None)]
+    if as_of is not None:
+        uncorrelated.append(tuple_(a.c.created_at, a.c.id) <= tuple_(*as_of))
+    skipped: set[_Key] = set(query._shown(connection, uncorrelated, position))
     listed: dict[_Key, _Hit] = {}
     last: Cursor | None = None
     while True:
@@ -148,12 +160,18 @@ def _select(
                 if len(found) > room:
                     exhausted = False
                     break
+        if as_of is None and batch:
+            # The first page: the newest row of the walk.
+            as_of = (batch[0].created_at, batch[0].id)
         skipped |= _listed_before(query, connection, selected, cursor, found)
         for hit in batch:
             key = _key(hit)
             if key not in listed and key not in skipped:
                 if len(listed) == limit:
-                    return listed, last
+                    # Both set: a full page has consumed rows.
+                    assert last is not None
+                    assert as_of is not None
+                    return listed, OperationCursor(last.created_at, last.id, as_of)
                 listed[key] = hit
             last = Cursor(hit.created_at, hit.id)
         if exhausted:
@@ -164,26 +182,37 @@ def _listed_before(
     query: AuditQuery,
     connection: Connection,
     selected: _Streams,
-    cursor: Cursor | None,
+    cursor: OperationCursor | None,
     keys: set[_Key],
 ) -> set[UUID]:
-    # The correlation ids among `keys` with a matching row at or above the
-    # cursor: their newest matching row was on an earlier page.
+    # The correlation ids among `keys` with a matching row between the
+    # cursor and `as_of`: their newest matching row was on an earlier page.
+    # One probe per id through the correlation index, which stops at the
+    # first such row.
     ids = sorted(key for key in keys if isinstance(key, UUID))
     if cursor is None or not ids:
         return set()
     a = query.tables.activity
-    statement = (
-        select(a.c.correlation_id)
-        .distinct()
+    as_of_at, as_of_id = cursor.as_of
+    wanted = values(column("id", Uuid), name="wanted").data([(id_,) for id_ in ids])
+    probe = (
+        select(a.c.id)
         .where(
             *selected.boundary,
-            a.c.correlation_id.in_(ids),
-            # The row comparison alone does not prune partitions.
+            a.c.correlation_id == wanted.c.id,
+            # The row comparisons alone do not prune partitions.
             a.c.created_at >= cursor.created_at,
+            a.c.created_at <= as_of_at,
             tuple_(a.c.created_at, a.c.id) >= tuple_(cursor.created_at, cursor.id),
+            tuple_(a.c.created_at, a.c.id) <= tuple_(as_of_at, as_of_id),
         )
+        # The index order: an index scan that stops at the first row, not a
+        # bitmap scan that reads every row of the id.
+        .order_by(a.c.created_at)
+        .limit(1)
+        .lateral("probe")
     )
+    statement = select(wanted.c.id).select_from(wanted.join(probe, true()))
     return set(connection.scalars(statement))
 
 

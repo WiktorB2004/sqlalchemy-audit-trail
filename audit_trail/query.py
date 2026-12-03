@@ -90,6 +90,7 @@ __all__ = [
     "Group",
     "LabelResolver",
     "Operation",
+    "OperationCursor",
     "OperationPage",
     "Page",
     "RelationshipLabels",
@@ -113,6 +114,13 @@ _CUSTOM_PLAN = text("SET LOCAL plan_cache_mode = 'force_custom_plan'")
 
 _ALL_HISTORY_TOKEN = "*"
 
+# Largest batch a stage 1 stream grows to when it is read again.
+_MAX_BATCH = 1000
+
+# First field of an `OperationCursor` token; a `Cursor` token starts with a
+# datetime.
+_OPERATIONS_TOKEN = "op"
+
 
 class AllHistory(Enum):
     """Type of ``ALL_HISTORY``: a listing without a lower time bound."""
@@ -134,6 +142,8 @@ class Cursor(NamedTuple):
     ``(created_at DESC, id DESC)`` order. The cursor also carries the lower
     time bound of the listing, so that every page uses the bound of the
     first one.
+
+    ``list_operations`` takes an ``OperationCursor`` instead.
 
     Attributes:
         created_at: ``created_at`` of the row; must be timezone-aware.
@@ -157,18 +167,7 @@ class Cursor(NamedTuple):
             by ``|<ISO since>`` or ``|*`` (``ALL_HISTORY``) when ``since`` is
             recorded.
         """
-        parts = [self.created_at.isoformat(), str(self.id)]
-        match self.since:
-            case None:
-                pass
-            case AllHistory.ALL_HISTORY:
-                parts.append(_ALL_HISTORY_TOKEN)
-            case datetime():
-                parts.append(self.since.isoformat())
-            case _:
-                assert_never(self.since)
-        raw = "|".join(parts).encode()
-        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        return _encode([self.created_at.isoformat(), str(self.id)], self.since)
 
     @classmethod
     def decode(cls, token: str) -> Cursor:
@@ -181,27 +180,132 @@ class Cursor(NamedTuple):
             The cursor.
 
         Raises:
-            ValueError: The token is malformed or one of its datetimes has no
-                offset.
+            ValueError: The token is malformed, is an ``OperationCursor``
+                token, or one of its datetimes has no offset.
         """
+        fields = _fields(token)
+        if fields[:1] == [_OPERATIONS_TOKEN]:
+            raise ValueError(
+                "a list_operations cursor, not a Cursor: decode it with "
+                "OperationCursor.decode and pass it to list_operations"
+            )
         try:
-            raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
-            created_at, row_id, *rest = raw.decode().split("|")
-            since: datetime | AllHistory | None
-            match rest:
-                case []:
-                    since = None
-                case [str() as bound] if bound == _ALL_HISTORY_TOKEN:
-                    since = ALL_HISTORY
-                case [str() as bound]:
-                    since = datetime.fromisoformat(bound)
-                case _:
-                    raise ValueError("too many fields")
-            cursor = cls(datetime.fromisoformat(created_at), int(row_id), since)
-        except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+            created_at, row_id, *rest = fields
+            cursor = cls(datetime.fromisoformat(created_at), int(row_id), _since(rest))
+        except ValueError as exc:
             raise ValueError(f"malformed cursor: {token!r}") from exc
         _check_cursor(cursor)
         return cursor
+
+
+class OperationCursor(NamedTuple):
+    """Position in a ``list_operations`` walk.
+
+    The walk continues with the rows after ``(created_at, id)`` in
+    ``(created_at DESC, id DESC)`` order, as ``list_groups`` does with a
+    ``Cursor``, and reads as of its first page: ``as_of`` is the
+    ``(created_at, id)`` of the newest row that page read, and later pages
+    ignore newer entries when they select and order operations.
+
+    Attributes:
+        created_at: ``created_at`` of the row; must be timezone-aware.
+        id: ``id`` of the row.
+        as_of: ``(created_at, id)`` of the newest row of the first page;
+            the ``created_at`` must be timezone-aware.
+        since: The listing's lower bound, as ``Cursor.since``.
+    """
+
+    created_at: datetime
+    id: int
+    as_of: tuple[datetime, int]
+    since: datetime | AllHistory | None = None
+
+    def encode(self) -> str:
+        """Return the cursor as an opaque, URL-safe token.
+
+        Returns:
+            Unpadded URL-safe base64 of
+            ``op|<ISO created_at>|<id>|<ISO as_of created_at>|<as_of id>``,
+            followed by ``since`` as in ``Cursor.encode``.
+        """
+        as_of_at, as_of_id = self.as_of
+        fields = [
+            _OPERATIONS_TOKEN,
+            self.created_at.isoformat(),
+            str(self.id),
+            as_of_at.isoformat(),
+            str(as_of_id),
+        ]
+        return _encode(fields, self.since)
+
+    @classmethod
+    def decode(cls, token: str) -> OperationCursor:
+        """Parse a token made by ``encode``.
+
+        Args:
+            token: The token.
+
+        Returns:
+            The cursor.
+
+        Raises:
+            ValueError: The token is malformed, is a ``Cursor`` token (of
+                ``list_groups``, ``object_history`` or ``related``), or one of
+                its datetimes has no offset.
+        """
+        fields = _fields(token)
+        if fields[:1] != [_OPERATIONS_TOKEN]:
+            raise ValueError(
+                "not a list_operations cursor: a Cursor token of list_groups, "
+                "object_history or related cannot continue list_operations"
+            )
+        try:
+            _, created_at, row_id, as_of_at, as_of_id, *rest = fields
+            cursor = cls(
+                datetime.fromisoformat(created_at),
+                int(row_id),
+                (datetime.fromisoformat(as_of_at), int(as_of_id)),
+                _since(rest),
+            )
+        except ValueError as exc:
+            raise ValueError(f"malformed cursor: {token!r}") from exc
+        _check_cursor(cursor)
+        return cursor
+
+
+def _encode(fields: list[str], since: datetime | AllHistory | None) -> str:
+    match since:
+        case None:
+            pass
+        case AllHistory.ALL_HISTORY:
+            fields = [*fields, _ALL_HISTORY_TOKEN]
+        case datetime():
+            fields = [*fields, since.isoformat()]
+        case _:
+            assert_never(since)
+    raw = "|".join(fields).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _fields(token: str) -> list[str]:
+    try:
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+        return raw.decode().split("|")
+    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"malformed cursor: {token!r}") from exc
+
+
+def _since(rest: list[str]) -> datetime | AllHistory | None:
+    # The optional last field of a token: the listing's lower bound.
+    match rest:
+        case []:
+            return None
+        case [str() as bound] if bound == _ALL_HISTORY_TOKEN:
+            return ALL_HISTORY
+        case [str() as bound]:
+            return datetime.fromisoformat(bound)
+        case _:
+            raise ValueError("too many fields")
 
 
 @dataclass(frozen=True)
@@ -373,7 +477,7 @@ class OperationPage:
     """
 
     operations: list[Operation]
-    next_cursor: Cursor | None
+    next_cursor: OperationCursor | None
     since: datetime | None = None
 
 
@@ -605,8 +709,9 @@ class AuditQuery:
         Raises:
             ValueError: ``limit`` is below 1, or ``since``, ``until`` or a
                 datetime of the cursor is not timezone-aware.
-            TypeError: A collection filter is a ``str``, or ``since`` is
-                neither a datetime, ``ALL_HISTORY`` nor ``None``.
+            TypeError: A collection filter is a ``str``, ``since`` is
+                neither a datetime, ``ALL_HISTORY`` nor ``None``, or
+                ``cursor`` is an ``OperationCursor``.
             UnboundExecutionError: The session has neither a bind for the
                 audit tables nor a default bind.
         """
@@ -823,7 +928,7 @@ class AuditQuery:
         verbs: Collection[str] | None = None,
         scope_ids: Collection[str] | None = None,
         visibility: Visibility | None = None,
-        cursor: Cursor | None = None,
+        cursor: OperationCursor | None = None,
         limit: int = 50,
     ) -> OperationPage:
         """List operations, newest first: entries grouped by correlation id.
@@ -844,22 +949,26 @@ class AuditQuery:
         the stored values of hidden fields, as in ``list_groups``.
 
         Operations are ordered by their newest matching entry, and an
-        operation appears on the page holding that entry and on no other:
-        following ``next_cursor`` returns each operation once. One that gets
-        a matching entry after the first page was read moves to the top of
-        the listing, so later pages skip it; reading from the first page
-        again shows it there.
+        operation appears on the page holding that entry and on no other.
+        A walk reads as of its first page: ``next_cursor`` records the
+        newest entry that page read (``OperationCursor.as_of``), and later
+        pages ignore newer entries when they select and order operations.
+        So following ``next_cursor`` returns every operation that existed
+        at the first page exactly once, also when operations get new
+        entries during the walk. New entries, and new operations, show up
+        on the next walk from the first page. Counts and headers are read
+        when each page is, over the whole history, newer entries included.
 
         Pages are read in two stages. Stage 1 reads the streams of
         ``list_groups`` up to ``limit`` distinct operations; from the second
         page on, it also checks which correlation ids found have a matching
-        entry at or after the cursor (listed on an earlier page) through the
-        correlation index, reading the partitions from the cursor's month to
-        ``until`` (or the newest one). Stage 2 counts the entries of the
-        page's correlation ids through the correlation index, in every
-        partition, and those of its transactions in their own months; it
-        then reads the headers in the months of each operation's first
-        transaction.
+        entry between the cursor and ``as_of`` (listed on an earlier page):
+        one probe per id through the correlation index, which stops at the
+        first such entry, in the partitions from the cursor's month to
+        ``as_of``'s. Stage 2 counts the entries of the page's correlation ids
+        through the correlation index, in every partition, and those of its
+        transactions in their own months; it then reads the headers in the
+        months of each operation's first transaction.
 
         Args:
             session: The session to query with.
@@ -876,8 +985,8 @@ class AuditQuery:
             visibility: See ``list_groups``. With ``mark_hidden`` it sets
                 ``Operation.partial``, at the cost of one more query per page
                 and kind of operation.
-            cursor: ``next_cursor`` of the previous page; ``None`` starts at
-                the newest entry.
+            cursor: ``next_cursor`` of the previous page of this walk;
+                ``None`` starts a new walk at the newest entry.
             limit: Maximum number of operations on the page.
 
         Returns:
@@ -886,7 +995,9 @@ class AuditQuery:
 
         Raises:
             ValueError: See ``list_groups``.
-            TypeError: See ``list_groups``.
+            TypeError: A collection filter is a ``str``, ``since`` is
+                neither a datetime, ``ALL_HISTORY`` nor ``None``, or
+                ``cursor`` is not an ``OperationCursor``.
             UnboundExecutionError: See ``list_groups``.
         """
         return self._list_operations(
@@ -921,13 +1032,13 @@ class AuditQuery:
         target_id: str | None,
         verbs: Collection[str] | None,
         scope_ids: Collection[str] | None,
-        cursor: Cursor | None,
+        cursor: OperationCursor | None,
         limit: int,
     ) -> OperationPage:
         # `list_operations` with the effective visibility, resolved already.
         from audit_trail._operations import operation_page
 
-        _check_page(since, until, cursor, limit)
+        _check_page(since, until, cursor, limit, OperationCursor)
         bound = self._bound(since, until, cursor, self.default_window)
         selected = self._streams(
             visibility=visibility,
@@ -963,7 +1074,7 @@ class AuditQuery:
         verbs: Collection[str] | None = None,
         scope_ids: Collection[str] | None = None,
         visibility: Visibility | None = None,
-        cursor: Cursor | None = None,
+        cursor: OperationCursor | None = None,
         limit: int = 50,
     ) -> OperationPage:
         """Async variant of ``list_operations``, with the same arguments.
@@ -1194,6 +1305,7 @@ class AuditQuery:
         Raises:
             ValueError: ``limit`` is below 1, or ``since``, ``until`` or the
                 cursor's ``created_at`` is not timezone-aware.
+            TypeError: ``cursor`` is an ``OperationCursor``.
         """
         return self._object_history(
             session,
@@ -1338,6 +1450,7 @@ class AuditQuery:
         Raises:
             ValueError: ``limit`` is below 1, or ``since``, ``until`` or the
                 cursor's ``created_at`` is not timezone-aware.
+            TypeError: ``cursor`` is an ``OperationCursor``.
         """
         return self._related(
             session,
@@ -1551,7 +1664,7 @@ class AuditQuery:
         self,
         since: datetime | AllHistory | None,
         until: datetime | None,
-        cursor: Cursor | None,
+        cursor: Cursor | OperationCursor | None,
         window: timedelta | None,
     ) -> datetime | AllHistory:
         # The listing's lower bound, fixed at the first page: the argument,
@@ -1674,7 +1787,8 @@ class AuditQuery:
         batch: int,
     ) -> Iterator[_Hit]:
         # One transaction can have many rows, so a stream is read again from
-        # its last row when a full batch was not enough.
+        # its last row when a full batch was not enough, in batches twice as
+        # large each time, up to `_MAX_BATCH`.
         a = self.tables.activity
         after = cursor
         while True:
@@ -1696,6 +1810,7 @@ class AuditQuery:
             if len(hits) < batch:
                 return
             after = Cursor(hits[-1].created_at, hits[-1].id)
+            batch = max(batch, min(batch * 2, _MAX_BATCH))
 
     def _groups(
         self,
@@ -2228,20 +2343,36 @@ def _check_since(since: object, name: str) -> None:
     _check_aware(since, name)
 
 
-def _check_cursor(cursor: Cursor) -> None:
+def _check_cursor(cursor: Cursor | OperationCursor) -> None:
     _check_aware(cursor.created_at, "cursor created_at")
+    if isinstance(cursor, OperationCursor):
+        _check_aware(cursor.as_of[0], "cursor as_of")
     _check_since(cursor.since, "cursor since")
 
 
 def _check_page(
-    since: object, until: datetime | None, cursor: Cursor | None, limit: int
+    since: object,
+    until: datetime | None,
+    cursor: object,
+    limit: int,
+    kind: type[Cursor | OperationCursor] = Cursor,
 ) -> None:
     if limit < 1:
         raise ValueError("limit must be at least 1")
     _check_since(since, "since")
     _check_aware(until, "until")
-    if cursor is not None:
-        _check_cursor(cursor)
+    if cursor is None:
+        return
+    if not isinstance(cursor, kind):
+        if kind is OperationCursor:
+            raise TypeError(
+                "list_operations takes an OperationCursor, the next_cursor of "
+                "a list_operations page, not a Cursor"
+            )
+        raise TypeError(
+            "cursor must be a Cursor; an OperationCursor continues list_operations only"
+        )
+    _check_cursor(cursor)
 
 
 def _check_aware(value: datetime | None, name: str) -> None:

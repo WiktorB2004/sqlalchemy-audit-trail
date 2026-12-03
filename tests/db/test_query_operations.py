@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid5
 
 import pytest
 from sqlalchemy import Engine, MetaData, delete, insert
@@ -15,7 +16,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from audit_trail import MASKED, Audited, AuditOptions
 from audit_trail.context import AuditContext, context
 from audit_trail.maintenance import ensure_partitions
-from audit_trail.query import AuditQuery, Cursor, Operation, OperationPage
+from audit_trail.query import AuditQuery, Operation, OperationCursor, OperationPage
 from audit_trail.visibility import Visibility
 from tests.db.listener_support import Env, Sev, make_env
 
@@ -379,6 +380,14 @@ NAMES = {
 }
 
 
+def correlation_of(row: Row) -> UUID:
+    assert row.operation is not None
+    return NAMES.get(row.operation) or uuid5(BASE_NAMESPACE, row.operation)
+
+
+BASE_NAMESPACE = UUID("00000000-0000-0000-0000-0000000000ff")
+
+
 @dataclass
 class Log:
     env: Env
@@ -393,7 +402,7 @@ def insert_rows(env: Env, rows: list[Row], log: Log | None = None) -> Log:
     with env.engine.begin() as conn:
         for row in rows:
             at = BASE - timedelta(seconds=row.at)
-            correlation = None if row.operation is None else NAMES[row.operation]
+            correlation = None if row.operation is None else correlation_of(row)
             if row.transaction not in log.transactions:
                 log.transactions[row.transaction] = conn.execute(
                     insert(tables.transaction)
@@ -421,7 +430,8 @@ def insert_rows(env: Env, rows: list[Row], log: Log | None = None) -> Log:
 
 
 @pytest.fixture
-def log(env: Env) -> Log:
+def months(env: Env) -> Env:
+    """The partitions of February and March 2026."""
     with env.engine.begin() as conn:
         ensure_partitions(
             conn,
@@ -430,7 +440,12 @@ def log(env: Env) -> Log:
             months_ahead=1,
             now=datetime(2026, 2, 15, tzinfo=UTC),
         )
-    return insert_rows(env, ROWS)
+    return env
+
+
+@pytest.fixture
+def log(months: Env) -> Log:
+    return insert_rows(months, ROWS)
 
 
 def name_of(log: Log, operation: Operation) -> str:
@@ -441,7 +456,7 @@ def name_of(log: Log, operation: Operation) -> str:
 
 
 def walk(
-    env: Env, limit: int, cursor: Cursor | None = None, **options: Any
+    env: Env, limit: int, cursor: OperationCursor | None = None, **options: Any
 ) -> list[Operation]:
     """Every operation of the listing, following ``next_cursor``."""
     operations: list[Operation] = []
@@ -503,27 +518,63 @@ def test_operation_spanning_months(log: Log) -> None:
     assert (by_name["T5"].entry_count, by_name["T5"].transaction_count) == (2, 1)
 
 
-def test_new_entries_do_not_repeat_an_operation(log: Log) -> None:
-    with Session(log.env.engine) as session:
-        first = log.env.trail.query.list_operations(session, limit=2)
-    shown = [name_of(log, op) for op in first.operations]
-    assert shown == ["Y", "X"]
+def random_rows(
+    rng: random.Random, names: list[str], transactions: int, at: list[int]
+) -> list[Row]:
+    """Rows of ``transactions`` new transactions, at the times ``at``.
 
-    # Y, listed, and Z, not yet listed, get newer entries; W is new.
-    insert_rows(
-        log.env,
-        [
-            Row("Y", "T11", Sev.LOW, "shop.a", -5),
-            Row("Z", "T12", Sev.LOW, "shop.a", -5),
-            Row(None, "T13", Sev.LOW, "shop.a", -5),
-        ],
-        log,
+    A transaction belongs to one of ``names`` (a correlation id) or to none,
+    and has one to three rows, which share its created_at.
+    """
+    rows: list[Row] = []
+    for _ in range(transactions):
+        transaction = f"T{rng.getrandbits(48)}"
+        operation = rng.choice([*names, None])
+        when = rng.choice(at)
+        for _ in range(rng.randint(1, 3)):
+            severity = rng.choice([Sev.LOW, Sev.HIGH])
+            verb = rng.choice(["shop.a", "shop.b"])
+            rows.append(Row(operation, transaction, severity, verb, when))
+    rng.shuffle(rows)  # interleave the ids of the transactions
+    return rows
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_a_walk_lists_each_operation_of_its_start_once(months: Env, seed: int) -> None:
+    # Operations across February and March, with many shared created_at, a
+    # walk with random filters and page sizes, and between its pages new
+    # entries: on operations listed, not yet listed and new, at the newest
+    # created_at of the start or later.
+    rng = random.Random(seed)
+    names = [f"op{seed}-{n}" for n in range(6)]
+    # Seconds before BASE: 2 and more are in February.
+    log = insert_rows(months, random_rows(rng, names, 25, list(range(8))))
+    options = rng.choice(WALKS)
+    limit = rng.randint(1, 4)
+    expected = expected_order(log, **options)
+    newest = min(row.at for _, _, row in log.rows)
+
+    seen: list[str] = []
+    cursor: OperationCursor | None = None
+    for step in range(100):
+        with Session(months.engine) as session:
+            page = months.trail.query.list_operations(
+                session, cursor=cursor, limit=limit, **options
+            )
+        seen.extend(name_of(log, op) for op in page.operations)
+        if page.next_cursor is None:
+            break
+        cursor = page.next_cursor
+        later = [newest - step, newest - step - 1]
+        insert_rows(months, random_rows(rng, [*names, f"new{step}"], 3, later), log)
+    else:
+        raise AssertionError("the walk does not end")
+
+    assert seen == expected
+    # A new walk shows the new entries.
+    assert [name_of(log, op) for op in walk(months, 10, **options)] == (
+        expected_order(log, **options)
     )
-    rest = walk(log.env, 2, cursor=first.next_cursor)
-
-    # Z moved above the cursor: it is listed again from the first page.
-    assert [name_of(log, op) for op in rest] == ["T3", "T5", "T10"]
-    assert [name_of(log, op) for op in walk(log.env, 10)][:3] == ["T13", "Z", "Y"]
 
 
 # Async
