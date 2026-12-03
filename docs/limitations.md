@@ -18,7 +18,7 @@ A session without a default bind needs the audit tables in its `binds` for `log(
 
 ## Database-side cascades
 
-Rows deleted by the database, through `ForeignKey(..., ondelete="CASCADE")` with `passive_deletes=True`, never pass through the session, so they get no `entity.deleted` entry. The same goes for triggers and anything else the database changes on its own. Let SQLAlchemy cascade the delete (`cascade="all, delete-orphan"` without `passive_deletes`) for models whose deletion must be audited.
+Rows deleted by the database, through `ForeignKey(..., ondelete="CASCADE")` with `passive_deletes=True`, never pass through the session, so they get no `entity.deleted` entry. The same goes for triggers and anything else the database changes on its own. Let SQLAlchemy cascade the delete (`cascade="all, delete-orphan"` without `passive_deletes`) for models whose deletion must be audited. Objects SQLAlchemy deletes itself, by such a cascade or as orphans removed from a collection, get the same `entity.deleted` entry as `session.delete()`.
 
 ## JSON changed in place
 
