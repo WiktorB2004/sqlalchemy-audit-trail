@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- An object deleted by a `delete-orphan` cascade (removed from its parent's collection with `remove()`, `clear()` or a new list), and what that delete cascades to, now gets an `entity.deleted` entry. SQLAlchemy finds orphans during the flush, so they were never in `session.deleted` and got no entry; an orphan changed before it was removed got an `entity.updated` entry instead. The entry is the one `session.delete()` writes: every audited column as `[value, null]` under the field policies, the same severity, label, target and context, in the flush's transaction. Moving an object to another parent stays an update
+
 ## 0.7.0 - 2026-12-03
 
 ### Changed
