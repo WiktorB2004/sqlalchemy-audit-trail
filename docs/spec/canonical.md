@@ -146,7 +146,7 @@ Each part of a row that a scrub may erase is a **group**, with a salted commitme
 | `actor` | `audit_activity` | an object of the keys `actor_label`, `remote_addr`, `user_agent` and `meta` of `data.context` |
 | `actor` | `audit_transaction` | an object of the columns `actor_label`, `remote_addr`, `user_agent` and `meta` |
 
-The groups of an `audit_activity` row are, in order, `label`, `changes`, `payload`, `state` and `actor`; those of an `audit_transaction` row are `actor`. `state` is the row a model with `record_state` stores; a row without `data.state` has no `state` group, and its commitments are what they were before the group existed. A writer MUST NOT store `data.state` as `null`.
+The groups of an `audit_activity` row are, in order, `label`, `changes`, `payload`, `state` and `actor`; those of an `audit_transaction` row are `actor`. `state` is the row a model with `record_state` stores; a row without `data.state` has no `state` group, and its commitments are what they were before the group existed. A writer MUST NOT store `data.state` as `null`, and a scrub never leaves it `null`; a verifier MUST fail a sealed row whose `data` has the key `state` with the value `null` (`COMMITMENT_MISMATCH` for the `state` group), since no commitment covers it.
 
 A group is present when its value is not `null`. An `actor` object holds only the fields whose value is not `null`, and the `actor` group is present when it holds at least one. If `data.context` is missing or not an object, the activity `actor` group is not present.
 

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, MetaData
+from sqlalchemy import Engine, MetaData, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from audit_trail import Audited, AuditOptions, Severity, migrations
@@ -25,6 +25,7 @@ from audit_trail.diff import ERASED, object_id_for
 from audit_trail.integrity import (
     BlockRange,
     Status,
+    _bundle,
     declare_fork,
     export_bundle,
     verify_bundle,
@@ -32,7 +33,7 @@ from audit_trail.integrity import (
 from audit_trail.integrity._cli import main
 from audit_trail.integrity._options import Integrity
 from audit_trail.integrity._seal import block_table
-from audit_trail.integrity._verify import NoteKind
+from audit_trail.integrity._verify import FailureKind, NoteKind, VerificationReport
 from tests.db.listener_support import Env, make_env
 from tests.db.test_integrity_erasures import (
     ANN,
@@ -290,3 +291,155 @@ def test_a_bundle_in_memory_round_trips(env: Env) -> None:
     export_bundle(env.engine, env.trail.tables, out, BlockRange(1, head(env)))
     report = verify_bundle(io.BytesIO(out.getvalue()), verifier=KEYS)
     assert report.status is Status.VALID
+
+
+# -- tampering -----------------------------------------------------------------------
+
+
+def execute(env: Env, sql: str, **params: Any) -> None:
+    table = env.trail.tables.activity
+    with env.engine.begin() as conn:
+        conn.execute(text(sql.format(table=f'"{table.schema}"."{table.name}"')), params)
+
+
+def first_of(env: Env, object_type: str) -> int:
+    return int(rows_of(env, object_type)[0]["id"])
+
+
+ERASED_STATE = json.dumps({"id": ERASED, "title": ERASED, "owner": ERASED})
+
+ON_ROW, OF_SCRUBS = True, False
+
+TAMPERS: dict[str, tuple[str, str, set[tuple[FailureKind, bool]]]] = {
+    # name: (object_type, SQL, failures of the state group: of the row, or
+    # of the scrub counts)
+    "state added": (
+        "Note",
+        "UPDATE {table} SET data = data || "
+        """'{{"state": {{"id": 1}}}}' WHERE id = :id""",
+        {(FailureKind.COMMITMENT_MISMATCH, ON_ROW)},
+    ),
+    "state removed": (
+        "Doc",
+        "UPDATE {table} SET data = data - 'state' WHERE id = :id",
+        {(FailureKind.COMMITMENT_MISMATCH, ON_ROW)},
+    ),
+    "null state added": (
+        "Note",
+        """UPDATE {table} SET data = data || '{{"state": null}}' WHERE id = :id""",
+        {(FailureKind.COMMITMENT_MISMATCH, ON_ROW)},
+    ),
+    "state set to null": (
+        "Doc",
+        "UPDATE {table} SET data = jsonb_set(data, '{{state}}', 'null') WHERE id = :id",
+        {(FailureKind.COMMITMENT_MISMATCH, ON_ROW)},
+    ),
+    "salt removed, stamp forged": (
+        "Doc",
+        "UPDATE {table} SET seal_salts = seal_salts - 'state', "
+        "seal_erased = coalesce(seal_erased, '{{}}') "
+        "|| jsonb_build_object('state', xid::text) WHERE id = :id",
+        # The stamp names no scrub record, so the counts fail too.
+        {
+            (FailureKind.ERASURE_UNEXPLAINED, ON_ROW),
+            (FailureKind.SCRUB_COUNT_MISMATCH, OF_SCRUBS),
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(TAMPERS))
+def test_a_tampered_state_fails(env: Env, tmp_path: Path, name: str) -> None:
+    object_type, sql, expected = TAMPERS[name]
+    row_id = first_of(env, object_type)
+    execute(env, sql, id=row_id)
+    report = run(env, verifier=KEYS)
+    found = {(f.kind, f.group, f.id) for f in report.failures}
+    assert found == {
+        (kind, "state", row_id if on_row else None) for kind, on_row in expected
+    }
+    # The bundle verifier reads the same rows to the same findings.
+    path = tmp_path / "tampered.zip"
+    export_bundle(env.engine, env.trail.tables, path, BlockRange(1, head(env)))
+    assert bundle_version(path) == (2, 2)
+    bundled = verify_bundle(path, verifier=KEYS)
+    assert isinstance(bundled, VerificationReport)
+    assert {(f.kind, f.group, f.id) for f in bundled.failures} == found
+
+
+def test_a_forged_erasure_of_the_state_is_not_counted(env: Env) -> None:
+    # The salt removed and the value put in erased form, with a stamp no
+    # scrub record accounts for.
+    row_id = first_of(env, "Doc")
+    execute(
+        env,
+        "UPDATE {table} SET seal_salts = seal_salts - 'state', "
+        "data = jsonb_set(data, '{{state}}', CAST(:erased AS jsonb)), "
+        "seal_erased = coalesce(seal_erased, '{{}}') "
+        "|| jsonb_build_object('state', xid::text) WHERE id = :id",
+        id=row_id,
+        erased=ERASED_STATE,
+    )
+    # The row reads as erased; the scrub counts give it away.
+    report = run(env, verifier=KEYS)
+    assert {(f.kind, f.group) for f in report.failures} == {
+        (FailureKind.SCRUB_COUNT_MISMATCH, "state")
+    }
+
+
+def test_a_null_state_is_not_read_as_no_state(env: Env) -> None:
+    # Verification fails, and the export is version 2 like any with the key.
+    execute(
+        env,
+        "UPDATE {table} SET data = data || '{{\"state\": null}}' WHERE id = :id",
+        id=first_of(env, "Note"),
+    )
+    assert {f.detail for f in run(env, verifier=KEYS).failures} == {
+        "group state: stored as null"
+    }
+
+
+# -- the version 1 export guards ---------------------------------------------------
+
+
+def test_a_state_after_the_pre_scan_stops_the_export(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As if the state row was written after the pre-scan found none.
+    monkeypatch.setattr(_bundle, "_holds_state", lambda *args: False)
+    with pytest.raises(RuntimeError, match="appeared in scope during the export"):
+        export_bundle(
+            env.engine, env.trail.tables, tmp_path / "x.zip", BlockRange(1, head(env))
+        )
+
+
+def test_a_scrub_record_with_a_state_is_named(
+    env: Env, models: Models, tmp_path: Path
+) -> None:
+    # A block of rows without a state, scrubbed; the scrub record, outside
+    # the scope, is changed to hold one. Exporting again cannot help, so the
+    # error names the record instead.
+    with env.trail.context(ANN), env.factory() as session:
+        session.add(models.Note(id=2, title="Another note"))
+        session.commit()
+    seal(env)
+    last = head(env)
+    env.trail.scrub("Note", object_id_for(models.Note, 2))
+    seal(env)
+    path = tmp_path / "clean.zip"
+    export_bundle(env.engine, env.trail.tables, path, BlockRange(last, last))
+    assert bundle_version(path) == (1, 1)
+    (record,) = [r for r in env.activities() if r["verb"] == "audit.scrubbed"]
+    execute(
+        env,
+        "UPDATE {table} SET data = data || "
+        """'{{"state": {{"id": 2}}}}' WHERE id = :id""",
+        id=record["id"],
+    )
+    with pytest.raises(RuntimeError, match=rf"audit.scrubbed row {record['id']} "):
+        export_bundle(
+            env.engine,
+            env.trail.tables,
+            tmp_path / "tampered.zip",
+            BlockRange(last, last),
+        )

@@ -49,6 +49,7 @@ from audit_trail.integrity._verify import (
     Status,
     StoredBlock,
     Verifier,
+    check_groups,
     check_scope,
     is_erased,
     stream_retention,
@@ -838,6 +839,27 @@ def test_a_scrub_record_counts_state_stamps_when_it_names_them(
     from audit_trail.integrity._verify import _record_counts
 
     assert _record_counts(payload) == counts
+
+
+@pytest.mark.parametrize("stamped", [False, True], ids=["unstamped", "stamped"])
+def test_a_null_state_fails_whatever_the_seal_columns_say(stamped: bool) -> None:
+    # No writer stores it and a scrub erases a null to the mark: it is
+    # committed to nothing, so it fails even without a state commitment.
+    data = {"context": {"actor_type": "user"}, "state": None}
+    row = {
+        "object_label": None,
+        "data": data,
+        **seal_columns(activity_groups(None, {"context": data["context"]})),
+    }
+    if stamped:
+        row["seal_erased"] = {"state": "7"}
+    failed = [c for c in check_groups("activity", row) if c.failure is not None]
+    assert [(c.group, c.failure, c.detail) for c in failed] == [
+        ("state", FailureKind.COMMITMENT_MISMATCH, "stored as null")
+    ]
+    del data["state"]
+    if not stamped:
+        assert all(c.failure is None for c in check_groups("activity", row))
 
 
 def test_the_erased_form_of_label_and_transaction_actor() -> None:

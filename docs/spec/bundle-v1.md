@@ -218,7 +218,7 @@ A file that cannot be read as a bundle is an error, not a report: a verifier MUS
 
 - it is not a readable zip file, holds an entry twice, does not hold the entries of the [layout](#layout) in order, or holds an entry between `keys.json` and `manifest.note` that is not a host file;
 - a line is longer than the limit or does not end in a newline, or a line, `header.json` or `keys.json` is not a JSON object;
-- `header.json` has a `bundle_version` other than `1` and `2` (a reader of version 1 only: other than `1`), a `stream_type` other than `"audit"` (or `"ledger"`, which the ledger format spec covers), no text `chain`, a scope that is not a range of blocks as above, a `time` that is not `null` or two timestamps, or `tables` that are not a non-empty list of distinct values among `transaction` and `activity`;
+- `header.json` has a `bundle_version` other than the integer `1` or `2` (a reader of version 1 only: other than `1`; `true`, `2.0` and `"2"` are not versions), a `stream_type` other than `"audit"` (or `"ledger"`, which the ledger format spec covers), no text `chain`, a scope that is not a range of blocks as above, a `time` that is not `null` or two timestamps, or `tables` that are not a non-empty list of distinct values among `transaction` and `activity`;
 - a block record has a field of the wrong type: `seq` not an integer, `kind` not text, `body`, `prev_hash` or `block_hash` not base64, `sealed_at` not a timestamp, `signature` not base64 or `null`, `key_id` or `alg` not text or `null`;
 - the first block record is not block `previous`, when `previous` is not `null`;
 - the chain has no genesis block: `previous` is `null` and the first block is not a valid genesis block, or `blocks.jsonl` is empty;
@@ -231,7 +231,7 @@ A file that cannot be read as a bundle is an error, not a report: a verifier MUS
 - a record in `scrubs.jsonl` is not an activity row with the verb `audit.scrubbed`, or is also in `rows.jsonl` with another `leaf`;
 - a checkpoint record has a `source` other than `given` and `chain`, a `block` that is not an integer or `null`, a `note` that is not text, or a note that is not a checkpoint;
 - `keys.json` has a `key_ids` that is not an array of text, or a `history` that is not an object or `null`;
-- `manifest.note` is not a note; its text is not exactly two lines, the first `sqlalchemy-audit-trail/bundle-manifest/v1`; the second is not a JSON object with the header's `bundle_version`, the header's `chain` and a `files` array; or a file is not an object with a text `name`, a base64 `sha256` and an integer `size`.
+- `manifest.note` is not a note; its text is not exactly two lines, the first `sqlalchemy-audit-trail/bundle-manifest/v1`; the second is not a JSON object with the header's `bundle_version` (an integer), the header's `chain` and a `files` array; or a file is not an object with a text `name`, a base64 `sha256` and an integer `size`.
 
 ## Verification
 
@@ -374,10 +374,11 @@ For a row that is sealed, with `seal_commitments` `null`: fail with `COMMITMENT_
 1. If any of the three is not an object: fail with `COMMITMENT_MISMATCH` with no `group`, and stop.
 2. Compute the value of each group of the table as the canonical encoding spec defines it. If a value cannot be computed (an activity row's `data` is not an object, or a transaction row's `remote_addr` is not an address in the strict form the spec accepts): fail with `COMMITMENT_MISMATCH` with no `group`, and stop.
 3. For each group of the table, in order (`label`, `changes`, `payload`, `state`, `actor`; or `actor`):
-    1. If `salts` has the group: the salt MUST be base64 of 16 bytes, `commitments` MUST have the group as base64 of 32 bytes, the value MUST NOT be `null`, and the commitment of the group, salt and value MUST equal it. Otherwise fail with `COMMITMENT_MISMATCH`.
-    2. Else, if `stamps` has the group: the stamp MUST name a scrub, and the group MUST be in [erased form](#erased-form). Otherwise fail with `ERASURE_UNEXPLAINED`. The group is **erased** when it also has a commitment.
-    3. Else, if `commitments` has the group: fail with `ERASURE_UNEXPLAINED`: the salt was removed without a stamp.
-    4. Else, if the value is not `null`: fail with `COMMITMENT_MISMATCH`: a value without a commitment.
+    1. If the group is `state` and the row's `data` has the key `state` with the value `null`: fail with `COMMITMENT_MISMATCH`, and go on to the next group. No writer stores it and no scrub leaves it, so a null `state` was put there, and it is committed to nothing.
+    2. Else, if `salts` has the group: the salt MUST be base64 of 16 bytes, `commitments` MUST have the group as base64 of 32 bytes, the value MUST NOT be `null`, and the commitment of the group, salt and value MUST equal it. Otherwise fail with `COMMITMENT_MISMATCH`.
+    3. Else, if `stamps` has the group: the stamp MUST name a scrub, and the group MUST be in [erased form](#erased-form). Otherwise fail with `ERASURE_UNEXPLAINED`. The group is **erased** when it also has a commitment.
+    4. Else, if `commitments` has the group: fail with `ERASURE_UNEXPLAINED`: the salt was removed without a stamp.
+    5. Else, if the value is not `null`: fail with `COMMITMENT_MISMATCH`: a value without a commitment.
 4. For each key of `commitments`, `salts` or `stamps` that is not a group of the table, sorted: fail with `COMMITMENT_MISMATCH` for that group.
 
 Every finding of these steps has `seq`, `table`, `partition`, `id`, `xid` and, where there is one, `group`. A row with an erased group counts once in its partition's `ERASED` note: when a partition has such rows, note `ERASED` (`table`, `partition`, `count`).

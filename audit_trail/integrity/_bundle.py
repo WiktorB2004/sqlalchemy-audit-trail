@@ -881,7 +881,11 @@ class _RowReader:
                     else incarnation.seal_of(int(row["xid"]))
                 )
                 yield self._record(
-                    ACTIVITY, table, row, None if seal is None else seal.seq
+                    ACTIVITY,
+                    table,
+                    row,
+                    None if seal is None else seal.seq,
+                    scrub_record=True,
                 )
 
     def _rows(self, table: Table, conditions: list[Any]) -> Iterator[dict[str, Any]]:
@@ -891,7 +895,13 @@ class _RowReader:
         )
 
     def _record(
-        self, table_name: str, table: Table, row: Mapping[str, Any], seq: int | None
+        self,
+        table_name: str,
+        table: Table,
+        row: Mapping[str, Any],
+        seq: int | None,
+        *,
+        scrub_record: bool = False,
     ) -> dict[str, object]:
         if table_name == TRANSACTION:
             stream = TRANSACTION_STREAM
@@ -899,7 +909,15 @@ class _RowReader:
             stream = activity_stream(row["severity"])
             data = row.get("data")
             if not self._state and isinstance(data, Mapping) and STATE_GROUP in data:
-                # The pre-scan found none: a version 1 bundle never holds it.
+                # A version 1 bundle never holds it. The pre-scan reads the
+                # rows in scope; a scrub record found by a stamp is not one
+                # of them, and no scrub writes a state: that row was changed.
+                if scrub_record:
+                    raise RuntimeError(
+                        f"the audit.scrubbed row {row['id']} holds data.state, "
+                        "which no scrub writes: it was changed after it was "
+                        "written, and a version 1 bundle cannot hold it"
+                    )
                 raise RuntimeError(
                     "a row with data.state appeared in scope during the export; "
                     "export again"

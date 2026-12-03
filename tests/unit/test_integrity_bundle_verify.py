@@ -33,6 +33,7 @@ from audit_trail.integrity import (
     verify_bundle,
 )
 from audit_trail.integrity._block import genesis_body, parse_body, retire_body
+from audit_trail.integrity._canonical import canonical
 from audit_trail.integrity._cli import main
 from audit_trail.integrity._verify import StoredBlock
 from audit_trail.maintenance import KEEP
@@ -629,6 +630,49 @@ def test_a_version_the_reader_does_not_know_is_not_supported(
         BundleError, match=f"^bundle version {version} is not supported$"
     ):
         check(rezip(data, changed={"header.json": header}))
+
+
+@pytest.mark.parametrize(
+    ("value", "stream_type"),
+    [
+        (b"true", "audit"),
+        (b"2.0", "audit"),
+        (b'"2"', "audit"),
+        (b"1.0", "audit"),
+        (b"true", "ledger"),
+    ],
+    ids=["true", "2.0", "text 2", "1.0", "true, ledger"],
+)
+def test_a_version_that_is_not_an_integer_is_not_supported(
+    value: bytes, stream_type: str
+) -> None:
+    # Equal to 1 or 2 in Python, but not an integer version.
+    data = pack(entries(chain()))
+    header = canonical({**header_of(data), "stream_type": stream_type})
+    header = header.replace(b'"bundle_version":1', b'"bundle_version":' + value)
+    with pytest.raises(BundleError, match=r"^bundle version .* is not supported$"):
+        check(rezip(data, changed={"header.json": header}))
+
+
+def test_a_manifest_version_of_true_is_malformed() -> None:
+    found = entries(chain())
+    listed = [(n, hashlib.sha256(d).digest(), len(d)) for n, d in found.items()]
+    manifest = _bundle._manifest(CHAIN, listed, None, True)
+    with pytest.raises(BundleError, match="another bundle version than the header"):
+        check(pack(found, manifest=manifest))
+
+
+def test_a_null_state_in_a_version_2_bundle_fails() -> None:
+    # A row of the bundle with data.state stored as null: no writer stores it
+    # and no scrub leaves it, so it is committed to nothing.
+    # The row has no state commitment, so only this rule catches it.
+    built = chain()
+    rows = jsonl(entries(built)["rows.jsonl"])
+    rows[1]["nulls"] = ["state"]
+    report = check(pack(entries(built, rows=rows, version=2)))
+    (finding,) = report.failures
+    assert finding.kind is FailureKind.COMMITMENT_MISMATCH
+    assert (finding.group, finding.detail) == ("state", "group state: stored as null")
 
 
 def test_a_reader_of_version_1_refuses_a_version_2_bundle(

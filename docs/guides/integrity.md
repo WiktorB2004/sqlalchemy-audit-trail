@@ -84,6 +84,10 @@ Calling it again returns the existing genesis block. Change the grants as shown 
 !!! note "A short stall during `add_integrity`"
     Each `ALTER TABLE` takes an `ACCESS EXCLUSIVE` lock on the parent and its partitions. It rewrites and scans nothing, so the lock itself is held for milliseconds. But while the `ALTER` waits for open transactions that have used the table, new audit writes queue behind it. `add_integrity` caps the wait with `lock_timeout` (2 seconds by default) and retries with a random pause, up to `attempts` times, so writers stall for at most about that long per attempt. Run it outside peak hours, and keep long transactions off the audit tables while it runs.
 
+### Before turning on row state
+
+Upgrade every sealer and verifier to 0.8 before you turn on [`record_state`](models.md#row-state) on a database with integrity. A 0.7 sealer hashes `data.state` into the entry's leaf, while 0.8 leaves it out (a scrub erases it), so 0.8's `verify()` reports `ROOT_MISMATCH` on every block a 0.7 sealer sealed with a state in it, for good, and once a scrub erases that state the block can never verify. That cannot be undone: the block is in the chain. A 0.7 verifier run against 0.8 rows with a state is only a false alarm (`ROOT_MISMATCH` and `COMMITMENT_MISMATCH`) that goes away with the upgrade.
+
 ## Running the sealer
 
 Run `seal()` every minute, under the [sealer role](permissions.md#with-integrity). Each call seals up to `max_rows` rows (50,000 by default; one transaction is never split) and returns a `SealResult`; call it again while `capped` is true, up to a bound:
@@ -358,7 +362,7 @@ print(result.first, result.last, result.rows)
 - `include="transaction"`, `"activity"` or `"both"` (the default) picks the tables.
 - It reads like `verify()`: one connection, short `READ ONLY` transactions, `chunk_rows` rows at a time, no lock. Rows are written as they are read, so memory does not grow with the range, and a bundle may hold millions of rows. `destination` is a path or a binary file object, which need not be seekable.
 - It does not verify. Run `verify()` first, or let the reader find what is wrong with [`verify_bundle()`](#verifying-a-bundle-offline).
-- Before it writes the header, it looks for an activity row in scope with a [row state](models.md#row-state), with one `EXISTS` query per run of seal blocks. A bundle with such a row is bundle version 2, which 0.8.0 and later read and a 0.7 verifier refuses (`bundle version 2 is not supported`, exit code 2). Every other bundle is version 1, as 0.7 wrote it.
+- Before it writes the header, it looks for an activity row in scope with a [row state](models.md#row-state), with one `EXISTS` query per run of seal blocks. No index serves that query, so it is one extra pass over the activity rows in scope. A bundle with such a row is bundle version 2, which 0.8.0 and later read and a 0.7 verifier refuses (`bundle version 2 is not supported`, exit code 2). Every other bundle is version 1, as 0.7 wrote it.
 - `aexport_bundle()` takes an `AsyncEngine`.
 
 The zip holds JSON Lines files, in this order:

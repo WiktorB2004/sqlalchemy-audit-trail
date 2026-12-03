@@ -24,7 +24,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard, TypeVar, cast
 
 from audit_trail.integrity._block import TRANSACTION_STREAM, activity_stream
 from audit_trail.integrity._bundle_format import (
@@ -196,7 +196,7 @@ def verify_bundle(
         if header is not None:
             version = header.get("bundle_version")
             # Version 2 is an audit bundle with state; every other one is 1.
-            if version not in BUNDLE_VERSIONS or (
+            if not _known_version(version) or (
                 version != BUNDLE_VERSION and header.get("stream_type") != STREAM_TYPE
             ):
                 raise BundleError(f"bundle version {version!r} is not supported")
@@ -529,7 +529,7 @@ class _Run:
 
     def _header(self, value: dict[str, Any]) -> _Header:
         version = value.get("bundle_version")
-        if version not in BUNDLE_VERSIONS:
+        if not _known_version(version):
             raise BundleError(f"bundle version {version!r} is not supported")
         if value.get("stream_type") != STREAM_TYPE:
             raise BundleError(f"{HEADER}: stream_type is not {STREAM_TYPE!r}")
@@ -557,7 +557,7 @@ class _Run:
             or not set(tables) <= {TRANSACTION, ACTIVITY}
         ):
             raise BundleError(f"{HEADER}: tables are not transaction and activity")
-        return _Header(chain, first, last, previous, frozenset(tables), int(version))
+        return _Header(chain, first, last, previous, frozenset(tables), version)
 
     def _checkpoints(self) -> Iterator[Checkpoint]:
         """The bundle's checkpoints that a key the verifier knows signed."""
@@ -736,6 +736,12 @@ def _unique(checkpoints: Iterable[Checkpoint]) -> list[Checkpoint]:
     return list(seen.values())
 
 
+def _known_version(value: object) -> TypeGuard[int]:
+    """Whether ``value`` is a ``bundle_version`` read here: an integer, not
+    ``true`` or ``2.0``, that is one of ``BUNDLE_VERSIONS``."""
+    return is_int(value) and value in BUNDLE_VERSIONS
+
+
 def _read_manifest(
     data: bytes, chain: str, version: int = BUNDLE_VERSION
 ) -> tuple[Note, list[tuple[str, bytes, int]]]:
@@ -747,7 +753,8 @@ def _read_manifest(
     if len(lines) != 2 or lines[0] != MANIFEST_HEADER:
         raise BundleError(f"{MANIFEST}: not a {MANIFEST_HEADER} note")
     statement = _object(lines[1].encode(), MANIFEST)
-    if statement.get("bundle_version") != version:
+    found = statement.get("bundle_version")
+    if not is_int(found) or found != version:
         raise BundleError(f"{MANIFEST}: another bundle version than the header")
     if statement.get("chain") != chain:
         raise BundleError(f"{MANIFEST}: another chain than the header")

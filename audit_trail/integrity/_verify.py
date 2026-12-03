@@ -726,6 +726,16 @@ def check_groups(table: str, row: Mapping[str, Any]) -> list[GroupCheck]:
     names = TRANSACTION_GROUPS if table == TRANSACTION else ACTIVITY_GROUPS
     checks: list[GroupCheck] = []
     for group in names:
+        if group == "state" and _holds_null(row, group):
+            # A writer stores an object or leaves the key out, and a scrub
+            # erases a null to the mark: this null was put there, and a null
+            # group is committed to nothing.
+            checks.append(
+                GroupCheck(
+                    group, FailureKind.COMMITMENT_MISMATCH, False, "stored as null"
+                )
+            )
+            continue
         checks.append(
             _check_group(table, row, group, groups[group], commitments, salts, stamps)
         )
@@ -735,6 +745,12 @@ def check_groups(table: str, row: Mapping[str, Any]) -> list[GroupCheck]:
             GroupCheck(group, FailureKind.COMMITMENT_MISMATCH, False, "unknown group")
         )
     return checks
+
+
+def _holds_null(row: Mapping[str, Any], group: str) -> bool:
+    """Whether ``data`` has ``group`` stored as JSON null."""
+    data = row.get("data")
+    return isinstance(data, Mapping) and group in data and data[group] is None
 
 
 def _check_group(
