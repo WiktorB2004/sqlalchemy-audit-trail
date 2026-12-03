@@ -19,8 +19,9 @@ with their own stage 1 streams: the object and target indexes for a record's
 history, the correlation index for related transactions. ``get`` reads one
 entry by ``(id, created_at)``, which prunes to one monthly partition per
 severity (one partition when the severity is given), and ``access_summary``
-counts an object's accesses per actor. ``LabelResolver`` labels the objects
-that foreign-key and relationship changes refer to.
+counts an object's accesses per actor. ``state_at`` reads a record's state at
+a point in time with one lookup over the object index. ``LabelResolver``
+labels the objects that foreign-key and relationship changes refer to.
 
 Every query runs after ``SET LOCAL plan_cache_mode = 'force_custom_plan'``:
 a generic plan of a prepared statement (asyncpg, psycopg after a few
@@ -61,9 +62,11 @@ from sqlalchemy import (
 from sqlalchemy.exc import NoReferenceError
 
 from audit_trail._compaction import ActivityData, ActivityRow, FieldChange, compact_rows
+from audit_trail._state import modes_of
 from audit_trail.checks import _registry_of
 from audit_trail.context import resolve_context
 from audit_trail.diff import MASKED, REDACTED, UNKNOWN, field_policy, options_of
+from audit_trail.events import Crud
 from audit_trail.integrity import _schema as integrity_schema
 from audit_trail.serialization import JSONValue
 from audit_trail.tables import AuditTables, audit_connection, build_tables
@@ -113,6 +116,8 @@ def __getattr__(name: str) -> Any:
 _CUSTOM_PLAN = text("SET LOCAL plan_cache_mode = 'force_custom_plan'")
 
 _ALL_HISTORY_TOKEN = "*"
+
+_ENTITY_VERBS = tuple(member.value for member in Crud)
 
 # Largest batch a stage 1 stream grows to when it is read again.
 _MAX_BATCH = 1000
@@ -1652,6 +1657,144 @@ class AuditQuery:
                 since=since,
                 until=until,
                 visibility=visibility,
+            )
+        )
+
+    def state_at(
+        self,
+        session: Session,
+        object_type: str,
+        object_id: str,
+        at: datetime,
+        *,
+        visibility: Visibility | None = None,
+    ) -> dict[str, JSONValue] | None:
+        """Return a record's state at a point in time.
+
+        For a model with ``AuditOptions(record_state="always")``, whose
+        ``entity.*`` entries all carry ``data.state``. The newest of the
+        record's ``entity.*`` entries with ``created_at <= at`` gives the
+        state, in one lookup over the object index; it is never rebuilt from
+        diffs. An entry's ``created_at`` is the start of its database
+        transaction, so a change committed later than ``at`` by a transaction
+        started before it counts as made at its start.
+
+        Whether the model records its state is read from the mapped
+        ``Audited`` classes imported in the process whose entries have this
+        ``object_type`` (a trail is not given its models), on the first call
+        and again when a mapper is added. When none is imported, the entry
+        decides: one without a state raises, as it does when it was written
+        before the option was set.
+
+        Args:
+            session: The session to query with.
+            object_type: The record's ``object_type``.
+            object_id: The record's ``object_id`` (see ``object_id_for``).
+            at: The point in time.
+            visibility: What the caller may see. It narrows the default
+                visibility, if one is set (see ``AuditQuery``);
+                ``UNRESTRICTED`` skips it. ``None`` applies the default
+                alone, and without one shows everything.
+
+        Returns:
+            ``{attribute key: value}`` as ``data.state`` holds it, with the
+            values that ``visibility`` hides masked (see ``Visibility``).
+            ``None`` when the record had no entry yet at ``at``, when that
+            entry is ``entity.deleted``, or when ``visibility`` hides it.
+
+        Raises:
+            ValueError: ``at`` is not timezone-aware; an imported model with
+                this ``object_type`` does not use ``record_state="always"``;
+                or the entry has no recorded state.
+        """
+        return self._state_at(
+            session,
+            object_type,
+            object_id,
+            at,
+            visibility=self._visibility(session, visibility),
+        )
+
+    def _state_at(
+        self,
+        session: Session,
+        object_type: str,
+        object_id: str,
+        at: datetime,
+        *,
+        visibility: Visibility | None,
+    ) -> dict[str, JSONValue] | None:
+        # `state_at` with the effective visibility, resolved already.
+        _check_aware(at, "at")
+        modes = modes_of(object_type)
+        if modes and modes != {"always"}:
+            raise ValueError(
+                f"state_at needs record_state='always' on the models of "
+                f"{object_type!r}; they use {sorted(map(repr, modes))}"
+            )
+        a = self.tables.activity
+        # The decisive entry is the newest one, also when the caller may not
+        # see it: reading past it would return an outdated state.
+        shown = true() if visibility is None else visibility.predicate(a)
+        statement = (
+            select(*_read(a, _ACTIVITY_COLUMNS), shown.label("shown"))
+            .where(
+                a.c.object_type == object_type,
+                a.c.object_id == object_id,
+                a.c.verb.in_(_ENTITY_VERBS),
+                a.c.created_at <= at,
+            )
+            .order_by(a.c.created_at.desc(), a.c.id.desc())
+            .limit(1)
+        )
+        connection = audit_connection(session, self.tables)
+        connection.execute(_CUSTOM_PLAN)
+        row = connection.execute(statement).mappings().first()
+        if row is None or row["shown"] is not True:
+            return None
+        activity = _activity(row)
+        if activity["verb"] == Crud.DELETED.value:
+            return None
+        if "state" not in activity["data"]:
+            raise ValueError(
+                f"{activity['verb']} entry {activity['id']} of {object_type} "
+                f"{object_id} has no recorded state: its model does not use "
+                "record_state='always', or did not when it was written"
+            )
+        if visibility is not None:
+            from audit_trail.visibility import _mask_activity
+
+            activity = _mask_activity(activity, visibility)
+        return activity["data"]["state"]
+
+    async def astate_at(
+        self,
+        session: AsyncSession,
+        object_type: str,
+        object_id: str,
+        at: datetime,
+        *,
+        visibility: Visibility | None = None,
+    ) -> dict[str, JSONValue] | None:
+        """Async variant of ``state_at``, with the same arguments.
+
+        Args:
+            session: The async session to query with.
+            object_type: See ``state_at``.
+            object_id: See ``state_at``.
+            at: See ``state_at``.
+            visibility: See ``state_at``.
+
+        Returns:
+            See ``state_at``.
+
+        Raises:
+            ValueError: See ``state_at``.
+        """
+        visibility = self._visibility(session, visibility)
+        return await session.run_sync(
+            lambda sync_session: self._state_at(
+                sync_session, object_type, object_id, at, visibility=visibility
             )
         )
 

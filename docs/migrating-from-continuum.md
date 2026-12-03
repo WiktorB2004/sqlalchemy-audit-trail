@@ -28,7 +28,7 @@ The shape of a change is similar: continuum's `changeset` is `{"field": [old, ne
 
 ## What you lose
 
-- **Point-in-time state.** Without copies of rows, the log cannot answer "which records had status X on date D" in one query, and there is no function to revert a record or rebuild its state at a point in time. Replaying diffs by hand works only for columns that were not excluded, redacted, hashed, scrubbed or `"<unknown>"`.
+- **Point-in-time state, mostly.** Only models with [`record_state="always"`](guides/models.md#row-state) store a copy of the row on each entry; `audit.query.state_at()` reads one record's state at a point in time from it. There are no version tables, so the log cannot answer "which records had status X on date D" in one query, and there is no function to revert a record. Without `record_state`, replaying diffs by hand works only for columns that were not excluded, redacted, hashed, scrubbed or `"<unknown>"`.
 - **Other databases.** Only PostgreSQL 14+ is supported.
 - **Changes outside the ORM.** Bulk `UPDATE`/`DELETE` statements and database cascades are not audited, and there is no trigger-based mode; see [limitations](limitations.md).
 

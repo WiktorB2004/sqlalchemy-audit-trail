@@ -95,8 +95,8 @@ class TypeRule:
             listed is hidden, so a verb added later stays hidden until it is
             allowed.
         exclude_verbs: Verbs hidden for the type.
-        hidden_fields: Attribute keys of the type's ``data.changes`` and
-            ``data.payload`` whose values are hidden.
+        hidden_fields: Attribute keys of the type's ``data.changes``,
+            ``data.payload`` and ``data.state`` whose values are hidden.
 
     Raises:
         TypeError: A field is a ``str`` instead of a collection of them.
@@ -139,12 +139,12 @@ class Visibility:
     compaction still works on the real values:
 
     - A hidden field (``hidden_fields``, or the ``hidden_fields`` of the
-      entry's type rule) keeps its key in ``data.changes`` and
-      ``data.payload``, and each of its non-null values becomes ``MASKED``
-      (``"[hidden]"``): both sides of ``[old, new]`` and every id of a
-      relationship change. ``None`` stays ``None``; a redacted, erased or
-      hashed value is masked like any other. An update whose fields are all
-      hidden is still shown.
+      entry's type rule) keeps its key in ``data.changes``, ``data.payload``
+      and ``data.state``, and each of its non-null values becomes ``MASKED``
+      (``"[hidden]"``): both sides of ``[old, new]``, every id of a
+      relationship change, and a state value whole. ``None`` stays ``None``;
+      a redacted, erased or hashed value is masked like any other. An update
+      whose fields are all hidden is still shown.
     - A hidden header field is ``None`` on ``TransactionHeader`` and listed
       in its ``masked``, and is left out of each entry's ``data.context``.
       ``actor_id`` and ``scope_id`` also become ``MASKED`` in each entry's
@@ -159,8 +159,8 @@ class Visibility:
         scope_ids: Allowed ``scope_id`` values.
         exclude_object_types: Hidden ``object_type`` values.
         exclude_verbs: Hidden ``verb`` values, for every type.
-        hidden_fields: Attribute keys of ``data.changes`` and
-            ``data.payload`` whose values are hidden, for every type.
+        hidden_fields: Attribute keys of ``data.changes``, ``data.payload``
+            and ``data.state`` whose values are hidden, for every type.
         hidden_header_fields: Header fields whose values are hidden: names
             of ``TransactionHeader`` fields (``actor_id``, ``remote_addr``,
             ``meta``, ...; not ``id``, ``issued_at`` or ``from_snapshot``),
@@ -746,6 +746,12 @@ def _mask_activity(row: ActivityRow, visibility: Visibility) -> ActivityRow:
         data["payload"] = {
             key: _mask_value(value) if key in fields else value
             for key, value in data["payload"].items()
+        }
+    if "state" in data:
+        # A value is masked whole, also a collection's member ids.
+        data["state"] = {
+            key: _mask_value(value) if key in fields else value
+            for key, value in data["state"].items()
         }
     if "context" in data:
         data["context"] = _mask_context(data["context"], header)

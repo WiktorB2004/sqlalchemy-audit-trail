@@ -57,11 +57,22 @@ from sqlalchemy import event, inspect
 from sqlalchemy.exc import MissingGreenlet, StatementError
 from sqlalchemy.orm import Session, sessionmaker
 
-from audit_trail._compaction import FieldChange
+from audit_trail._compaction import ActivityData, FieldChange
+from audit_trail._state import (
+    LOADED_INFO_KEY,
+    MEMBERS_INFO_KEY,
+    discard_orphans,
+    entity_state,
+    load_for_state,
+    records_state,
+    unloadable_collections,
+)
 from audit_trail.context import AuditContext, ContextSnapshot, resolve_context
 from audit_trail.diff import (
     _FLUSH_CAPTURE_KEY,
+    UNKNOWN,
     USE_CONTEXT,
+    AuditOptionError,
     ChangeKind,
     entity_changes,
     object_id_of,
@@ -181,6 +192,8 @@ def install(
             factory: no ``sync_session_class`` was given), or an
             ``AuditTrail`` is already installed on it, a base class or a
             subclass of it.
+        ValueError: A configured ``Audited`` model sets ``record_state`` and
+            tracks a ``write_only`` or ``dynamic`` collection.
     """
     cls = _session_class(session_factory)
     other = next(
@@ -202,6 +215,37 @@ def install(
     event.listen(cls, "after_rollback", _after_rollback)
     _installed[cls] = trail
     _track_all_relationships()
+
+
+def _check_record_state(trail: AuditTrail, model: type[Any]) -> None:
+    # Checked on every entry: configuration raises only once.
+    if options_of(model).record_state is None:
+        return
+    # Integrity hashes every key of data but changes and payload into the
+    # row's leaf, so a scrubbed data.state would fail verification.
+    if trail.integrity is not None:
+        raise AuditOptionError(
+            f"{model.__qualname__}: AuditOptions.record_state needs 0.8.0 "
+            "integrity support and cannot be used with AuditTrail(integrity=...) "
+            "yet"
+        )
+    _check_state_collections(inspect(model))
+
+
+def _check_state_collections(mapper: Mapper[Any]) -> None:
+    # A state that cannot list a collection's members would hold "<unknown>".
+    unloadable = unloadable_collections(mapper)
+    if not unloadable:
+        return
+    name = mapper.class_.__qualname__
+    collections = ", ".join(
+        f"{name}.{key} (lazy={mapper.relationships[key].lazy!r})" for key in unloadable
+    )
+    raise ValueError(
+        f"{name}: AuditOptions.record_state cannot list the members of "
+        f"{collections}: a write_only or dynamic collection never holds them in "
+        "memory. Track a regular collection instead, or drop record_state"
+    )
 
 
 def installed_trail(session: Session) -> AuditTrail | None:
@@ -295,7 +339,9 @@ def _track_model(mapper: Mapper[_A], cls: type[_A]) -> None:
     # Runs inside mapper configuration, for every Audited model in the
     # process: an exception here would leave SQLAlchemy's configuration
     # failed for all models, so a bad name is skipped with a warning and
-    # check_models() reports it as an error.
+    # check_models() reports it as an error. A collection the state cannot
+    # list is refused instead, as the model's states would all be incomplete.
+    _check_state_collections(mapper)
     for name in sorted(options_of(cls).track_relationships):
         prop = mapper.relationships.get(name)
         if prop is None or not prop.uselist:
@@ -385,6 +431,11 @@ class _Listener:
         context: ContextSnapshot,
     ) -> Entry | None:
         trail = self.trail
+        # Every entry of a model with record_state, with a state or not, so
+        # an "on_delete" model fails on its first write, not its first delete.
+        _check_record_state(trail, type(obj))
+        # The member ids load_for_state read, kept for this entry only.
+        members = inspect(obj).info.pop(MEMBERS_INFO_KEY, {})
         changes: dict[str, FieldChange] = {}
         changes.update(
             entity_changes(
@@ -400,8 +451,24 @@ class _Listener:
             # A deleted instance's memberships end with it; its delta, if
             # any, is dropped.
             changes.update(relationship_changes)
+        else:
+            # Columns loaded only for the state: the diff stays as without it.
+            for key in inspect(obj).info.pop(LOADED_INFO_KEY, ()):
+                if key in changes:
+                    changes[key] = [UNKNOWN, None]
         if kind == "updated" and not changes:
             return None
+        data: ActivityData = {"v": ENVELOPE_VERSION, "changes": changes}
+        if records_state(type(obj), kind):
+            data["state"] = entity_state(
+                obj,
+                kind,
+                members=members,
+                keys=trail.keys,
+                json_encoder=trail.json_encoder,
+                global_redact=trail.global_redact,
+            )
+        data["context"] = context
         options = options_of(type(obj))
         scope = resolve_scope(obj, options)
         target_type, target_id = resolve_target(obj, options) or (None, None)
@@ -416,7 +483,7 @@ class _Listener:
             "target_id": target_id,
             "actor_id": ctx.actor_id,
             "scope_id": ctx.scope_id if scope is USE_CONTEXT else scope,
-            "data": {"v": ENVELOPE_VERSION, "changes": changes, "context": context},
+            "data": data,
         }
 
 
@@ -654,10 +721,12 @@ def _before_flush(
         session.info.pop(_FLUSH_CAPTURE_KEY, None)
     else:
         session.info[_FLUSH_CAPTURE_KEY] = {}
+        load_for_state(session, flush_context)
 
 
 def _after_flush_postexec(session: Session, flush_context: UOWTransaction) -> None:
     session.info.pop(_FLUSH_CAPTURE_KEY, None)
+    discard_orphans(session)
 
 
 def _after_transaction_end(session: Session, transaction: SessionTransaction) -> None:
@@ -669,6 +738,7 @@ def _after_transaction_end(session: Session, transaction: SessionTransaction) ->
     # A nested end is a host savepoint opened inside the flush: keep it.
     if not transaction.nested:
         session.info.pop(_FLUSH_CAPTURE_KEY, None)
+        discard_orphans(session)
     if transaction.parent is None:
         session.info.pop(_CACHE_KEY, None)
 

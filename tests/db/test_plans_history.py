@@ -1,5 +1,5 @@
-"""Query plans of ``get``, ``object_history`` and ``related`` on the sixth
-execution.
+"""Query plans of ``get``, ``object_history``, ``related`` and ``state_at`` on
+the sixth execution.
 
 See ``plan_support`` for how the plans are captured.
 """
@@ -298,3 +298,38 @@ async def test_related_async(
     )
 
     check_related(notices)
+
+
+# state_at: no model has the type, and Board 1 has no entity.* entries, so
+# the lookup reads its whole stream up to `at` and finds nothing.
+
+
+def state_at(query: AuditQuery, session: Session) -> None:
+    assert query.state_at(session, "Board", "1", ENTRY_AT) is None
+
+
+async def astate_at(query: AuditQuery, session: AsyncSession) -> None:
+    assert await query.astate_at(session, "Board", "1", ENTRY_AT) is None
+
+
+def check_state_at(notices: list[str]) -> None:
+    plans = plans_by_kind(notices)
+    assert set(plans) == {"own"}
+    (lookup,) = plans["own"]
+    check_stream(lookup, "object_type_object_id")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_state_at_psycopg(query: AuditQuery, database_url: str, mode: str) -> None:
+    notices = sixth_execution(database_url, mode, lambda s: state_at(query, s))
+
+    check_state_at(notices)
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_state_at_async(
+    query: AuditQuery, plan_engine: AsyncEngine, mode: str
+) -> None:
+    notices = await asixth_execution(plan_engine, mode, lambda s: astate_at(query, s))
+
+    check_state_at(notices)

@@ -92,7 +92,7 @@ The tables rely on PostgreSQL's declarative partitioning, `jsonb` and `inet`; Po
 
 ## No state at a point in time
 
-The log stores diffs, not copies of rows. It cannot answer "which records had status X on date D" in one query, and the library has no function to rebuild or revert a record's state. Excluded, redacted, hashed, scrubbed and `"<unknown>"` values could not be restored from the log in any case.
+By default the log stores diffs, not copies of rows. A model with [`record_state="always"`](guides/models.md#row-state) also stores its row on every entry, and `audit.query.state_at()` returns one record's state at a point in time; nothing rebuilds a state from diffs. The log still cannot answer "which records had status X on date D" in one query, and the library has no function to revert a record. Excluded, redacted, hashed and scrubbed values are not in the state either, and `record_state` cannot yet be combined with integrity.
 
 ## Maintenance behind transaction pooling
 

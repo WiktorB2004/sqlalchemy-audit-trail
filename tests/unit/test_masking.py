@@ -371,6 +371,21 @@ def test_masked_values_never_compare_equal() -> None:
     assert merged["data"]["changes"] == {"iban": [MASKED, MASKED]}
 
 
+def test_state_values_are_masked_whole() -> None:
+    entry = row(changes={"iban": ["DE1", "DE2"]})
+    entry["data"]["state"] = {"iban": "DE2", "tags": ["1", "2"], "note": None, "n": 5}
+
+    masked = _mask_activity(entry, Visibility(hidden_fields={"iban", "tags", "note"}))
+
+    assert masked["data"]["state"] == {
+        "iban": MASKED,
+        "tags": MASKED,
+        "note": None,
+        "n": 5,
+    }
+    assert entry["data"]["state"]["iban"] == "DE2"  # the input is left alone
+
+
 class Base(DeclarativeBase):
     pass
 

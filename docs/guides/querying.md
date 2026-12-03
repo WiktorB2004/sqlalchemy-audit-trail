@@ -155,7 +155,8 @@ The library writes one row per object and flush, so one transaction can hold sev
 - `created` followed by updates is one `entity.created` with the final values; updates followed by `deleted` is one `entity.deleted`;
 - an object created and deleted in the same transaction never existed outside it and is hidden;
 - deleting and re-inserting the same id becomes one `entity.updated`;
-- relationship changes merge net.
+- relationship changes merge net;
+- the merged entry keeps the newest `data["state"]` (see [row state](models.md#row-state)).
 
 Rows of one object with different `actor_id`s are not merged. Pass `compact=False` for the rows as written.
 
@@ -179,7 +180,7 @@ audit = AuditTrail(
 page = audit.query.list_groups(session)  # the caller's default applies
 ```
 
-Every read also takes a `visibility` argument, which narrows the default: `list_groups`, `list_operations`, `get`, `object_history`, `related`, `access_summary` and `LabelResolver.resolve`. In `list_groups` it restricts both which transactions are listed and which of their entries a group shows. Without a default, a read without `visibility` shows everything.
+Every read also takes a `visibility` argument, which narrows the default: `list_groups`, `list_operations`, `get`, `object_history`, `related`, `access_summary`, `state_at` and `LabelResolver.resolve`. In `list_groups` it restricts both which transactions are listed and which of their entries a group shows. Without a default, a read without `visibility` shows everything.
 
 The [visibility guide](visibility.md) has a complete example with user roles, and covers row rules, field masking, rules per object type and on models, `UNRESTRICTED`, partial groups (`Group.partial`) and the limitations.
 
@@ -202,6 +203,14 @@ page = audit.query.object_history(session, "Order", object_id_for(Order, 5))
 `object_history(session, object_type, object_id, *, include_children=True, since=None, until=None, visibility=None, cursor=None, limit=50, compact=True)` pages through the entries on the record and, with `include_children`, the entries whose target is the record (see [targets](models.md#labels-scope-and-target)). Each group shows only those entries, not the rest of its transaction. `visibility` applies to every entry separately, so children of types the caller may not see are left out.
 
 `object_id` must be formatted as the library stores it; see [object ids](models.md#object-ids).
+
+## Row state
+
+```python
+state = audit.query.state_at(session, "Contract", object_id_for(Contract, 7), at)
+```
+
+`state_at(session, object_type, object_id, at, *, visibility=None)` returns what a record looked like at `at`, for a model with `AuditOptions(record_state="always")`: the `data["state"]` of its newest `entity.*` entry with `created_at <= at`, with hidden fields masked. It returns `None` when the record had no entry yet, when that entry is an `entity.deleted`, or when the caller may not see it; it never falls back to an older entry. It is one lookup over the object index. A model without `"always"` raises `ValueError`; see [row state](models.md#row-state) for how it finds out. `astate_at` is the async form.
 
 ## Related transactions
 

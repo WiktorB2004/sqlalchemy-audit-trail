@@ -421,3 +421,34 @@ def test_erased_ids_are_not_deduplicated() -> None:
     assert merged["data"]["changes"] == {
         "tags": {"added": ["4", ERASED, ERASED], "removed": ["5", ERASED, ERASED]}
     }
+
+
+def with_state(entry: ActivityRow, state: dict[str, JSONValue]) -> ActivityRow:
+    entry["data"]["state"] = state
+    return entry
+
+
+@pytest.mark.parametrize(
+    ("verbs", "verb"),
+    [
+        ((CREATED, UPDATED), CREATED),
+        ((UPDATED, UPDATED), UPDATED),
+        ((UPDATED, DELETED), DELETED),
+    ],
+)
+def test_merged_row_keeps_the_newest_state(verbs: tuple[str, str], verb: str) -> None:
+    first = with_state(row(1, verbs[0], {"a": [0, 1]}), {"a": 1})
+    last = with_state(row(2, verbs[1], {"a": [1, 2]}), {"a": 2})
+
+    (merged,) = compact_rows([first, last])
+
+    assert merged["verb"] == verb
+    assert merged["data"]["state"] == {"a": 2}
+
+
+def test_merged_row_takes_no_older_state() -> None:
+    first = with_state(row(1, UPDATED, {"a": [0, 1]}), {"a": 1})
+
+    (merged,) = compact_rows([first, row(2, UPDATED, {"a": [1, 2]})])
+
+    assert "state" not in merged["data"]

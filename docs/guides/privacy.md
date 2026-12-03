@@ -60,7 +60,7 @@ result = maintenance.scrub("Customer", object_id_for(Customer, 17))
 print(result.activity_rows)
 ```
 
-`scrub(object_type, object_id, *, include_targets=True, since=None, scope_ids=None, reason=None)` replaces every non-null value in `data["changes"]` and `data["payload"]` of the object's entries with `"[erased]"` and sets `object_label` to `NULL`. Field names stay, so the history still shows *that* something changed; `null` stays `null`. With `include_targets`, entries whose target is the object (the changes of its children) are erased too. `since`, a timezone-aware datetime, limits the scrub to newer entries and to fewer partitions. The context snapshots are left alone; that is what `scrub_actor` is for.
+`scrub(object_type, object_id, *, include_targets=True, since=None, scope_ids=None, reason=None)` replaces every non-null value in `data["changes"]`, `data["payload"]` and `data["state"]` (see [row state](models.md#row-state)) of the object's entries with `"[erased]"` and sets `object_label` to `NULL`. Field names stay, so the history still shows *that* something changed; `null` stays `null`. With `include_targets`, entries whose target is the object (the changes of its children) are erased too. `since`, a timezone-aware datetime, limits the scrub to newer entries and to fewer partitions. The context snapshots are left alone; that is what `scrub_actor` is for.
 
 ### An actor's context
 
