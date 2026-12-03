@@ -1,6 +1,6 @@
 # Querying the log
 
-`audit.query` reads the audit tables with your own session. Each method has an async variant with an `a` prefix (`alist_groups`, `aget`, `aobject_history`, `arelated`, `aaccess_summary`) that takes an `AsyncSession` and the same arguments.
+`audit.query` reads the audit tables with your own session. Each method has an async variant with an `a` prefix (`alist_groups`, `alist_operations`, `aget`, `aobject_history`, `arelated`, `aaccess_summary`) that takes an `AsyncSession` and the same arguments.
 
 The log is always read newest first, with keyset pagination. There is no offset, no count and no sorting by other columns: those would have to read every partition.
 
@@ -103,7 +103,7 @@ def walk_back(session, stop: datetime):
 
 With a default window `page.since` is never `None`, and an empty window does not mean the log ends there: give the walk a stop of your own, as `stop` here.
 
-The window applies to `list_groups()` and `alist_groups()` only. `object_history()` and `related()` read one record's or one correlation's entries through their own indexes, and a window would hide exactly what they are for, such as the entry that created a record. `access_summary()` counts every access. Their `since` stays optional, and their cursors carry it the same way.
+The window applies to `list_groups()`, `list_operations()` and their async forms only. `object_history()` and `related()` read one record's or one correlation's entries through their own indexes, and a window would hide exactly what they are for, such as the entry that created a record. `access_summary()` counts every access. Their `since` stays optional, and their cursors carry it the same way.
 
 ## Groups and entries
 
@@ -180,7 +180,7 @@ audit = AuditTrail(
 page = audit.query.list_groups(session)  # the caller's default applies
 ```
 
-Every read also takes a `visibility` argument, which narrows the default: `list_groups`, `get`, `object_history`, `related`, `access_summary`, `state_at` and `LabelResolver.resolve`. In `list_groups` it restricts both which transactions are listed and which of their entries a group shows. Without a default, a read without `visibility` shows everything.
+Every read also takes a `visibility` argument, which narrows the default: `list_groups`, `list_operations`, `get`, `object_history`, `related`, `access_summary`, `state_at` and `LabelResolver.resolve`. In `list_groups` it restricts both which transactions are listed and which of their entries a group shows. Without a default, a read without `visibility` shows everything.
 
 The [visibility guide](visibility.md) has a complete example with user roles, and covers row rules, field masking, rules per object type and on models, `UNRESTRICTED`, partial groups (`Group.partial`) and the limitations.
 
@@ -215,6 +215,41 @@ state = audit.query.state_at(session, "Contract", object_id_for(Contract, 7), at
 ## Related transactions
 
 `related(session, correlation_id, *, since=None, until=None, visibility=None, cursor=None, limit=50, compact=True)` lists the transactions that share a correlation id, for example the several commits of one request, or of one operation across services that pass the id along.
+
+## Operations
+
+`list_operations()` returns an `OperationPage` of `Operation`s: one row per operation instead of per transaction. An operation is the entries that share a correlation id, which is the request id unless the host sets one (see [the context guide](context.md)), so it covers every commit of one request, or of a job or workflow that passes its id along. The entries of a transaction without a correlation id are an operation of their own.
+
+```python
+page = audit.query.list_operations(session, severities={Severity.WARNING}, limit=20)
+for op in page.operations:
+    print(op.first_at, op.header.actor_label, op.header.path, op.severity)
+    print("  ", op.transaction_count, op.entry_count, op.actors)
+
+# Expand the last one into its transactions.
+if op.correlation_id is not None:
+    groups = audit.query.related(session, op.correlation_id, since=op.first_at)
+```
+
+It takes the filters of `list_groups()` but `correlation_id` and `extra_predicate`, the same `visibility`, cursor and [default window](#the-default-time-window), and returns no entries. Each `Operation` holds:
+
+| Field | |
+|---|---|
+| `correlation_id` | the correlation id; `None` for a transaction without one, whose id is then `transaction_id` |
+| `first_at`, `last_at` | `created_at` of its oldest and newest entry |
+| `transaction_count`, `entry_count` | how many transactions and entries it has |
+| `actors`, `more_actors` | its distinct actor ids, sorted, at most ten, and whether there are more |
+| `severity` | its highest severity |
+| `header` | the `TransactionHeader` of its first transaction: who started it, and with which request |
+| `partial` | with `Visibility(mark_hidden=True)`, whether the visibility hides some of its entries |
+
+The filters select operations, as they select transactions in `list_groups()`: an operation is listed when one of its entries matches. The counts and the header then cover its whole history, also the entries before `since` or of other severities. Only the entries `visibility` allows count anywhere: an operation with no visible entry is not listed, its counts and header leave the hidden entries out, and its header fields are masked as a group's. With `actor_id` hidden, `actors` is `["[hidden]"]`; with `correlation_id` hidden, `correlation_id` is `None`, so the operation cannot be expanded with `related()`.
+
+An operation is placed by its newest matching entry and appears on that page only. A walk reads as of its first page: its `next_cursor` is an `OperationCursor`, which records the newest entry that page read (`as_of`), and later pages ignore newer entries when they pick and order operations. So following `next_cursor` lists every operation that existed at the first page exactly once, also when operations get new entries while you page. New entries and new operations show up on the next walk from the first page. The counts and headers are read with each page, over the whole history, so they include newer entries.
+
+`OperationCursor` has the same `encode()` and `decode(token)` as `Cursor`, and the two do not mix: `list_operations()` raises `TypeError` for a `Cursor`, the other listings for an `OperationCursor`, and each `decode` raises `ValueError` for the other's token.
+
+Two queries read the counts: one over the page's correlation ids, through the correlation index in every monthly partition (an index lookup each, without a time bound, since an operation may have started long before), and one over its transactions in their own months. The headers are read in the months where the operations start. From the second page on, one more query checks whether the correlation ids found have an entry between the cursor and `as_of`: one probe per id through the correlation index, in the months from the cursor's to `as_of`'s, which stops at the first entry it finds.
 
 ## Access summaries
 

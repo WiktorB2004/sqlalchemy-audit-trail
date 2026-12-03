@@ -1,4 +1,4 @@
-"""The HTTP API: customers, their audit history and the tenant's activity feed.
+"""The HTTP API: customers, their audit history and the tenant's activity feeds.
 
 Run from the repository root, against the database in ``DATABASE_URL``::
 
@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from pydantic import BaseModel
@@ -18,7 +19,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from audit_trail import AuditWriteError, Cursor, LabelResolver, Page, Visibility
+from audit_trail import (
+    AuditWriteError,
+    Cursor,
+    LabelResolver,
+    OperationCursor,
+    OperationPage,
+    Page,
+    TransactionHeader,
+    Visibility,
+)
 from audit_trail.diff import object_id_for
 from audit_trail.integrations.fastapi import AuditMiddleware, session_dependency
 
@@ -125,6 +135,25 @@ class PageOut(BaseModel):
     window_start: datetime | None
 
 
+class OperationOut(BaseModel):
+    correlation_id: UUID | None
+    started_at: datetime
+    last_at: datetime
+    # Who started it, and with which request.
+    actor: str | None
+    request: str | None
+    actors: list[str]
+    transactions: int
+    entries: int
+    severity: int
+
+
+class OperationPageOut(BaseModel):
+    operations: list[OperationOut]
+    next_cursor: str | None
+    window_start: datetime | None
+
+
 class ScrubOut(BaseModel):
     activity_rows: int
     transaction_rows: int
@@ -174,6 +203,21 @@ def parse_cursor(token: str | None) -> Cursor | None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "bad cursor") from None
 
 
+def parse_operation_cursor(token: str | None) -> OperationCursor | None:
+    if token is None:
+        return None
+    try:
+        return OperationCursor.decode(token)
+    except ValueError:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "bad cursor") from None
+
+
+def request_of(header: TransactionHeader) -> str | None:
+    if header.method and header.path:
+        return f"{header.method} {header.path}"
+    return None
+
+
 async def page_out(
     session: AsyncSession, page: Page, visibility: Visibility
 ) -> PageOut:
@@ -182,15 +226,12 @@ async def page_out(
     groups = []
     for group in page.groups:
         header = group.transaction
-        request = (
-            f"{header.method} {header.path}" if header.method and header.path else None
-        )
         groups.append(
             GroupOut(
                 at=header.issued_at,
                 actor_id=header.actor_id,
                 actor=header.actor_label,
-                request=request,
+                request=request_of(header),
                 activities=[
                     ActivityOut(
                         verb=activity["verb"],
@@ -207,6 +248,27 @@ async def page_out(
         )
     return PageOut(
         groups=groups,
+        next_cursor=None if page.next_cursor is None else page.next_cursor.encode(),
+        window_start=page.since,
+    )
+
+
+def operations_out(page: OperationPage) -> OperationPageOut:
+    return OperationPageOut(
+        operations=[
+            OperationOut(
+                correlation_id=operation.correlation_id,
+                started_at=operation.first_at,
+                last_at=operation.last_at,
+                actor=operation.header.actor_label,
+                request=request_of(operation.header),
+                actors=operation.actors,
+                transactions=operation.transaction_count,
+                entries=operation.entry_count,
+                severity=operation.severity,
+            )
+            for operation in page.operations
+        ],
         next_cursor=None if page.next_cursor is None else page.next_cursor.encode(),
         window_start=page.since,
     )
@@ -342,6 +404,46 @@ async def activity_feed(
     page = await audit.query.alist_groups(
         session, visibility=visibility, cursor=parse_cursor(cursor), limit=limit
     )
+    return await page_out(session, page, visibility)
+
+
+@app.get("/operations")
+async def operation_feed(
+    user: UserDep,
+    session: SessionDep,
+    cursor: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> OperationPageOut:
+    # One row per operation: the entries of one correlation id, which is the
+    # request id unless the caller sets one, with counts instead of entries.
+    page = await audit.query.alist_operations(
+        session,
+        visibility=tenant_visibility(user),
+        cursor=parse_operation_cursor(cursor),
+        limit=limit,
+    )
+    return operations_out(page)
+
+
+@app.get("/operations/{correlation_id}")
+async def operation_detail(
+    correlation_id: UUID,
+    user: UserDep,
+    session: SessionDep,
+    since: datetime | None = None,
+    cursor: str | None = None,
+) -> PageOut:
+    # The transactions of one operation; pass its `started_at` as `since`.
+    visibility = tenant_visibility(user)
+    page = await audit.query.arelated(
+        session,
+        correlation_id,
+        since=since,
+        visibility=visibility,
+        cursor=parse_cursor(cursor),
+    )
+    if not page.groups and cursor is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such operation")
     return await page_out(session, page, visibility)
 
 

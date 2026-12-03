@@ -5,13 +5,20 @@ from __future__ import annotations
 import base64
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
+from uuid import UUID
 
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from audit_trail import AuditTrail
-from audit_trail.query import ALL_HISTORY, AuditQuery, Cursor, Visibility
+from audit_trail.query import (
+    ALL_HISTORY,
+    AuditQuery,
+    Cursor,
+    OperationCursor,
+    Visibility,
+)
 from audit_trail.tables import build_tables
 
 NAIVE = datetime(2026, 9, 1)
@@ -83,6 +90,59 @@ def test_all_history_token_is_not_a_datetime() -> None:
 
 
 @pytest.mark.parametrize(
+    "cursor",
+    [
+        OperationCursor(AT, 42, (AT, 50)),
+        OperationCursor(AT.astimezone(UTC), 1, (AT + timedelta(days=40), 2**62)),
+        OperationCursor(AT, 7, (AT, 9), AT - timedelta(days=30)),
+        OperationCursor(AT, 7, (AT, 9), ALL_HISTORY),
+    ],
+)
+def test_operation_cursor_round_trip(cursor: OperationCursor) -> None:
+    token = cursor.encode()
+
+    assert OperationCursor.decode(token) == cursor
+    assert "=" not in token
+    assert token.isascii()
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        token_of("op"),
+        token_of("op|2026-09-25T12:00:00+00:00|1"),
+        token_of("op|2026-09-25T12:00:00+00:00|1|2026-09-25T12:00:00+00:00"),
+        token_of("op|2026-09-25T12:00:00+00:00|1|2026-09-25T12:00:00+00:00|x"),
+        token_of("op|2026-09-25T12:00:00+00:00|1|2026-09-25T12:00:00+00:00|2|*|*"),
+    ],
+)
+def test_malformed_operation_cursor(token: str) -> None:
+    with pytest.raises(ValueError, match="malformed cursor"):
+        OperationCursor.decode(token)
+
+
+def test_operation_cursor_as_of_without_offset() -> None:
+    token = token_of("op|2026-09-25T12:00:00+00:00|1|2026-09-25T12:00:00|2")
+
+    with pytest.raises(ValueError, match="cursor as_of"):
+        OperationCursor.decode(token)
+
+
+def test_cursor_refuses_an_operation_token() -> None:
+    token = OperationCursor(AT, 1, (AT, 2), ALL_HISTORY).encode()
+
+    with pytest.raises(ValueError, match=r"OperationCursor\.decode"):
+        Cursor.decode(token)
+
+
+def test_operation_cursor_refuses_a_cursor_token() -> None:
+    token = Cursor(AT, 1, ALL_HISTORY).encode()
+
+    with pytest.raises(ValueError, match="not a list_operations cursor"):
+        OperationCursor.decode(token)
+
+
+@pytest.mark.parametrize(
     ("window", "error"),
     [
         (timedelta(0), ValueError),
@@ -132,6 +192,32 @@ def test_invalid_arguments(
 ) -> None:
     with pytest.raises(ValueError, match=message), Session() as session:
         query.list_groups(session, **options)
+
+
+def test_invalid_operation_cursor(query: AuditQuery) -> None:
+    cursor = OperationCursor(AT, 1, (NAIVE, 2))
+    with pytest.raises(ValueError, match="cursor as_of"), Session() as session:
+        query.list_operations(session, cursor=cursor)
+
+
+def test_list_operations_refuses_a_cursor(query: AuditQuery) -> None:
+    options: dict[str, Any] = {"cursor": Cursor(AT, 1)}
+    with pytest.raises(TypeError, match="takes an OperationCursor"), Session() as s:
+        query.list_operations(s, **options)
+
+
+@pytest.mark.parametrize("listing", ["list_groups", "object_history", "related"])
+def test_other_listings_refuse_an_operation_cursor(
+    query: AuditQuery, listing: str
+) -> None:
+    options: dict[str, Any] = {"cursor": OperationCursor(AT, 1, (AT, 2))}
+    arguments = {
+        "list_groups": (),
+        "object_history": ("shop.Order", "1"),
+        "related": (UUID(int=1),),
+    }[listing]
+    with pytest.raises(TypeError, match="list_operations only"), Session() as s:
+        getattr(query, listing)(s, *arguments, **options)
 
 
 def test_since_of_another_type(query: AuditQuery) -> None:

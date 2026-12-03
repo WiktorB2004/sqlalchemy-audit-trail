@@ -235,7 +235,41 @@ async def test_readme_flow(
         bad = await client.get("/activity?cursor=nope", headers=bearer(ada))
         assert bad.status_code == 400
 
-        # 8. GDPR: admins only.
+        # 8. Operations: one row per request here, then its transactions.
+        operations = (
+            await client.get("/operations?limit=4", headers=bearer(ada))
+        ).json()
+        rows = operations["operations"]
+        assert [row["request"] for row in rows] == requests[:4]
+        assert [row["actors"] for row in rows] == [["u2"], ["u1"], ["u2"], ["u1"]]
+        assert rows[1]["entries"] == 2  # the contact and the customer's change
+        assert rows[0]["transactions"] == 1
+        rest = (
+            await client.get(
+                "/operations",
+                params={"cursor": operations["next_cursor"]},
+                headers=bearer(ada),
+            )
+        ).json()
+        assert [row["request"] for row in rest["operations"]] == requests[4:]
+        expanded = await client.get(
+            f"/operations/{rows[2]['correlation_id']}",
+            params={"since": rows[2]["started_at"]},
+            headers=bearer(ada),
+        )
+        assert [group["request"] for group in expanded.json()["groups"]] == [
+            "PATCH /customers/1"
+        ]
+        hidden = await client.get(
+            f"/operations/{rows[2]['correlation_id']}", headers=bearer(eve)
+        )
+        assert hidden.status_code == 404
+        eve_operations = (await client.get("/operations", headers=bearer(eve))).json()
+        assert [row["request"] for row in eve_operations["operations"]] == [
+            "POST /login"
+        ]
+
+        # 9. GDPR: admins only.
         denied = await client.post("/admin/users/u2/scrub", headers=bearer(bob))
         assert denied.status_code == 403
         scrubbed = await client.post("/admin/users/u2/scrub", headers=bearer(ada))
@@ -276,7 +310,7 @@ async def test_readme_flow(
         )
         assert_not_audited(audit, database_engine, verb="audit.scrubbed", actor_id="u2")
 
-    # 9. The models pass the CI check, and the maintenance job runs.
+    # 10. The models pass the CI check, and the maintenance job runs.
     assert not [i for i in check_models(example.Base) if i.level == "error"]
     maintenance = importlib.import_module(f"{PACKAGE}.maintenance")
     assert await maintenance.run() == 0
