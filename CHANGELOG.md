@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-04
+
 ### Changed
 
 - An integrity bundle whose rows include a row state is written as `bundle_version` 2, in `header.json` and the manifest, so a 0.7 verifier refuses it (`bundle version 2 is not supported`, exit code 2) instead of failing on its rows. `export_bundle()` decides with one `EXISTS` query per run of seal blocks in scope before it writes the header, which no index serves: one extra pass over the activity rows in scope. Every other bundle stays version 1, byte for byte as 0.7 wrote it, and a ledger bundle is always version 1. `verify_bundle()` reads both versions; a version 1 bundle that holds the `state` group or null key is malformed, and so is one whose `bundle_version` is not an integer (`true`, `2.0`, `"2"`). `docs/spec/bundle-v1.md` specifies both versions, with new vectors (`state`, `state-erased`, `state-scrub-count-mismatch`, `state-mismatch`, `state-version-1`)
+- The guides and the FastAPI example name the maintenance `AuditTrail` `maintainer` instead of `maintenance`, so its partition manager reads `maintainer.maintenance`, not `maintenance.maintenance`, and `scrub()` is not mistaken for a method of it
 - A stage 1 stream of `list_groups()`, `object_history()` and `related()` that a page reads more than once (transactions with many entries) is read in batches twice as large each time, up to 1000 rows, instead of `limit + 1` rows each time
 
 ### Added

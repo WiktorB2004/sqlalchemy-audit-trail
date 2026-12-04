@@ -41,7 +41,7 @@ from .auth import (
     record_user,
     require_admin,
 )
-from .db import SessionLocal, audit, create_schema, dispose, maintenance
+from .db import SessionLocal, audit, create_schema, dispose, maintainer
 from .models import AuthEvent, Base, Contact, Customer, CustomerEvent, LoginFailed
 
 
@@ -448,7 +448,7 @@ async def operation_detail(
 
 
 # --- GDPR (admins) -----------------------------------------------------------
-# Scrubbing updates audit rows, so it runs on `maintenance`, whose engine
+# Scrubbing updates audit rows, so it runs on `maintainer`, whose engine
 # should connect as the maintenance role; the application's role cannot.
 
 
@@ -460,7 +460,7 @@ async def erase_customer(
     # scrub() knows nothing about tenants: check ownership while the row exists.
     await session.delete(await load_customer(session, customer_id, admin))
     await session.commit()
-    result = await maintenance.ascrub("Customer", object_id_for(Customer, customer_id))
+    result = await maintainer.ascrub("Customer", object_id_for(Customer, customer_id))
     return ScrubOut(**result._asdict())
 
 
@@ -472,5 +472,5 @@ async def scrub_user(user_id: str, admin: AdminDep) -> ScrubOut:
         for user in USERS.values()
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such user")
-    result = await maintenance.ascrub_actor(user_id)
+    result = await maintainer.ascrub_actor(user_id)
     return ScrubOut(**result._asdict())

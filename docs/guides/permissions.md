@@ -129,10 +129,10 @@ audit = AuditTrail(create_engine(APP_DATABASE_URL), events=[BillingEvent])
 audit.install(SessionLocal)
 
 # The maintenance job (see Operations)
-maintenance = AuditTrail(
+maintainer = AuditTrail(
     create_engine(MAINTENANCE_DATABASE_URL), allow_scrub=True, events=[]
 )
-maintenance.maintenance.ensure_partitions()
+maintainer.maintenance.ensure_partitions()
 ```
 
 Scrubbing is refused unless the `AuditTrail` has `allow_scrub=True`, so the application's `AuditTrail` cannot scrub even if its role were allowed to.
