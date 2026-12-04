@@ -1755,6 +1755,13 @@ class AuditQuery:
         activity = _activity(row)
         if activity["verb"] == Crud.DELETED.value:
             return None
+        if "state_missing" in activity["data"]:
+            raise ValueError(
+                f"{activity['verb']} entry {activity['id']} of {object_type} "
+                f"{object_id} has no recorded state: its row was gone when the "
+                "state was to be loaded "
+                f"(state_missing={activity['data']['state_missing']!r})"
+            )
         if "state" not in activity["data"]:
             raise ValueError(
                 f"{activity['verb']} entry {activity['id']} of {object_type} "

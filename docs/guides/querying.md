@@ -156,7 +156,7 @@ The library writes one row per object and flush, so one transaction can hold sev
 - an object created and deleted in the same transaction never existed outside it and is hidden;
 - deleting and re-inserting the same id becomes one `entity.updated`;
 - relationship changes merge net;
-- the merged entry keeps the newest `data["state"]` (see [row state](models.md#row-state)).
+- the merged entry keeps the newest `data["state"]`, or `data["state_missing"]` when the newest row has that instead (see [row state](models.md#row-state)).
 
 Rows of one object with different `actor_id`s are not merged. Pass `compact=False` for the rows as written.
 
@@ -210,7 +210,7 @@ page = audit.query.object_history(session, "Order", object_id_for(Order, 5))
 state = audit.query.state_at(session, "Contract", object_id_for(Contract, 7), at)
 ```
 
-`state_at(session, object_type, object_id, at, *, visibility=None)` returns what a record looked like at `at`, for a model with `AuditOptions(record_state="always")`: the `data["state"]` of its newest `entity.*` entry with `created_at <= at`, with hidden fields masked. It returns `None` when the record had no entry yet, when that entry is an `entity.deleted`, or when the caller may not see it; it never falls back to an older entry. It is one lookup over the object index. A model without `"always"` raises `ValueError`; see [row state](models.md#row-state) for how it finds out. `astate_at` is the async form.
+`state_at(session, object_type, object_id, at, *, visibility=None)` returns what a record looked like at `at`, for a model with `AuditOptions(record_state="always")`: the `data["state"]` of its newest `entity.*` entry with `created_at <= at`, with hidden fields masked. It returns `None` when the record had no entry yet, when that entry is an `entity.deleted`, or when the caller may not see it; it never falls back to an older entry. It is one lookup over the object index. A model without `"always"` raises `ValueError`; see [row state](models.md#row-state) for how it finds out. So does an entry without a state: one written before the option was set, or an `entity.updated` with `data["state_missing"]` (its row was already gone). `astate_at` is the async form.
 
 ## Related transactions
 

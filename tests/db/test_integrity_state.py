@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import Engine, MetaData, text
+from sqlalchemy.exc import SAWarning
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from audit_trail import Audited, AuditOptions, Severity, migrations
@@ -57,6 +58,7 @@ SCRUB_GROUPS = {"label", "changes", "payload"}
 class Models:
     Doc: Any
     Note: Any
+    Memo: Any
 
 
 @pytest.fixture
@@ -79,8 +81,15 @@ def models(engine: Engine, schema: str) -> Models:
 
         __audit__ = AuditOptions(label=lambda n: n.title)
 
+    class Memo(Base, Audited):
+        __tablename__ = "state_memo"
+        id: Mapped[int] = mapped_column(primary_key=True)
+        body: Mapped[str] = mapped_column(default="", deferred=True)
+
+        __audit__ = AuditOptions(record_state="on_delete")
+
     Base.metadata.create_all(engine)
-    return Models(Doc, Note)
+    return Models(Doc, Note, Memo)
 
 
 @pytest.fixture
@@ -443,3 +452,47 @@ def test_a_scrub_record_with_a_state_is_named(
             tmp_path / "tampered.zip",
             BlockRange(last, last),
         )
+
+
+# -- an entry whose state is missing ---------------------------------------------------
+
+
+def test_a_missing_state_marker_is_sealed_in_the_leaf(
+    env: Env, models: Models, tmp_path: Path
+) -> None:
+    # data.state_missing is not erasable: the leaf keeps it, scrub() leaves
+    # it, and the entry has no state group, so its bundle stays version 1.
+    with env.trail.context(ANN), env.factory() as session:
+        session.add(models.Memo(id=1, body="b"))
+        session.commit()
+    with env.trail.context(ANN), env.factory() as session:
+        memo = session.get_one(models.Memo, 1)  # body not loaded
+        table = models.Memo.__table__
+        session.connection().execute(table.delete().where(table.c.id == 1))
+        session.delete(memo)
+        with pytest.warns(SAWarning, match="expected to delete"):
+            session.commit()
+    seal(env)
+    first = head(env)
+    _, deleted = rows_of(env, "Memo")
+    assert deleted["data"]["state_missing"] == "row_gone"
+    assert "state" not in deleted["data"]
+    assert "state" not in deleted["seal_commitments"]
+
+    scrub(env, models, "Memo")
+    seal(env)
+    _, deleted = rows_of(env, "Memo")
+    assert deleted["data"]["state_missing"] == "row_gone"
+    assert set(deleted["seal_erased"]) == SCRUB_GROUPS
+    assert run(env, verifier=KEYS).failures == []
+    path = tmp_path / "missing.zip"
+    export_bundle(env.engine, env.trail.tables, path, BlockRange(first, head(env)))
+    assert bundle_version(path) == (1, 1)
+    assert verify_bundle(path, verifier=KEYS).failures == []
+
+    execute(
+        env,
+        "UPDATE {table} SET data = data - 'state_missing' WHERE id = :id",
+        id=deleted["id"],
+    )
+    assert FailureKind.ROOT_MISMATCH in run(env, verifier=KEYS).kinds()
