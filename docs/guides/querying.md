@@ -1,6 +1,6 @@
 # Querying the log
 
-`audit.query` reads the audit tables with your own session. Each method has an async variant with an `a` prefix (`alist_groups`, `alist_operations`, `aget`, `aobject_history`, `arelated`, `aaccess_summary`) that takes an `AsyncSession` and the same arguments.
+`audit.query` reads the audit tables with your own session. Each method has an async variant with an `a` prefix (`alist_groups`, `alist_operations`, `aget`, `aobject_history`, `arelated`, `astate_at`, `aaccess_summary`) that takes an `AsyncSession` and the same arguments.
 
 The log is always read newest first, with keyset pagination. There is no offset, no count and no sorting by other columns: those would have to read every partition.
 

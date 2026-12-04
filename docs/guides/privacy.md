@@ -48,7 +48,7 @@ verify(stored_token, "ada@example.com", keys=audit.keys)
 Scrubbing is off unless you enable it, and it needs a database role allowed to update the audit tables (see [roles](permissions.md)). Usually that is a separate `AuditTrail` used by an admin task, not the one your request handlers use:
 
 ```python
-maintenance = AuditTrail(maintenance_engine, allow_scrub=True, events=[])
+maintainer = AuditTrail(maintenance_engine, allow_scrub=True, events=[])
 ```
 
 ### An object's values
@@ -56,7 +56,7 @@ maintenance = AuditTrail(maintenance_engine, allow_scrub=True, events=[])
 ```python
 from audit_trail.diff import object_id_for
 
-result = maintenance.scrub("Customer", object_id_for(Customer, 17))
+result = maintainer.scrub("Customer", object_id_for(Customer, 17))
 print(result.activity_rows)
 ```
 
@@ -65,7 +65,7 @@ print(result.activity_rows)
 ### An actor's context
 
 ```python
-result = maintenance.scrub_actor("17")
+result = maintainer.scrub_actor("17")
 print(result.transaction_rows, result.activity_rows)
 ```
 
@@ -78,8 +78,8 @@ Both return a `ScrubResult(activity_rows, transaction_rows)` with the numbers of
 In a multi-tenant application, an admin of one tenant should only erase that tenant's rows. Pass the scopes they may touch as `scope_ids`:
 
 ```python
-maintenance.scrub("Customer", object_id_for(Customer, 17), scope_ids={"tenant-4"})
-maintenance.scrub_actor("17", scope_ids={"tenant-4"})
+maintainer.scrub("Customer", object_id_for(Customer, 17), scope_ids={"tenant-4"})
+maintainer.scrub_actor("17", scope_ids={"tenant-4"})
 ```
 
 The restriction fails closed, as [`Visibility`](querying.md#visibility) does:
@@ -99,8 +99,8 @@ The `audit.scrubbed` entry records the restriction under `scope_ids` in its payl
 Both take a `reason`, a short code stored in the `audit.scrubbed` entry:
 
 ```python
-maintenance.scrub("Customer", object_id_for(Customer, 17), reason="legal_request")
-maintenance.scrub_actor("17", reason="retention")
+maintainer.scrub("Customer", object_id_for(Customer, 17), reason="legal_request")
+maintainer.scrub_actor("17", reason="retention")
 ```
 
 The entry itself is never erased, so the reason must not be able to hold personal data: it is a code, a lowercase letter followed by up to 63 lowercase letters, digits, `_`, `.` or `-`, never free text. Anything else raises `ValueError` before anything is changed. Codes starting with `audit.` are the library's own. Keep the meaning of each code, and any detail of the request, in your own records. Without a reason the payload has no `reason` key.

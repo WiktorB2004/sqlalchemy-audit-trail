@@ -63,7 +63,7 @@ A row without a partition fails with SQLSTATE `23514` ("no partition of relation
 ```python
 from datetime import timedelta
 
-dropped = maintenance.maintenance.drop_expired(
+dropped = maintainer.maintenance.drop_expired(
     {
         Level.LOW: timedelta(days=90),
         Level.MEDIUM: timedelta(days=365),
@@ -94,7 +94,7 @@ from audit_trail.maintenance import KEEP
 
 POLICY = {Level.HIGH: KEEP}
 
-dropped = maintenance.maintenance.drop_expired(
+dropped = maintainer.maintenance.drop_expired(
     ChainMap(
         {Level.LOW: timedelta(days=90), Level.MEDIUM: timedelta(days=365)},
         POLICY,

@@ -53,7 +53,7 @@ audit.install(SessionLocal)
 maintenance_engine = create_async_engine(MAINTENANCE_DATABASE_URL)
 # Partitions, retention and GDPR scrubbing. Same schema and severities as
 # `audit`; only this one may scrub.
-maintenance = AuditTrail(maintenance_engine, events=[], allow_scrub=True)
+maintainer = AuditTrail(maintenance_engine, events=[], allow_scrub=True)
 
 
 async def create_schema() -> None:
@@ -66,11 +66,11 @@ async def create_schema() -> None:
         await connection.run_sync(Base.metadata.create_all)
     async with maintenance_engine.begin() as connection:
         await connection.run_sync(create_audit_tables, audit.tables, audit.severities)
-    await maintenance.maintenance.aensure_partitions()
+    await maintainer.maintenance.aensure_partitions()
 
 
 async def dispose() -> None:
     await audit.adispose()
-    await maintenance.adispose()
+    await maintainer.adispose()
     await engine.dispose()
     await maintenance_engine.dispose()

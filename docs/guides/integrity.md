@@ -184,7 +184,7 @@ Every block of the chain is still checked, and the earlier head must still be in
 Some failures are expected once, for example rows of a writer that still ran without `Integrity` during a deploy. `acknowledge()` waives them with an `ack` block in the chain, so later reports show them as `ACKNOWLEDGED` notes:
 
 ```python
-maintenance.maintenance.acknowledge(
+maintainer.maintenance.acknowledge(
     FailureKind.COMMITMENT_MISSING,
     {"xid_from": 81234, "xid_to": 81290},
     "a writer ran without Integrity during the 2026-11-30 deploy",
@@ -199,7 +199,7 @@ The scope's `xid_to` is exclusive, like every range in the chain: to cover xids 
 With integrity on, `drop_expired()` first seals, then, with `verify_before_drop=True` (the default), verifies the expired partitions, and appends a `retire` block for each one before it detaches and drops it. A partition that still holds unsealed rows, failed verification or could not be locked is kept and listed in `skipped` with a reason; the next run tries again:
 
 ```python
-dropped = maintenance.maintenance.drop_expired(RETENTION, signer=SIGNER)
+dropped = maintainer.maintenance.drop_expired(RETENTION, signer=SIGNER)
 for kept in dropped.skipped:
     logging.warning("kept %s: %s", kept.partition, kept.detail)
 ```
@@ -422,7 +422,7 @@ python -m audit_trail.integrity verify-bundle audit-2026-q1.zip \
     --keys trusted.keys --checkpoint head.note --key-history key-history.json
 ```
 
-- `--keys` names a file of verifier keys, one per line, as `Ed25519Signer.vkey` and `EcdsaP256Signer.vkey` give them (`<name>+<key hash>+<base64>`); blank lines and lines starting with `#` are skipped.
+- `--keys` (required) names a file of verifier keys, one per line, as `Ed25519Signer.vkey` and `EcdsaP256Signer.vkey` give them (`<name>+<key hash>+<base64>`); blank lines and lines starting with `#` are skipped.
 - `--checkpoint` names a file holding one checkpoint note; give it once per checkpoint.
 - `--key-history` names a JSON file `{key_id: {"valid_from": n, "retired_at": n or null, "compromised_from": n or null}}`, the form of `history` in a bundle's `keys.json`. `KeyHistory.to_json()` writes it, and `KeyHistory.from_json()` reads it back.
 - `--retention SEV=DAYS`, once per severity, and `--transaction-retention DAYS` give the retention `drop_expired()` runs with, as `verify_bundle(retention=..., transaction_retention=...)`, so that a partition retired inside it fails with `RETIRED_EARLY`. `SEV` is the integer severity; `DAYS` is a number of days (fractions allowed) or, for `--retention`, `KEEP`, kept forever as `maintenance.KEEP`. A severity not given is not checked, and the transaction table expires with the shortest retention given, as in `drop_expired()`. `--transaction-retention` alone checks only the transaction table.

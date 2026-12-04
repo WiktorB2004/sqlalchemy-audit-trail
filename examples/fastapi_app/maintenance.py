@@ -13,13 +13,13 @@ import sys
 
 from audit_trail.maintenance import PartitionLockTimeoutError
 
-from .db import RETENTION, maintenance, maintenance_engine
+from .db import RETENTION, maintainer, maintenance_engine
 
 log = logging.getLogger(__name__)
 
 
 async def main() -> int:
-    manager = maintenance.maintenance
+    manager = maintainer.maintenance
     try:
         created = await manager.aensure_partitions(months_ahead=3)
         dropped = await manager.adrop_expired(RETENTION)
@@ -38,7 +38,7 @@ async def run() -> int:
     try:
         return await main()
     finally:
-        await maintenance.adispose()
+        await maintainer.adispose()
         await maintenance_engine.dispose()
 
 
